@@ -54,6 +54,9 @@ public final class GitQueryRunner
         {
             super(createSession());
             connectorProperties.put("git.url", repositoryUri.toString());
+            if ("file".equalsIgnoreCase(repositoryUri.getScheme())) {
+                connectorProperties.put("git.allowed-schemes", "https,ssh,file");
+            }
         }
 
         public Builder addConnectorProperty(String key, String value)

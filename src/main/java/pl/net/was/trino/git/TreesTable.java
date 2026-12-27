@@ -22,6 +22,8 @@ import io.trino.spi.type.MapType;
 import io.trino.spi.type.TypeOperators;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.attributes.Attribute;
+import org.eclipse.jgit.attributes.AttributesNode;
+import org.eclipse.jgit.attributes.AttributesNodeProvider;
 import org.eclipse.jgit.lib.FileMode;
 import org.eclipse.jgit.lib.Ref;
 import org.eclipse.jgit.lib.Repository;
@@ -49,6 +51,20 @@ import static pl.net.was.trino.git.TableColumn.column;
 public class TreesTable
         implements GitTableReader<TreesTable.TreeEntry>
 {
+    private static final AttributesNodeProvider NO_HOST_ATTRIBUTES = new AttributesNodeProvider()
+    {
+        @Override
+        public AttributesNode getInfoAttributesNode()
+        {
+            return null;
+        }
+
+        @Override
+        public AttributesNode getGlobalAttributesNode()
+        {
+            return null;
+        }
+    };
     private static final MapType ATTRIBUTES_TYPE = new MapType(VARCHAR, VARCHAR, new TypeOperators());
     private static final Map<FileMode, String> FILE_MODES = Map.of(
             FileMode.REGULAR_FILE, "file",
@@ -97,6 +113,7 @@ public class TreesTable
             commits = walkCommits(revWalk, refs, commitIds);
             // subtrees are entered explicitly, to return directories before their contents
             treeWalk = new TreeWalk(repository);
+            treeWalk.setAttributesNodeProvider(NO_HOST_ATTRIBUTES);
             // directories containing these paths are returned too, so the filter is not enforced
             paths.map(TreesIterator::getValidPaths).ifPresent(validPaths -> {
                 if (validPaths.isEmpty()) {

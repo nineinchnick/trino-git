@@ -15,6 +15,7 @@ package pl.net.was.trino.git;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.hash.Hashing;
+import com.google.common.io.InsecureRecursiveDeleteException;
 import com.google.inject.Inject;
 import io.trino.spi.TrinoException;
 import jakarta.annotation.PreDestroy;
@@ -23,12 +24,15 @@ import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.api.errors.GitAPIException;
 import org.eclipse.jgit.errors.NoRemoteRepositoryException;
 import org.eclipse.jgit.errors.TransportException;
+import org.eclipse.jgit.lib.Config;
 import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.Ref;
 import org.eclipse.jgit.lib.RefUpdate;
 import org.eclipse.jgit.lib.Repository;
 import org.eclipse.jgit.lib.StoredConfig;
+import org.eclipse.jgit.storage.file.FileBasedConfig;
 import org.eclipse.jgit.storage.file.FileRepositoryBuilder;
+import org.eclipse.jgit.transport.CredentialItem;
 import org.eclipse.jgit.transport.CredentialsProvider;
 import org.eclipse.jgit.transport.FetchResult;
 import org.eclipse.jgit.transport.RefSpec;
@@ -37,6 +41,8 @@ import org.eclipse.jgit.transport.TagOpt;
 import org.eclipse.jgit.transport.TrackingRefUpdate;
 import org.eclipse.jgit.transport.URIish;
 import org.eclipse.jgit.transport.UsernamePasswordCredentialsProvider;
+import org.eclipse.jgit.util.FS;
+import org.eclipse.jgit.util.SystemReader;
 
 import java.io.IOException;
 import java.net.URI;
@@ -65,6 +71,7 @@ import static com.google.common.io.MoreFiles.deleteRecursively;
 import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
 import static java.lang.Math.toIntExact;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
 import static java.nio.file.StandardOpenOption.CREATE;
 import static java.nio.file.StandardOpenOption.WRITE;
@@ -74,6 +81,7 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.eclipse.jgit.lib.ConfigConstants.CONFIG_FETCH_SECTION;
 import static org.eclipse.jgit.lib.ConfigConstants.CONFIG_KEY_AUTOGC;
 import static org.eclipse.jgit.lib.Constants.HEAD;
+import static pl.net.was.trino.git.GitConfig.sanitizeUrl;
 import static pl.net.was.trino.git.GitErrorCode.GIT_AUTHENTICATION_ERROR;
 import static pl.net.was.trino.git.GitErrorCode.GIT_CLONE_ERROR;
 import static pl.net.was.trino.git.GitErrorCode.GIT_FETCH_ERROR;
@@ -83,6 +91,7 @@ import static pl.net.was.trino.git.GitErrorCode.GIT_REPOSITORY_NOT_FOUND;
 public class GitRepositoryManager
 {
     private static final Set<PosixFilePermission> OWNER_ONLY = PosixFilePermissions.fromString("rwx------");
+    private static final Set<PosixFilePermission> LOCK_FILE_PERMISSIONS = PosixFilePermissions.fromString("rw-------");
     private static final Set<RefUpdate.Result> FAILED_REF_UPDATES = EnumSet.of(
             RefUpdate.Result.LOCK_FAILURE,
             RefUpdate.Result.IO_FAILURE,
@@ -100,7 +109,7 @@ public class GitRepositoryManager
             new RefSpec("+refs/tags/*:refs/tags/*"));
 
     private final Map<String, URI> repositories;
-    private final Optional<CredentialsProvider> credentialsProvider;
+    private final Optional<UsernamePasswordCredentialsProvider> credentialsProvider;
     private final Path cacheDirectory;
     private final long fetchIntervalNanos;
     private final int timeoutSeconds;
@@ -109,6 +118,7 @@ public class GitRepositoryManager
     @Inject
     public GitRepositoryManager(GitConfig config)
     {
+        isolateFromHostGitConfig();
         this.repositories = ImmutableMap.copyOf(config.getAllRepositories());
         this.cacheDirectory = config.getCacheDirectory().toPath();
         this.credentialsProvider = config.getUsername()
@@ -122,6 +132,7 @@ public class GitRepositoryManager
     {
         openRepositories.values().forEach(openRepository -> openRepository.repository().close());
         openRepositories.clear();
+        credentialsProvider.ifPresent(UsernamePasswordCredentialsProvider::clear);
     }
 
     /**
@@ -147,7 +158,7 @@ public class GitRepositoryManager
         // the file lock is held by the whole JVM, so threads must also be synchronized
         ReentrantLock lock = LOCKS.computeIfAbsent(localPath, _ -> new ReentrantLock());
         lock.lock();
-        try (FileChannel channel = FileChannel.open(localPath.resolveSibling(localPath.getFileName() + ".lock"), CREATE, WRITE);
+        try (FileChannel channel = openLockFile(localPath.resolveSibling(localPath.getFileName() + ".lock"));
                 FileLock _ = channel.lock()) {
             OpenRepository openRepository = openRepositories.get(schemaName);
             long fetchedNanos = System.nanoTime();
@@ -189,7 +200,7 @@ public class GitRepositoryManager
                 return repo;
             }
             // a clone that was interrupted, or made from another URL
-            deleteRecursively(localPath, ALLOW_INSECURE);
+            deleteDirectory(localPath);
         }
         Path temporaryPath = localPath.resolveSibling(localPath.getFileName() + ".tmp-" + randomUUID());
         try {
@@ -203,8 +214,9 @@ public class GitRepositoryManager
                 remote.update(config);
                 // JGit runs gc in the background after a fetch, which would race with moving the clone and with other fetches
                 config.setBoolean(CONFIG_FETCH_SECTION, null, CONFIG_KEY_AUTOGC, false);
+                config.setString("http", null, "followRedirects", "false");
                 config.save();
-                fetch(repo);
+                fetch(repo, url);
             }
             Files.move(temporaryPath, localPath, ATOMIC_MOVE);
         }
@@ -212,8 +224,8 @@ public class GitRepositoryManager
             throw repositoryError(url, GIT_CLONE_ERROR, "clone", e);
         }
         finally {
-            if (Files.exists(temporaryPath)) {
-                deleteRecursively(temporaryPath, ALLOW_INSECURE);
+            if (Files.exists(temporaryPath, NOFOLLOW_LINKS)) {
+                deleteDirectory(temporaryPath);
             }
         }
         return openExisting(localPath, url)
@@ -222,20 +234,21 @@ public class GitRepositoryManager
 
     private static TrinoException repositoryError(URI url, GitErrorCode errorCode, String action, Exception e)
     {
+        String safeUrl = sanitizeUrl(url);
         // JGit exceptions are often wrapped multiple times, and only the innermost one says what is wrong
         List<Throwable> causes = getCausalChain(e);
         if (causes.stream().anyMatch(NoRemoteRepositoryException.class::isInstance)) {
-            return new TrinoException(GIT_REPOSITORY_NOT_FOUND, "Failed to %s %s: repository not found".formatted(action, url), e);
+            return new TrinoException(GIT_REPOSITORY_NOT_FOUND, "Failed to %s %s: repository not found".formatted(action, safeUrl), e);
         }
         if (causes.stream().anyMatch(GitRepositoryManager::isAuthenticationError)) {
             return new TrinoException(
                     GIT_AUTHENTICATION_ERROR,
-                    "Failed to %s %s: authentication failed, check git.username and git.password".formatted(action, url),
+                    "Failed to %s %s: authentication failed, check git.username and git.password".formatted(action, safeUrl),
                     e);
         }
         Throwable rootCause = getRootCause(e);
         String reason = rootCause instanceof UnknownHostException ? "unknown host " + rootCause.getMessage() : rootCause.getMessage();
-        return new TrinoException(errorCode, "Failed to %s %s: %s".formatted(action, url, reason), e);
+        return new TrinoException(errorCode, "Failed to %s %s: %s".formatted(action, safeUrl, reason), e);
     }
 
     private static boolean isAuthenticationError(Throwable throwable)
@@ -249,7 +262,7 @@ public class GitRepositoryManager
     private void fetchExisting(Git repo, URI url)
     {
         try {
-            fetch(repo);
+            fetch(repo, url);
         }
         catch (GitAPIException e) {
             throw repositoryError(url, GIT_FETCH_ERROR, "fetch", e);
@@ -272,10 +285,21 @@ public class GitRepositoryManager
             repository.close();
             return Optional.empty();
         }
+        StoredConfig config = repository.getConfig();
+        if (!"false".equals(config.getString("http", null, "followRedirects"))) {
+            config.setString("http", null, "followRedirects", "false");
+            try {
+                config.save();
+            }
+            catch (IOException _) {
+                repository.close();
+                return Optional.empty();
+            }
+        }
         return Optional.of(new Git(repository));
     }
 
-    private void fetch(Git repo)
+    private void fetch(Git repo, URI url)
             throws GitAPIException
     {
         FetchCommand fetch = repo.fetch()
@@ -285,7 +309,8 @@ public class GitRepositoryManager
                 .setTagOpt(TagOpt.NO_TAGS)
                 .setRemoveDeletedRefs(true)
                 .setCheckFetchedObjects(true);
-        credentialsProvider.ifPresent(fetch::setCredentialsProvider);
+        credentialsProvider.map(provider -> new HostScopedCredentialsProvider(url, provider))
+                .ifPresent(fetch::setCredentialsProvider);
         FetchResult result = fetch.call();
         for (TrackingRefUpdate update : result.getTrackingRefUpdates()) {
             if (FAILED_REF_UPDATES.contains(update.getResult())) {
@@ -328,21 +353,168 @@ public class GitRepositoryManager
             throws IOException
     {
         boolean isPosix = cacheDirectory.getFileSystem().supportedFileAttributeViews().contains("posix");
-        if (!Files.exists(cacheDirectory)) {
+        if (!Files.exists(cacheDirectory, NOFOLLOW_LINKS)) {
             if (isPosix) {
                 Files.createDirectories(cacheDirectory, PosixFilePermissions.asFileAttribute(OWNER_ONLY));
             }
             else {
                 Files.createDirectories(cacheDirectory);
             }
-            return;
+        }
+        if (Files.isSymbolicLink(cacheDirectory) || !Files.isDirectory(cacheDirectory, NOFOLLOW_LINKS)) {
+            throw new IOException("Cache directory %s must be a real directory, not a symbolic link".formatted(cacheDirectory));
         }
         UserPrincipal currentUser = cacheDirectory.getFileSystem().getUserPrincipalLookupService().lookupPrincipalByName(System.getProperty("user.name"));
-        if (!Files.getOwner(cacheDirectory).equals(currentUser)) {
+        if (!Files.getOwner(cacheDirectory, NOFOLLOW_LINKS).equals(currentUser)) {
             throw new IOException("Cache directory %s is not owned by the current user".formatted(cacheDirectory));
         }
-        if (isPosix && !OWNER_ONLY.containsAll(Files.getPosixFilePermissions(cacheDirectory))) {
+        if (isPosix && !OWNER_ONLY.containsAll(Files.getPosixFilePermissions(cacheDirectory, NOFOLLOW_LINKS))) {
             throw new IOException("Cache directory %s must be accessible only by its owner".formatted(cacheDirectory));
+        }
+    }
+
+    private static FileChannel openLockFile(Path lockFile)
+            throws IOException
+    {
+        if (Files.isSymbolicLink(lockFile)) {
+            throw new IOException("Lock file %s must not be a symbolic link".formatted(lockFile));
+        }
+        boolean isPosix = lockFile.getFileSystem().supportedFileAttributeViews().contains("posix");
+        if (isPosix) {
+            return FileChannel.open(lockFile, Set.of(CREATE, WRITE), PosixFilePermissions.asFileAttribute(LOCK_FILE_PERMISSIONS));
+        }
+        return FileChannel.open(lockFile, CREATE, WRITE);
+    }
+
+    private static void deleteDirectory(Path path)
+            throws IOException
+    {
+        try {
+            deleteRecursively(path);
+        }
+        catch (InsecureRecursiveDeleteException _) {
+            deleteRecursively(path, ALLOW_INSECURE);
+        }
+    }
+
+    private static void isolateFromHostGitConfig()
+    {
+        synchronized (GitRepositoryManager.class) {
+            SystemReader current = SystemReader.getInstance();
+            if (!(current instanceof IsolatedSystemReader)) {
+                SystemReader.setInstance(new IsolatedSystemReader(current));
+            }
+        }
+    }
+
+    private static final class IsolatedSystemReader
+            extends SystemReader.Delegate
+    {
+        private IsolatedSystemReader(SystemReader delegate)
+        {
+            super(delegate);
+        }
+
+        @Override
+        public FileBasedConfig openUserConfig(Config parent, FS fs)
+        {
+            return emptyConfig(parent, fs);
+        }
+
+        @Override
+        public FileBasedConfig openSystemConfig(Config parent, FS fs)
+        {
+            return emptyConfig(parent, fs);
+        }
+
+        @Override
+        public FileBasedConfig openJGitConfig(Config parent, FS fs)
+        {
+            return emptyConfig(parent, fs);
+        }
+
+        private static FileBasedConfig emptyConfig(Config parent, FS fs)
+        {
+            return new FileBasedConfig(parent, null, fs)
+            {
+                @Override
+                public void load() {}
+
+                @Override
+                public boolean isOutdated()
+                {
+                    return false;
+                }
+            };
+        }
+    }
+
+    static final class HostScopedCredentialsProvider
+            extends CredentialsProvider
+    {
+        private final String expectedScheme;
+        private final String expectedHost;
+        private final int expectedPort;
+        private final CredentialsProvider delegate;
+
+        HostScopedCredentialsProvider(URI targetUrl, CredentialsProvider delegate)
+        {
+            this.expectedScheme = targetUrl.getScheme();
+            this.expectedHost = targetUrl.getHost();
+            this.expectedPort = normalizePort(targetUrl.getScheme(), targetUrl.getPort());
+            this.delegate = delegate;
+        }
+
+        @Override
+        public boolean isInteractive()
+        {
+            return false;
+        }
+
+        @Override
+        public boolean supports(CredentialItem... items)
+        {
+            return delegate.supports(items);
+        }
+
+        @Override
+        public boolean get(URIish uri, CredentialItem... items)
+        {
+            if (!matchesTarget(uri)) {
+                return false;
+            }
+            return delegate.get(uri, items);
+        }
+
+        private boolean matchesTarget(URIish uri)
+        {
+            if (expectedScheme == null || expectedHost == null || uri == null) {
+                return false;
+            }
+            if (!expectedScheme.equalsIgnoreCase(uri.getScheme())) {
+                return false;
+            }
+            if (!expectedHost.equalsIgnoreCase(uri.getHost())) {
+                return false;
+            }
+            return expectedPort == normalizePort(uri.getScheme(), uri.getPort());
+        }
+
+        private static int normalizePort(String scheme, int port)
+        {
+            if (port > 0) {
+                return port;
+            }
+            if ("https".equalsIgnoreCase(scheme)) {
+                return 443;
+            }
+            if ("http".equalsIgnoreCase(scheme)) {
+                return 80;
+            }
+            if ("ssh".equalsIgnoreCase(scheme)) {
+                return 22;
+            }
+            return -1;
         }
     }
 

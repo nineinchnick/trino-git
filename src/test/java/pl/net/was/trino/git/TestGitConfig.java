@@ -22,6 +22,7 @@ import java.net.URI;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static io.airlift.configuration.testing.ConfigAssertions.assertDeprecatedEquivalence;
 import static io.airlift.configuration.testing.ConfigAssertions.assertFullMapping;
@@ -43,6 +44,7 @@ public class TestGitConfig
         assertRecordedDefaults(recordDefaults(GitConfig.class)
                 .setUrl(null)
                 .setRepositories(List.of())
+                .setAllowedSchemes(Set.of("https", "ssh"))
                 .setUsername(null)
                 .setPassword(null)
                 .setCacheDirectory(Path.of(System.getProperty("java.io.tmpdir"), "trino-git").toFile())
@@ -57,6 +59,7 @@ public class TestGitConfig
         Map<String, String> properties = ImmutableMap.<String, String>builder()
                 .put("git.url", "https://example.com/repo.git")
                 .put("git.repositories", "trino=https://github.com/trinodb/trino.git, airlift=https://github.com/airlift/airlift.git?a=b")
+                .put("git.allowed-schemes", "https,file")
                 .put("git.username", "user")
                 .put("git.password", "secret")
                 .put("git.cache-directory", "/var/cache/trino-git")
@@ -68,6 +71,7 @@ public class TestGitConfig
         GitConfig expected = new GitConfig()
                 .setUrl(URI.create("https://example.com/repo.git"))
                 .setRepositories(List.of("trino=https://github.com/trinodb/trino.git", "airlift=https://github.com/airlift/airlift.git?a=b"))
+                .setAllowedSchemes(Set.of("https", "file"))
                 .setUsername("user")
                 .setPassword("secret")
                 .setCacheDirectory(Path.of("/var/cache/trino-git").toFile())
@@ -102,6 +106,43 @@ public class TestGitConfig
                 AssertTrue.class);
         assertValidates(new GitConfig().setUrl(URI.create("ssh://git@example.com/repo.git")));
         assertValidates(new GitConfig().setUrl(URI.create("https://example.com/repo.git")));
+        assertFailsValidation(
+                new GitConfig().setUrl(URI.create("https://example.com/repo.git?access_token=secret")),
+                "urlWithoutCredentials",
+                "git.url and git.repositories must not contain credentials, use git.username and git.password instead",
+                AssertTrue.class);
+        assertFailsValidation(
+                new GitConfig().setUrl(URI.create("ssh:user:secret@example.com/repo.git")),
+                "urlWithoutCredentials",
+                "git.url and git.repositories must not contain credentials, use git.username and git.password instead",
+                AssertTrue.class);
+        assertFailsValidation(
+                new GitConfig().setUrl(URI.create("file:///tmp/repo")),
+                "allowedUrlSchemes",
+                "git.url and git.repositories must use a scheme listed in git.allowed-schemes",
+                AssertTrue.class);
+        assertValidates(new GitConfig()
+                .setUrl(URI.create("file:///tmp/repo"))
+                .setAllowedSchemes(Set.of("file")));
+        assertFailsValidation(
+                new GitConfig().setUrl(URI.create("https://example.com/repo.git")).setPassword("secret"),
+                "usernameSetWithPassword",
+                "git.username must be set when git.password is set",
+                AssertTrue.class);
+        assertFailsValidation(
+                new GitConfig()
+                        .setUrl(URI.create("http://example.com/repo.git"))
+                        .setAllowedSchemes(Set.of("http"))
+                        .setUsername("user")
+                        .setPassword("secret"),
+                "passwordNotUsedWithPlaintextHttp",
+                "git.password must not be used with plaintext http URLs",
+                AssertTrue.class);
+        assertValidates(new GitConfig()
+                .setUrl(URI.create("http://localhost:8080/repo.git"))
+                .setAllowedSchemes(Set.of("http"))
+                .setUsername("user")
+                .setPassword("secret"));
     }
 
     @Test
@@ -117,6 +158,8 @@ public class TestGitConfig
                         entry("airlift", URI.create("https://github.com/airlift/airlift.git?a=b")));
         assertThatThrownBy(() -> new GitConfig().setRepositories(List.of("https://github.com/trinodb/trino.git")))
                 .hasMessage("Invalid repository, expected schema=url: https://github.com/trinodb/trino.git");
+        assertThatThrownBy(() -> new GitConfig().setRepositories(List.of("https://user:secret@github.com/trinodb/trino.git")))
+                .hasMessageNotContaining("secret");
         assertThatThrownBy(() -> new GitConfig().setRepositories(List.of("Trino=https://github.com/trinodb/trino.git")))
                 .hasMessage("Invalid schema name, it can contain only lowercase letters, digits and underscores: Trino");
     }
