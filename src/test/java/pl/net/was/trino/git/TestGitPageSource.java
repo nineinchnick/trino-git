@@ -204,6 +204,20 @@ public class TestGitPageSource
         }
         assertThat(closes.get()).isEqualTo(1);
 
+        // limit 0 produces no rows and closes the row iterator cleanly
+        AtomicInteger zeroLimitCloses = new AtomicInteger();
+        RowIterator<String> zeroLimitRows = RowIterator.of(List.of("a", "b").iterator(), value -> value, zeroLimitCloses::incrementAndGet);
+        try (GitPageSource<String> pageSource = new GitPageSource<>(
+                zeroLimitRows,
+                List.of(VARCHAR),
+                List.of((value, out) -> VARCHAR.writeString(out, value)),
+                emptyDynamicFilter(),
+                MemoryContext.NO_LIMIT,
+                OptionalLong.of(0))) {
+            assertThat(readRows(pageSource, List.of(new GitColumnHandle("c", VARCHAR, 0)))).isEmpty();
+        }
+        assertThat(zeroLimitCloses.get()).isEqualTo(1);
+
         // constructor failure from MemoryContext.setBytes must close the row iterator
         AtomicInteger failedCloses = new AtomicInteger();
         RowIterator<String> failingRows = RowIterator.of(List.of("a").iterator(), value -> value, failedCloses::incrementAndGet);

@@ -13,12 +13,12 @@
  */
 package pl.net.was.trino.git;
 
-import com.google.common.collect.Streams;
 import com.sun.net.httpserver.HttpServer;
 import io.airlift.units.Duration;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.lib.Repository;
 import org.eclipse.jgit.revwalk.RevCommit;
+import org.eclipse.jgit.revwalk.RevWalk;
 import org.eclipse.jgit.transport.CredentialItem;
 import org.eclipse.jgit.transport.URIish;
 import org.eclipse.jgit.transport.UsernamePasswordCredentialsProvider;
@@ -41,6 +41,7 @@ import java.util.Optional;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.google.common.io.MoreFiles.deleteRecursively;
 import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
@@ -51,6 +52,7 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.jgit.lib.Constants.HEAD;
 import static pl.net.was.trino.git.GitErrorCode.GIT_AUTHENTICATION_ERROR;
+import static pl.net.was.trino.git.GitErrorCode.GIT_CLONE_ERROR;
 import static pl.net.was.trino.git.GitErrorCode.GIT_FETCH_ERROR;
 import static pl.net.was.trino.git.GitErrorCode.GIT_OPEN_ERROR;
 import static pl.net.was.trino.git.GitErrorCode.GIT_REPOSITORY_NOT_FOUND;
@@ -240,9 +242,11 @@ public class TestGitRepositoryManager
                     GitRepositoryManager repositoryManager = new GitRepositoryManager(new GitConfig()
                             .setUrl(url)
                             .setCacheDirectory(cacheDirectory.toFile()));
-                    barrier.await();
-                    try (Git repo = repositoryManager.getRepository("default", Snapshot.latest(0))) {
-                        return Streams.stream(repo.log().all().call()).count();
+                    try {
+                        barrier.await();
+                        try (Git repo = repositoryManager.getRepository("default", Snapshot.latest(0))) {
+                            return countCommits(repo.getRepository());
+                        }
                     }
                     finally {
                         repositoryManager.close();
@@ -271,7 +275,7 @@ public class TestGitRepositoryManager
                 .setUrl(url)
                 .setCacheDirectory(cacheDirectory.toFile()));
         try (Git repo = repositoryManager.getRepository("default", Snapshot.latest(0))) {
-            assertThat(repo.log().all().call()).hasSize(2);
+            assertThat(countCommits(repo.getRepository())).isEqualTo(2);
         }
         finally {
             repositoryManager.close();
@@ -291,7 +295,7 @@ public class TestGitRepositoryManager
                 .setUrl(url)
                 .setCacheDirectory(cacheDirectory.toFile()));
         try (Git repo = repositoryManager.getRepository("default", Snapshot.latest(0))) {
-            assertThat(repo.log().all().call()).hasSize(2);
+            assertThat(countCommits(repo.getRepository())).isEqualTo(2);
         }
         finally {
             repositoryManager.close();
@@ -346,22 +350,30 @@ public class TestGitRepositoryManager
                     .setUrl(source.toUri())
                     .setCacheDirectory(tempDir.resolve("cache").toFile());
             GitRepositoryManager cachingManager = new GitRepositoryManager(config.setFetchInterval(new Duration(1, HOURS)));
-            Repository repository = cachingManager.getRepository("default", Snapshot.latest(0)).getRepository();
-            assertThat(repository.resolve("refs/heads/main")).isEqualTo(first);
+            try {
+                Repository repository = cachingManager.getRepository("default", Snapshot.latest(0)).getRepository();
+                assertThat(repository.resolve("refs/heads/main")).isEqualTo(first);
 
-            RevCommit second = git.commit().setMessage("second").setAllowEmpty(true).setSign(false).call();
-            // the open repository is reused, and not fetched again
-            assertThat(cachingManager.getRepository("default", Snapshot.latest(0)).getRepository()).isSameAs(repository);
-            assertThat(repository.resolve("refs/heads/main")).isEqualTo(first);
+                RevCommit second = git.commit().setMessage("second").setAllowEmpty(true).setSign(false).call();
+                // the open repository is reused, and not fetched again
+                assertThat(cachingManager.getRepository("default", Snapshot.latest(0)).getRepository()).isSameAs(repository);
+                assertThat(repository.resolve("refs/heads/main")).isEqualTo(first);
 
-            GitRepositoryManager fetchingManager = new GitRepositoryManager(config.setFetchInterval(new Duration(0, SECONDS)));
-            assertThat(fetchingManager.getRepository("default", Snapshot.latest(0)).getRepository().resolve("refs/heads/main")).isEqualTo(second);
-            // pinned snapshots already present locally must not trigger redundant fetches even with fetch-interval=0s
-            Snapshot pinned = new Snapshot(0, Optional.of(Map.of("refs/heads/main", second.getName())));
-            deleteRecursively(source, ALLOW_INSECURE);
-            assertThat(fetchingManager.getRepository("default", pinned).getRepository().resolve("refs/heads/main")).isEqualTo(second);
-            cachingManager.close();
-            fetchingManager.close();
+                GitRepositoryManager fetchingManager = new GitRepositoryManager(config.setFetchInterval(new Duration(0, SECONDS)));
+                try {
+                    assertThat(fetchingManager.getRepository("default", Snapshot.latest(0)).getRepository().resolve("refs/heads/main")).isEqualTo(second);
+                    // pinned snapshots already present locally must not trigger redundant fetches even with fetch-interval=0s
+                    Snapshot pinned = new Snapshot(0, Optional.of(Map.of("refs/heads/main", second.getName())));
+                    deleteRecursively(source, ALLOW_INSECURE);
+                    assertThat(fetchingManager.getRepository("default", pinned).getRepository().resolve("refs/heads/main")).isEqualTo(second);
+                }
+                finally {
+                    fetchingManager.close();
+                }
+            }
+            finally {
+                cachingManager.close();
+            }
         }
     }
 
@@ -402,7 +414,7 @@ public class TestGitRepositoryManager
                 .setUrl(fileUri)
                 .setCacheDirectory(tempDir.resolve("cache").toFile()));
         try {
-            assertThat(repositoryManager.getRepository("default", Snapshot.latest(0)).log().all().call()).hasSize(1);
+            assertThat(countCommits(repositoryManager.getRepository("default", Snapshot.latest(0)).getRepository())).isEqualTo(1);
             // saving the isolated JGit config must be a no-op instead of failing with NPE
             SystemReader.getInstance().openJGitConfig(null, FS.DETECTED).save();
         }
@@ -509,5 +521,51 @@ public class TestGitRepositoryManager
         assertTrinoExceptionThrownBy(() -> cold.getRepository("default", Snapshot.latest(0)))
                 .hasErrorCode(GIT_OPEN_ERROR)
                 .hasMessageContaining("closed");
+    }
+
+    @Test
+    public void testCloneServerErrorReturnsGitCloneError(@TempDir Path tempDir)
+            throws Exception
+    {
+        AtomicInteger requests = new AtomicInteger();
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/", exchange -> {
+            requests.incrementAndGet();
+            exchange.sendResponseHeaders(500, -1);
+            exchange.close();
+        });
+        server.start();
+        try {
+            URI url = URI.create("http://localhost:%d/repo.git".formatted(server.getAddress().getPort()));
+            GitRepositoryManager repositoryManager = new GitRepositoryManager(new GitConfig()
+                    .setUrl(url)
+                    .setCacheDirectory(tempDir.resolve("cache").toFile()));
+            try {
+                assertTrinoExceptionThrownBy(() -> repositoryManager.getRepository("default", Snapshot.latest(0)))
+                        .hasErrorCode(GIT_CLONE_ERROR)
+                        .hasMessageContaining("Failed to clone");
+                assertThat(requests.get()).isGreaterThan(0);
+            }
+            finally {
+                repositoryManager.close();
+            }
+        }
+        finally {
+            server.stop(0);
+        }
+    }
+
+    private static long countCommits(Repository repository)
+            throws IOException
+    {
+        try (RevWalk revWalk = new RevWalk(repository)) {
+            long count = 0;
+            var commits = CommitWalks.walkCommits(revWalk, repository.getRefDatabase().getRefs(), Optional.empty());
+            while (commits.hasNext()) {
+                commits.next();
+                count++;
+            }
+            return count;
+        }
     }
 }

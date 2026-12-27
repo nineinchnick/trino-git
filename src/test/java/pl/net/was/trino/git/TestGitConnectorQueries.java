@@ -17,7 +17,13 @@ import com.google.common.collect.ImmutableMap;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.QueryRunner;
 import org.eclipse.jgit.api.Git;
+import org.eclipse.jgit.lib.CommitBuilder;
+import org.eclipse.jgit.lib.FileMode;
+import org.eclipse.jgit.lib.ObjectId;
+import org.eclipse.jgit.lib.ObjectInserter;
 import org.eclipse.jgit.lib.PersonIdent;
+import org.eclipse.jgit.lib.RefUpdate;
+import org.eclipse.jgit.lib.TreeFormatter;
 import org.eclipse.jgit.revwalk.RevCommit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -29,8 +35,10 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.List;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Locale.ENGLISH;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.eclipse.jgit.lib.Constants.OBJ_BLOB;
 import static pl.net.was.trino.git.TestingGitRepository.BINARY;
 import static pl.net.was.trino.git.TestingGitRepository.DELETED;
 import static pl.net.was.trino.git.TestingGitRepository.FEATURE_BRANCH;
@@ -656,6 +664,230 @@ final class TestGitConnectorQueries
                 .matches("VALUES BIGINT '8'");
         assertThat(query("SELECT changed_files FROM commit_stats WHERE object_id = '%s'".formatted(id(repository.getEmptyCommit()))))
                 .matches("VALUES BIGINT '0'");
+    }
+
+    @Test
+    void testCommitStatsMatchesCommitsLeftJoinDiffStats()
+    {
+        assertThat(query(
+                """
+                SELECT
+                    object_id,
+                    author_name,
+                    author_email,
+                    committer_name,
+                    committer_email,
+                    message,
+                    parents,
+                    tree_id,
+                    commit_time,
+                    author_time,
+                    added_lines,
+                    deleted_lines,
+                    changed_files,
+                    similarity_score,
+                    array_sort(change_types)
+                FROM commit_stats
+                """))
+                .matches(
+                        """
+                        SELECT
+                            c.object_id,
+                            c.author_name,
+                            c.author_email,
+                            c.committer_name,
+                            c.committer_email,
+                            c.message,
+                            c.parents,
+                            c.tree_id,
+                            c.commit_time,
+                            c.author_time,
+                            coalesce(d.added_lines, BIGINT '0'),
+                            coalesce(d.deleted_lines, BIGINT '0'),
+                            coalesce(d.changed_files, BIGINT '0'),
+                            d.similarity_score,
+                            coalesce(d.change_types, CAST(ARRAY[] AS array(varchar)))
+                        FROM commits c
+                        LEFT JOIN (
+                            SELECT
+                                commit_id,
+                                coalesce(sum(CAST(added_lines AS bigint)), BIGINT '0') AS added_lines,
+                                coalesce(sum(CAST(deleted_lines AS bigint)), BIGINT '0') AS deleted_lines,
+                                count(*) AS changed_files,
+                                avg(CASE WHEN change_type IN ('renamed', 'copied') THEN CAST(similarity_score AS double) END) AS similarity_score,
+                                array_sort(array_agg(change_type)) AS change_types
+                            FROM diff_stats
+                            GROUP BY commit_id
+                        ) d ON c.object_id = d.commit_id
+                        """);
+    }
+
+    @Test
+    void testEmptyRepositoryAllTables(@TempDir Path tempDir)
+            throws Exception
+    {
+        Path repoDir = tempDir.resolve("empty-repo");
+        Git.init().setDirectory(repoDir.toFile()).setInitialBranch("main").call().close();
+        getQueryRunner().createCatalog("git_empty", "git", ImmutableMap.of(
+                "git.url", repoDir.toUri().toString(),
+                "git.allowed-schemes", "file",
+                "git.cache-directory", tempDir.resolve("cache").toString()));
+
+        for (String table : List.of("branches", "commit_stats", "commits", "diff_stats", "idents", "objects", "tags", "trees")) {
+            assertThat(query("SELECT count(*) FROM git_empty.default." + table))
+                    .matches("VALUES BIGINT '0'");
+        }
+    }
+
+    @Test
+    void testZeroColumnProjectionAndSmallLimits()
+    {
+        assertThat(query("SELECT count(*) FROM branches")).matches("VALUES BIGINT '3'");
+        assertThat(query("SELECT count(*) FROM commit_stats")).matches("VALUES BIGINT '8'");
+        assertThat(query("SELECT count(*) FROM commits")).matches("VALUES BIGINT '8'");
+        assertThat(query("SELECT count(*) FROM diff_stats")).matches("VALUES BIGINT '10'");
+        assertThat(query("SELECT count(*) FROM idents")).matches("VALUES BIGINT '3'");
+        assertThat(query("SELECT count(*) FROM objects")).matches("VALUES BIGINT '7'");
+        assertThat(query("SELECT count(*) FROM tags")).matches("VALUES BIGINT '2'");
+        assertThat(query("SELECT count(*) FROM trees")).matches("VALUES BIGINT '39'");
+
+        for (String table : List.of("branches", "commit_stats", "commits", "diff_stats", "idents", "objects", "tags", "trees")) {
+            assertThat(query("SELECT * FROM " + table + " LIMIT 0")).returnsEmptyResult();
+            assertThat(query("SELECT count(*) FROM (SELECT * FROM " + table + " LIMIT 1)")).matches("VALUES BIGINT '1'");
+        }
+    }
+
+    @Test
+    void testDeletedLinesOctopusMergeAndSubmodule(@TempDir Path tempDir)
+            throws Exception
+    {
+        Path repoDir = tempDir.resolve("edge-repo");
+        ObjectId deleteCommitId;
+        ObjectId octopusCommitId;
+        ObjectId subAddCommitId;
+        ObjectId subUpdateCommitId;
+        ObjectId parent1Id;
+        ObjectId parent2Id;
+        ObjectId parent3Id;
+        ObjectId subCommit1 = ObjectId.fromString("1111111111111111111111111111111111111111");
+        ObjectId subCommit2 = ObjectId.fromString("2222222222222222222222222222222222222222");
+
+        try (Git git = Git.init().setDirectory(repoDir.toFile()).setInitialBranch("main").call();
+                ObjectInserter inserter = git.getRepository().newObjectInserter()) {
+            PersonIdent ident = new PersonIdent("Alice", "alice@example.com", Instant.parse("2024-06-01T10:00:00Z"), ZoneOffset.UTC);
+
+            // commit 1: create multi-line files
+            Files.writeString(repoDir.resolve("keep.txt"), "line1\nline2\nline3\nline4\n");
+            Files.writeString(repoDir.resolve("remove.txt"), "del1\ndel2\ndel3\n");
+            git.add().addFilepattern(".").call();
+            RevCommit base = git.commit().setMessage("base").setAuthor(ident).setCommitter(ident).setSign(false).call();
+
+            // commit 2: remove 2 lines from keep.txt (+1/-2) and delete 3-line remove.txt (+0/-3)
+            Files.writeString(repoDir.resolve("keep.txt"), "line1\nline2-edited\nline4\n");
+            Files.delete(repoDir.resolve("remove.txt"));
+            git.add().addFilepattern("keep.txt").call();
+            git.rm().addFilepattern("remove.txt").call();
+            RevCommit deleteCommit = git.commit().setMessage("delete lines").setAuthor(ident).setCommitter(ident).setSign(false).call();
+            deleteCommitId = deleteCommit.getId();
+
+            // 3 parents for an octopus merge
+            parent1Id = deleteCommitId;
+            parent2Id = insertCommit(inserter, base.getTree(), List.of(base.getId()), ident, "branch2");
+            parent3Id = insertCommit(inserter, base.getTree(), List.of(base.getId()), ident, "branch3");
+
+            ObjectId blob = inserter.insert(OBJ_BLOB, "octopus\n".getBytes(UTF_8));
+            TreeFormatter octopusTree = new TreeFormatter();
+            octopusTree.append("keep.txt", FileMode.REGULAR_FILE, blob);
+            ObjectId octopusTreeId = inserter.insert(octopusTree);
+            octopusCommitId = insertCommit(inserter, octopusTreeId, List.of(parent1Id, parent2Id, parent3Id), ident, "octopus merge");
+
+            // submodule (GITLINK 160000) add and pointer update
+            TreeFormatter subAddTree = new TreeFormatter();
+            subAddTree.append("keep.txt", FileMode.REGULAR_FILE, blob);
+            subAddTree.append("sub", FileMode.GITLINK, subCommit1);
+            ObjectId subAddTreeId = inserter.insert(subAddTree);
+            subAddCommitId = insertCommit(inserter, subAddTreeId, List.of(octopusCommitId), ident, "add submodule");
+
+            TreeFormatter subUpdateTree = new TreeFormatter();
+            subUpdateTree.append("keep.txt", FileMode.REGULAR_FILE, blob);
+            subUpdateTree.append("sub", FileMode.GITLINK, subCommit2);
+            ObjectId subUpdateTreeId = inserter.insert(subUpdateTree);
+            subUpdateCommitId = insertCommit(inserter, subUpdateTreeId, List.of(subAddCommitId), ident, "update submodule");
+            inserter.flush();
+
+            RefUpdate refUpdate = git.getRepository().updateRef("refs/heads/main");
+            refUpdate.setNewObjectId(subUpdateCommitId);
+            refUpdate.setForceUpdate(true);
+            assertThat(refUpdate.forceUpdate()).isEqualTo(RefUpdate.Result.FORCED);
+        }
+
+        getQueryRunner().createCatalog("git_edges", "git", ImmutableMap.of(
+                "git.url", repoDir.toUri().toString(),
+                "git.allowed-schemes", "file",
+                "git.cache-directory", tempDir.resolve("cache").toString()));
+
+        // deleted_lines > 0 on both modified and deleted files
+        assertThat(query("SELECT path_name, old_path_name, change_type, added_lines, deleted_lines FROM git_edges.default.diff_stats WHERE commit_id = '%s'".formatted(deleteCommitId.name())))
+                .matches(
+                        """
+                        VALUES
+                            (VARCHAR 'keep.txt', VARCHAR 'keep.txt', VARCHAR 'modified', 1, 2),
+                            (CAST(NULL AS varchar), VARCHAR 'remove.txt', VARCHAR 'deleted', 0, 3)
+                        """);
+        assertThat(query("SELECT added_lines, deleted_lines, changed_files FROM git_edges.default.commit_stats WHERE object_id = '%s'".formatted(deleteCommitId.name())))
+                .matches("VALUES (BIGINT '1', BIGINT '5', BIGINT '2')");
+
+        // octopus merge preserves all 3 parents in order and diffs against first parent
+        assertThat(query("SELECT parents FROM git_edges.default.commits WHERE object_id = '%s'".formatted(octopusCommitId.name())))
+                .matches("VALUES ARRAY[VARCHAR '%s', VARCHAR '%s', VARCHAR '%s']".formatted(parent1Id.name(), parent2Id.name(), parent3Id.name()));
+        assertThat(query("SELECT old_commit_id, path_name, change_type, added_lines, deleted_lines FROM git_edges.default.diff_stats WHERE commit_id = '%s'".formatted(octopusCommitId.name())))
+                .matches("VALUES (VARCHAR '%s', VARCHAR 'keep.txt', VARCHAR 'modified', 1, 3)".formatted(parent1Id.name()));
+
+        // submodule entries in trees and diff_stats
+        assertThat(query("SELECT file_mode, mode, object_id FROM git_edges.default.trees WHERE commit_id = '%s' AND path_name = 'sub'".formatted(subAddCommitId.name())))
+                .matches("VALUES (VARCHAR 'submodule', VARCHAR '160000', VARCHAR '%s')".formatted(subCommit1.name()));
+        assertThat(query("SELECT path_name, change_type, added_lines, deleted_lines FROM git_edges.default.diff_stats WHERE commit_id = '%s'".formatted(subAddCommitId.name())))
+                .matches("VALUES (VARCHAR 'sub', VARCHAR 'added', 1, 0)");
+        assertThat(query("SELECT path_name, change_type, added_lines, deleted_lines FROM git_edges.default.diff_stats WHERE commit_id = '%s'".formatted(subUpdateCommitId.name())))
+                .matches("VALUES (VARCHAR 'sub', VARCHAR 'modified', 1, 1)");
+    }
+
+    @Test
+    void testShowStatsRefreshesAfterUpstreamChange(@TempDir Path cacheDirectory)
+            throws Exception
+    {
+        try (TestingGitRepository upstream = new TestingGitRepository()) {
+            getQueryRunner().createCatalog("git_stats_fresh", "git", ImmutableMap.of(
+                    "git.url", upstream.getUri().toString(),
+                    "git.allowed-schemes", "file",
+                    "git.cache-directory", cacheDirectory.toString(),
+                    "git.fetch-interval", "0s"));
+
+            assertThat(computeActual("SHOW STATS FOR git_stats_fresh.default.commits").getMaterializedRows())
+                    .filteredOn(row -> row.getField(0) == null)
+                    .extracting(row -> row.getField(4))
+                    .containsExactly(8.0);
+
+            upstream.addEmptyCommit("Stats freshness commit");
+
+            // repeated SHOW STATS without an intervening table scan must pick up the new commit
+            assertThat(computeActual("SHOW STATS FOR git_stats_fresh.default.commits").getMaterializedRows())
+                    .filteredOn(row -> row.getField(0) == null)
+                    .extracting(row -> row.getField(4))
+                    .containsExactly(9.0);
+        }
+    }
+
+    private static ObjectId insertCommit(ObjectInserter inserter, ObjectId treeId, List<ObjectId> parents, PersonIdent ident, String message)
+            throws IOException
+    {
+        CommitBuilder builder = new CommitBuilder();
+        builder.setTreeId(treeId);
+        builder.setParentIds(parents);
+        builder.setAuthor(ident);
+        builder.setCommitter(ident);
+        builder.setMessage(message);
+        return inserter.insert(builder);
     }
 
     private String blobId(RevCommit commit, String path)
