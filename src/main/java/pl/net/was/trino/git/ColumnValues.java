@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalDouble;
+import java.util.OptionalLong;
 
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
@@ -104,6 +105,15 @@ final class ColumnValues
         BIGINT.writeLong(out, value);
     }
 
+    static void writeOptionalBigint(BlockBuilder out, OptionalLong value)
+    {
+        if (value.isEmpty()) {
+            out.appendNull();
+            return;
+        }
+        BIGINT.writeLong(out, value.orElseThrow());
+    }
+
     static void writeOptionalDouble(BlockBuilder out, OptionalDouble value)
     {
         if (value.isEmpty()) {
@@ -179,4 +189,21 @@ final class ColumnValues
             }
         });
     }
+
+    static void writeHunkRows(BlockBuilder out, List<DiffHunk> hunks)
+    {
+        ((ArrayBlockBuilder) out).buildEntry(elementBuilder -> {
+            RowBlockBuilder rowBuilder = (RowBlockBuilder) elementBuilder;
+            for (DiffHunk hunk : hunks) {
+                rowBuilder.buildEntry(fieldBuilders -> {
+                    INTEGER.writeLong(fieldBuilders.get(0), hunk.oldStart());
+                    INTEGER.writeLong(fieldBuilders.get(1), hunk.oldLines());
+                    INTEGER.writeLong(fieldBuilders.get(2), hunk.newStart());
+                    INTEGER.writeLong(fieldBuilders.get(3), hunk.newLines());
+                });
+            }
+        });
+    }
+
+    record DiffHunk(int oldStart, int oldLines, int newStart, int newLines) {}
 }

@@ -65,7 +65,25 @@ final class TestGitConnectorQueries
     void testShowTables()
     {
         assertThat(query("SHOW TABLES"))
-                .matches("VALUES VARCHAR 'branches', VARCHAR 'commit_stats', VARCHAR 'commits', VARCHAR 'diff_stats', VARCHAR 'idents', VARCHAR 'objects', VARCHAR 'tags', VARCHAR 'trees'");
+                .matches(
+                        """
+                        VALUES
+                            VARCHAR 'branches',
+                            VARCHAR 'commit_stats',
+                            VARCHAR 'commits',
+                            VARCHAR 'config',
+                            VARCHAR 'diff_stats',
+                            VARCHAR 'diffs',
+                            VARCHAR 'files',
+                            VARCHAR 'idents',
+                            VARCHAR 'notes',
+                            VARCHAR 'objects',
+                            VARCHAR 'reflog',
+                            VARCHAR 'refs',
+                            VARCHAR 'submodules',
+                            VARCHAR 'tags',
+                            VARCHAR 'trees'
+                        """);
     }
 
     @Test
@@ -78,9 +96,16 @@ final class TestGitConnectorQueries
                             (VARCHAR 'branches', VARCHAR 'BASE TABLE'),
                             (VARCHAR 'commit_stats', VARCHAR 'BASE TABLE'),
                             (VARCHAR 'commits', VARCHAR 'BASE TABLE'),
+                            (VARCHAR 'config', VARCHAR 'BASE TABLE'),
                             (VARCHAR 'diff_stats', VARCHAR 'BASE TABLE'),
+                            (VARCHAR 'diffs', VARCHAR 'BASE TABLE'),
+                            (VARCHAR 'files', VARCHAR 'BASE TABLE'),
                             (VARCHAR 'idents', VARCHAR 'BASE TABLE'),
+                            (VARCHAR 'notes', VARCHAR 'BASE TABLE'),
                             (VARCHAR 'objects', VARCHAR 'BASE TABLE'),
+                            (VARCHAR 'reflog', VARCHAR 'BASE TABLE'),
+                            (VARCHAR 'refs', VARCHAR 'BASE TABLE'),
+                            (VARCHAR 'submodules', VARCHAR 'BASE TABLE'),
                             (VARCHAR 'tags', VARCHAR 'BASE TABLE'),
                             (VARCHAR 'trees', VARCHAR 'BASE TABLE')
                         """);

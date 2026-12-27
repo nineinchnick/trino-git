@@ -65,11 +65,11 @@ public class GitTableStatistics
     {
         GitClient.Table table = GitClient.Table.fromName(handle.tableName());
         if (handle.constraint().isNone()) {
-            return buildStatistics(table, gitTable, 0.0, 0.0, new RepoStats(0, 0, 0, 0));
+            return buildStatistics(table, gitTable, 0.0, 0.0, new RepoStats(0, 0, 0, 0, 0));
         }
         Optional<List<String>> ids = table.getIdColumn().flatMap(idColumn -> GitMetadata.getIds(handle.constraint(), idColumn));
         if (ids.isPresent() && ids.orElseThrow().isEmpty()) {
-            return buildStatistics(table, gitTable, 0.0, 0.0, new RepoStats(0, 0, 0, 0));
+            return buildStatistics(table, gitTable, 0.0, 0.0, new RepoStats(0, 0, 0, 0, 0));
         }
 
         RepoStats stats = getRepoStats(handle.schemaName());
@@ -80,13 +80,19 @@ public class GitTableStatistics
         double rowCount = switch (table) {
             case BRANCHES -> estimateRefTable(handle, stats.branchCount());
             case TAGS -> estimateRefTable(handle, stats.tagCount());
+            case REFS -> estimateRefTable(handle, stats.refCount());
             case COMMITS, COMMIT_STATS -> commitsEstimate;
             case IDENTS -> Math.max(1.0, Math.min((double) stats.commitCount(), Math.ceil(stats.commitCount() / 10.0)));
-            case DIFF_STATS -> commitsEstimate * ESTIMATED_FILES_PER_COMMIT;
+            case DIFF_STATS, DIFFS -> commitsEstimate * ESTIMATED_FILES_PER_COMMIT;
             case TREES -> commitsEstimate * Math.max(1.0, (double) stats.headTreeEntries());
+            case FILES -> Math.max(1.0, (double) stats.headTreeEntries());
             case OBJECTS -> ids.isPresent()
                     ? ids.orElseThrow().size()
                     : Math.max((double) stats.headTreeEntries(), stats.commitCount() * 2.0);
+            case SUBMODULES -> Math.max(1.0, commitsEstimate);
+            case NOTES -> Math.max(1.0, Math.ceil(stats.commitCount() / 10.0));
+            case CONFIG -> 10.0;
+            case REFLOG -> Math.max(1.0, (double) stats.branchCount() * 2.0);
         };
         if (handle.limit().isPresent()) {
             rowCount = Math.min(rowCount, (double) handle.limit().orElseThrow());
@@ -137,14 +143,29 @@ public class GitTableStatistics
             case COMMITS -> !columnName.equals("signature_type") && !columnName.equals("signature");
             case COMMIT_STATS -> !columnName.equals("similarity_score");
             case TREES -> true;
+            case FILES -> !columnName.equals("size")
+                    && !columnName.equals("is_binary")
+                    && !columnName.equals("contents")
+                    && !columnName.equals("text");
             case BRANCHES -> !columnName.equals("is_merged") && !columnName.equals("ahead_of_head") && !columnName.equals("behind_head");
             case TAGS -> columnName.equals("object_id")
                     || columnName.equals("name")
                     || columnName.equals("is_annotated")
                     || columnName.equals("target_type")
                     || columnName.equals("is_signed");
+            case REFS -> columnName.equals("name") || columnName.equals("ref_type") || columnName.equals("is_symbolic");
             case DIFF_STATS -> columnName.equals("commit_id") || columnName.equals("change_type") || columnName.equals("similarity_score");
+            case DIFFS -> columnName.equals("commit_id")
+                    || columnName.equals("change_type")
+                    || columnName.equals("similarity_score")
+                    || columnName.equals("patch")
+                    || columnName.equals("is_truncated")
+                    || columnName.equals("hunks");
             case OBJECTS -> columnName.equals("object_id") || columnName.equals("size") || columnName.equals("is_binary");
+            case SUBMODULES -> columnName.equals("commit_id") || columnName.equals("path");
+            case NOTES -> !columnName.equals("contents");
+            case CONFIG -> !columnName.equals("subsection") && !columnName.equals("value");
+            case REFLOG -> true;
             case IDENTS -> true;
         };
     }
@@ -167,7 +188,7 @@ public class GitTableStatistics
             case "path_name", "old_path_name", "file_name" -> Math.min(rowCount, Math.max(1.0, (double) stats.headTreeEntries()));
             case "author_name", "author_email", "committer_name", "committer_email", "email" -> Math.min(rowCount, Math.max(1.0, Math.ceil(commitsEstimate / 10.0)));
             case "change_type", "file_mode", "mode" -> Math.min(rowCount, 5.0);
-            case "is_merged", "is_head", "is_merge", "is_signed", "is_annotated", "is_binary" -> Math.min(rowCount, 2.0);
+            case "is_merged", "is_head", "is_merge", "is_signed", "is_annotated", "is_binary", "is_symbolic", "is_truncated" -> Math.min(rowCount, 2.0);
             case "depth" -> Math.min(rowCount, 10.0);
             default -> rowCount;
         };
@@ -176,13 +197,13 @@ public class GitTableStatistics
     private static double averageBytes(String columnName)
     {
         return switch (columnName) {
-            case "object_id", "commit_id", "tree_id" -> 40.0;
+            case "object_id", "commit_id", "tree_id", "old_commit_id", "old_object_id", "peeled_object_id", "target_object_id", "note_object_id", "submodule_commit_id" -> 40.0;
             case "message" -> 64.0;
-            case "subject" -> 48.0;
-            case "path_name", "old_path_name" -> 32.0;
-            case "contents", "text" -> 1024.0;
+            case "subject", "comment" -> 48.0;
+            case "path", "path_name", "old_path_name", "directory" -> 32.0;
+            case "contents", "text", "patch" -> 1024.0;
             case "signature" -> 512.0;
-            case "file_name", "name", "short_name", "author_name", "committer_name", "author_email", "committer_email", "email", "tagger_name", "tagger_email" -> 24.0;
+            case "file_name", "name", "short_name", "ref_name", "note_ref", "author_name", "committer_name", "author_email", "committer_email", "email", "tagger_name", "tagger_email", "who_name", "who_email" -> 24.0;
             default -> 16.0;
         };
     }
@@ -302,12 +323,12 @@ public class GitTableStatistics
                 }
             }
         }
-        return new RepoStats(branchCount, tagCount, commitCount, headTreeEntries);
+        return new RepoStats(branchCount, tagCount, refs.size(), commitCount, headTreeEntries);
     }
 
     private record StatsKey(String repositoryKey, long generation) {}
 
     private record CachedStats(long generation, long revision, RepoStats stats) {}
 
-    private record RepoStats(long branchCount, long tagCount, long commitCount, long headTreeEntries) {}
+    private record RepoStats(long branchCount, long tagCount, long refCount, long commitCount, long headTreeEntries) {}
 }

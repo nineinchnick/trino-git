@@ -40,6 +40,11 @@ public interface GitTableReader<T>
      */
     RowIterator<T> read(Git repo, List<Ref> refs, ScanFilter filter);
 
+    default RowIterator<T> read(Git repo, List<Ref> refs, ScanFilter filter, List<GitColumnHandle> projectedColumns)
+    {
+        return read(repo, refs, filter);
+    }
+
     default ConnectorPageSource createPageSource(
             List<GitColumnHandle> columnHandles,
             Git repo,
@@ -57,7 +62,7 @@ public interface GitTableReader<T>
                 })
                 .collect(toImmutableList());
         return new GitPageSource<>(
-                read(repo, refs, filter),
+                read(repo, refs, filter, columnHandles),
                 selected.stream().map(column -> column.column().type()).collect(toImmutableList()),
                 selected.stream().map(TableColumn::writer).collect(toImmutableList()),
                 dynamicFilter,

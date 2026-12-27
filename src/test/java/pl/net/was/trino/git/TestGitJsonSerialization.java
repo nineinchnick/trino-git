@@ -121,15 +121,18 @@ public class TestGitJsonSerialization
         assertThat(latestJson).doesNotContain("retainedSizeInBytes");
         assertThat(codec.fromJson(latestJson)).isEqualTo(latest);
 
-        Snapshot pinned = new Snapshot(
+        Snapshot pinned = Snapshot.pinned(
                 11,
-                Optional.of(Map.of(
+                Map.of(
                         "refs/heads/main", "0123456789abcdef0123456789abcdef01234567",
-                        "refs/tags/v1.0", "fedcba9876543210fedcba9876543210fedcba98")),
-                Optional.of("refs/heads/main"));
+                        "refs/tags/v1.0", "fedcba9876543210fedcba9876543210fedcba98"),
+                Map.of(
+                        "HEAD", "refs/heads/main",
+                        "refs/remotes/origin/HEAD", "refs/heads/main"));
         String pinnedJson = codec.toJson(pinned);
         assertThat(pinnedJson).doesNotContain("retainedSizeInBytes");
         assertThat(codec.fromJson(pinnedJson)).isEqualTo(pinned);
+        assertThat(pinned.symbolicTargets()).containsEntry("refs/remotes/origin/HEAD", "refs/heads/main");
     }
 
     @Test
@@ -154,5 +157,13 @@ public class TestGitJsonSerialization
                         packDateTimeWithZone(1_700_000_000_000L, UTC_KEY))), false)));
         GitTableHandle commitsHandle = new GitTableHandle("default", "commits", commitConstraint, OptionalLong.of(10));
         assertThat(codec.fromJson(codec.toJson(commitsHandle))).isEqualTo(commitsHandle);
+
+        GitTableHandle versionedRefHandle = new GitTableHandle("default", "files", TupleDomain.all())
+                .withVersion(Optional.of(GitTableHandle.TableVersion.forRef("v1.0")));
+        assertThat(codec.fromJson(codec.toJson(versionedRefHandle))).isEqualTo(versionedRefHandle);
+
+        GitTableHandle versionedTimeHandle = new GitTableHandle("default", "files", TupleDomain.all())
+                .withVersion(Optional.of(GitTableHandle.TableVersion.forTimestamp(1_700_000_000L)));
+        assertThat(codec.fromJson(codec.toJson(versionedTimeHandle))).isEqualTo(versionedTimeHandle);
     }
 }

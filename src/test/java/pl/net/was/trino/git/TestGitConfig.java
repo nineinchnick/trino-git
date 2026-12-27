@@ -80,7 +80,8 @@ public class TestGitConfig
                 .setPackCacheSize(DataSize.of(64, MEGABYTE))
                 .setDeltaBaseCacheSize(DataSize.of(10, MEGABYTE))
                 .setPackWindowSize(DataSize.of(64, KILOBYTE))
-                .setMaxBlobSize(DataSize.of(10, MEGABYTE)));
+                .setMaxBlobSize(DataSize.of(10, MEGABYTE))
+                .setMaxPatchBytes(DataSize.of(1, MEGABYTE)));
     }
 
     @Test
@@ -121,7 +122,8 @@ public class TestGitConfig
                 .put("git.pack-cache-size", "256MB")
                 .put("git.delta-base-cache-size", "128MB")
                 .put("git.pack-window-size", "16kB")
-                .put("git.max-blob-size", "20MB");
+                .put("git.max-blob-size", "20MB")
+                .put("git.max-patch-bytes", "512kB");
 
         Map<String, String> withKeyPath = ImmutableMap.<String, String>builder()
                 .putAll(common.buildOrThrow())
@@ -562,6 +564,7 @@ public class TestGitConfig
                 .setPackCacheSize(DataSize.of(256, MEGABYTE))
                 .setDeltaBaseCacheSize(DataSize.of(128, MEGABYTE))
                 .setPackWindowSize(DataSize.of(16, KILOBYTE))
-                .setMaxBlobSize(DataSize.of(20, MEGABYTE));
+                .setMaxBlobSize(DataSize.of(20, MEGABYTE))
+                .setMaxPatchBytes(DataSize.of(512, KILOBYTE));
     }
 }

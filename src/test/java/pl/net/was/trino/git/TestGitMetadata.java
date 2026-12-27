@@ -166,9 +166,16 @@ public class TestGitMetadata
                 new SchemaTableName("default", "commits"),
                 new SchemaTableName("default", "branches"),
                 new SchemaTableName("default", "commit_stats"),
+                new SchemaTableName("default", "config"),
                 new SchemaTableName("default", "diff_stats"),
+                new SchemaTableName("default", "diffs"),
+                new SchemaTableName("default", "files"),
                 new SchemaTableName("default", "idents"),
+                new SchemaTableName("default", "notes"),
                 new SchemaTableName("default", "objects"),
+                new SchemaTableName("default", "reflog"),
+                new SchemaTableName("default", "refs"),
+                new SchemaTableName("default", "submodules"),
                 new SchemaTableName("default", "tags"),
                 new SchemaTableName("default", "trees")));
 

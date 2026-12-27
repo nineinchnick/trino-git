@@ -29,12 +29,19 @@ import io.trino.spi.connector.Constraint;
 import io.trino.spi.connector.DynamicFilterSnapshot;
 import io.trino.spi.connector.FixedSplitSource;
 import io.trino.spi.predicate.TupleDomain;
+import org.eclipse.jgit.errors.AmbiguousObjectException;
+import org.eclipse.jgit.errors.MissingObjectException;
+import org.eclipse.jgit.lib.AbbreviatedObjectId;
 import org.eclipse.jgit.lib.ObjectId;
+import org.eclipse.jgit.lib.ObjectReader;
+import org.eclipse.jgit.lib.Ref;
 import org.eclipse.jgit.lib.Repository;
 import org.eclipse.jgit.revwalk.RevCommit;
+import org.eclipse.jgit.revwalk.RevObject;
 import org.eclipse.jgit.revwalk.RevWalk;
 
 import java.io.IOException;
+import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
@@ -42,9 +49,16 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
 
+import static io.trino.spi.StandardErrorCode.INVALID_ARGUMENTS;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.CompletableFuture.completedFuture;
+import static org.eclipse.jgit.lib.Constants.HEAD;
+import static org.eclipse.jgit.lib.Constants.OBJ_COMMIT;
+import static org.eclipse.jgit.lib.Constants.R_HEADS;
+import static org.eclipse.jgit.lib.Constants.R_REFS;
+import static org.eclipse.jgit.lib.Constants.R_REMOTES;
+import static org.eclipse.jgit.lib.Constants.R_TAGS;
 import static pl.net.was.trino.git.CommitWalks.filterReachableCommits;
 import static pl.net.was.trino.git.CommitWalks.walkCommits;
 import static pl.net.was.trino.git.GitErrorCode.GIT_READ_ERROR;
@@ -94,6 +108,8 @@ public class GitSplitManager
         return new GitDynamicFilteringSplitSource(dynamicFilterSnapshot -> getSplitSource(table, snapshot, dynamicFilterSnapshot));
     }
 
+    private static final Set<String> FILES_BLOB_COLUMNS = Set.of("size", "is_binary", "contents", "text", "attributes");
+
     static void validatePartialCloneSupport(
             RepositorySpec spec,
             GitRepositoryManager.RepositoryCapabilities capabilities,
@@ -101,7 +117,9 @@ public class GitSplitManager
             List<GitColumnHandle> projectedColumns)
     {
         if (capabilities.shallow()
-                && (gitTable == GitClient.Table.DIFF_STATS || gitTable == GitClient.Table.COMMIT_STATS)) {
+                && (gitTable == GitClient.Table.DIFF_STATS
+                || gitTable == GitClient.Table.COMMIT_STATS
+                || gitTable == GitClient.Table.DIFFS)) {
             throw new TrinoException(
                     NOT_SUPPORTED,
                     "Table '%s' is not supported on shallow clone '%s' because shallow boundary commits lack parent history"
@@ -113,7 +131,10 @@ public class GitSplitManager
         String filter = capabilities.effectiveFilter().orElseThrow();
         if (gitTable == GitClient.Table.OBJECTS
                 || gitTable == GitClient.Table.DIFF_STATS
-                || gitTable == GitClient.Table.COMMIT_STATS) {
+                || gitTable == GitClient.Table.COMMIT_STATS
+                || gitTable == GitClient.Table.DIFFS
+                || gitTable == GitClient.Table.SUBMODULES
+                || gitTable == GitClient.Table.NOTES) {
             throw new TrinoException(
                     NOT_SUPPORTED,
                     "Table '%s' is not supported on filtered partial clone '%s' (filter='%s') because omitted objects are not fetched on demand"
@@ -134,6 +155,24 @@ public class GitSplitManager
                                 .formatted(spec.schemaName(), filter));
             }
         }
+        if (gitTable == GitClient.Table.FILES) {
+            if (!blobOnlyFilter) {
+                throw new TrinoException(
+                        NOT_SUPPORTED,
+                        "Table 'files' is not supported on non-blob partial clone '%s' (filter='%s') because omitted trees are not fetched on demand"
+                                .formatted(spec.schemaName(), filter));
+            }
+            Optional<String> unsupportedColumn = projectedColumns.stream()
+                    .map(GitColumnHandle::columnName)
+                    .filter(FILES_BLOB_COLUMNS::contains)
+                    .findFirst();
+            if (unsupportedColumn.isPresent()) {
+                throw new TrinoException(
+                        NOT_SUPPORTED,
+                        "Column 'files.%s' is not supported on filtered partial clone '%s' (filter='%s') because blobs may be omitted"
+                                .formatted(unsupportedColumn.orElseThrow(), spec.schemaName(), filter));
+            }
+        }
         if (gitTable == GitClient.Table.IDENTS && !blobOnlyFilter) {
             throw new TrinoException(
                     NOT_SUPPORTED,
@@ -150,7 +189,8 @@ public class GitSplitManager
         for (ColumnHandle column : dynamicFilterColumns) {
             String columnName = ((GitColumnHandle) column).columnName();
             if (gitTable.getIdColumn().map(columnName::equals).orElse(false)
-                    || gitTable.getPathColumn().map(columnName::equals).orElse(false)) {
+                    || gitTable.getPathColumn().map(columnName::equals).orElse(false)
+                    || ((gitTable == GitClient.Table.TREES || gitTable == GitClient.Table.FILES) && "depth".equals(columnName))) {
                 return true;
             }
         }
@@ -191,6 +231,15 @@ public class GitSplitManager
             }
             Snapshot objectSplitSnapshot = Snapshot.latest(snapshot.refreshGeneration());
             return new LazySplitSource(splits(table, objectSplitSnapshot, Optional.empty(), existingIds.iterator()), () -> {});
+        }
+        if (gitTable == GitClient.Table.FILES) {
+            Repository repository = repositoryManager.getRepository(table.schemaName(), snapshot).getRepository();
+            Optional<String> commitId = resolveFilesCommit(table.schemaName(), repository, snapshot, table.version());
+            if (commitId.isEmpty()) {
+                return new FixedSplitSource(List.of());
+            }
+            Snapshot singleCommitSnapshot = Snapshot.latest(snapshot.refreshGeneration());
+            return new FixedSplitSource(List.of(newSplit(table, Optional.of(List.of(commitId.orElseThrow())), dynamicPaths, singleCommitSnapshot)));
         }
         if (!gitTable.isSplitByCommits()) {
             return new FixedSplitSource(List.of(newSplit(table, ids, dynamicPaths, snapshot)));
@@ -233,6 +282,135 @@ public class GitSplitManager
         catch (Throwable t) {
             revWalk.close();
             throw t;
+        }
+    }
+
+    private static Optional<String> resolveFilesCommit(String schemaName, Repository repository, Snapshot snapshot, Optional<GitTableHandle.TableVersion> version)
+    {
+        try {
+            List<Ref> refs = snapshot.getRefs(repository);
+            if (version.isEmpty()) {
+                return resolveHeadCommit(repository, refs);
+            }
+            GitTableHandle.TableVersion target = version.orElseThrow();
+            if (target.kind() == GitTableHandle.TableVersion.Kind.REF) {
+                return Optional.of(resolveRefVersionCommit(repository, refs, target.ref().orElseThrow()));
+            }
+            return resolveTimestampCommit(schemaName, repository, refs, target.epochSeconds().orElseThrow());
+        }
+        catch (IOException e) {
+            throw new TrinoException(GIT_READ_ERROR, "Failed to resolve version for files table", e);
+        }
+    }
+
+    private static Optional<String> resolveHeadCommit(Repository repository, List<Ref> refs)
+            throws IOException
+    {
+        Optional<ObjectId> headId = refs.stream()
+                .filter(ref -> HEAD.equals(ref.getName()) && ref.getObjectId() != null)
+                .map(Ref::getObjectId)
+                .findFirst();
+        if (headId.isEmpty()) {
+            return Optional.empty();
+        }
+        try (RevWalk walk = new RevWalk(repository)) {
+            walk.setRetainBody(false);
+            RevObject peeled = TagsTable.peelTagChain(walk, walk.parseAny(headId.orElseThrow()));
+            return peeled.getType() == OBJ_COMMIT ? Optional.of(walk.parseCommit(peeled).getName()) : Optional.empty();
+        }
+    }
+
+    private static String resolveRefVersionCommit(Repository repository, List<Ref> refs, String refSpec)
+            throws IOException
+    {
+        // follow gitrevisions(7) precedence: exact ref, refs/<name>, refs/tags/<name>, refs/heads/<name>, refs/remotes/<name>, refs/remotes/<name>/HEAD
+        boolean resolvedFromRefs = true;
+        ObjectId candidate = findRefObjectId(refs, refSpec)
+                .or(() -> findRefObjectId(refs, R_REFS + refSpec))
+                .or(() -> findRefObjectId(refs, R_TAGS + refSpec))
+                .or(() -> findRefObjectId(refs, R_HEADS + refSpec))
+                .or(() -> findRefObjectId(refs, R_REMOTES + refSpec))
+                .or(() -> findRefObjectId(refs, R_REMOTES + refSpec + "/" + HEAD))
+                .orElse(null);
+
+        if (candidate == null && AbbreviatedObjectId.isId(refSpec) && refSpec.length() >= 4) {
+            resolvedFromRefs = false;
+            if (ObjectId.isId(refSpec)) {
+                ObjectId exact = ObjectId.fromString(refSpec);
+                if (repository.getObjectDatabase().has(exact)) {
+                    candidate = exact;
+                }
+            }
+            else {
+                try (ObjectReader reader = repository.newObjectReader()) {
+                    Collection<ObjectId> matches = reader.resolve(AbbreviatedObjectId.fromString(refSpec));
+                    if (matches.size() == 1) {
+                        candidate = matches.iterator().next();
+                    }
+                    else if (matches.size() > 1) {
+                        throw new TrinoException(INVALID_ARGUMENTS, "Ambiguous version reference: " + refSpec);
+                    }
+                }
+            }
+        }
+        if (candidate == null) {
+            throw new TrinoException(INVALID_ARGUMENTS, "Unknown version reference: " + refSpec);
+        }
+        try (RevWalk walk = new RevWalk(repository)) {
+            walk.setRetainBody(false);
+            RevObject peeled = TagsTable.peelTagChain(walk, walk.parseAny(candidate));
+            if (peeled.getType() != OBJ_COMMIT) {
+                throw new TrinoException(INVALID_ARGUMENTS, "Version reference does not point to a commit: " + refSpec);
+            }
+            RevCommit commit = walk.parseCommit(peeled);
+            String commitName = commit.getName();
+            if (!resolvedFromRefs) {
+                walk.reset();
+                if (filterReachableCommits(walk, refs, List.of(commitName)).isEmpty()) {
+                    throw new TrinoException(INVALID_ARGUMENTS, "Unknown version reference: " + refSpec);
+                }
+            }
+            return commitName;
+        }
+        catch (MissingObjectException | AmbiguousObjectException e) {
+            throw new TrinoException(INVALID_ARGUMENTS, "Unknown version reference: " + refSpec, e);
+        }
+    }
+
+    private static Optional<ObjectId> findRefObjectId(List<Ref> refs, String name)
+    {
+        return refs.stream()
+                .filter(ref -> name.equals(ref.getName()) && ref.getObjectId() != null)
+                .map(Ref::getObjectId)
+                .findFirst();
+    }
+
+    private static Optional<String> resolveTimestampCommit(String schemaName, Repository repository, List<Ref> refs, long targetEpochSeconds)
+            throws IOException
+    {
+        Optional<String> headCommitId = resolveHeadCommit(repository, refs);
+        if (headCommitId.isEmpty()) {
+            return Optional.empty();
+        }
+        Set<ObjectId> shallowCommits = repository.getObjectDatabase().getShallowCommits();
+        try (RevWalk walk = new RevWalk(repository)) {
+            // follow first-parent mainline history of HEAD so time-travel does not jump onto unmerged side branches
+            RevCommit commit = walk.parseCommit(ObjectId.fromString(headCommitId.orElseThrow()));
+            while (commit != null) {
+                long commitEpochSeconds = commit.getCommitterIdent().getWhenAsInstant().getEpochSecond();
+                RevCommit firstParent = commit.getParentCount() > 0 ? commit.getParent(0) : null;
+                commit.disposeBody();
+                if (commitEpochSeconds <= targetEpochSeconds) {
+                    return Optional.of(commit.getName());
+                }
+                if (firstParent == null && !shallowCommits.isEmpty() && shallowCommits.contains(commit)) {
+                    throw new TrinoException(
+                            NOT_SUPPORTED,
+                            "Cannot resolve FOR TIMESTAMP AS OF before shallow clone boundary on '%s'".formatted(schemaName));
+                }
+                commit = firstParent != null ? walk.parseCommit(firstParent) : null;
+            }
+            return Optional.empty();
         }
     }
 

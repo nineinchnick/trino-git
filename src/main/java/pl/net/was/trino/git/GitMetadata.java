@@ -18,7 +18,6 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
 import io.airlift.slice.Slice;
-import io.trino.spi.StandardErrorCode;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ColumnMetadata;
@@ -31,6 +30,7 @@ import io.trino.spi.connector.ConnectorTableVersion;
 import io.trino.spi.connector.Constraint;
 import io.trino.spi.connector.ConstraintApplicationResult;
 import io.trino.spi.connector.LimitApplicationResult;
+import io.trino.spi.connector.PointerType;
 import io.trino.spi.connector.RelationColumnsMetadata;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.TableNotFoundException;
@@ -38,7 +38,17 @@ import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.statistics.TableStatistics;
+import io.trino.spi.type.LongTimestamp;
+import io.trino.spi.type.LongTimestampWithTimeZone;
+import io.trino.spi.type.TimestampType;
+import io.trino.spi.type.TimestampWithTimeZoneType;
+import io.trino.spi.type.Type;
+import io.trino.spi.type.VarcharType;
 
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -54,7 +64,11 @@ import java.util.regex.Pattern;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.MoreCollectors.onlyElement;
+import static io.trino.spi.StandardErrorCode.INVALID_ARGUMENTS;
+import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.type.DateTimeEncoding.unpackMillisUtc;
+import static io.trino.spi.type.DateType.DATE;
+import static java.lang.Math.floorDiv;
 import static java.util.Objects.requireNonNull;
 
 public class GitMetadata
@@ -90,8 +104,8 @@ public class GitMetadata
     @Override
     public GitTableHandle getTableHandle(ConnectorSession session, SchemaTableName tableName, Optional<ConnectorTableVersion> startVersion, Optional<ConnectorTableVersion> endVersion)
     {
-        if (startVersion.isPresent() || endVersion.isPresent()) {
-            throw new TrinoException(StandardErrorCode.NOT_SUPPORTED, "This connector does not support versioned tables");
+        if (startVersion.isPresent()) {
+            throw new TrinoException(NOT_SUPPORTED, "Time-travel version ranges are not supported");
         }
         if (!gitClient.getSchemaNames().contains(tableName.getSchemaName())) {
             return null;
@@ -102,7 +116,57 @@ public class GitMetadata
             return null;
         }
 
-        return new GitTableHandle(tableName.getSchemaName(), tableName.getTableName(), TupleDomain.all());
+        Optional<GitTableHandle.TableVersion> version = Optional.empty();
+        if (endVersion.isPresent()) {
+            if (!tableName.getTableName().equals(GitClient.Table.FILES.getName())) {
+                throw new TrinoException(NOT_SUPPORTED, "Table '%s' does not support versioned queries; use 'files' instead".formatted(tableName.getTableName()));
+            }
+            version = Optional.of(parseTableVersion(session, endVersion.orElseThrow()));
+        }
+
+        return new GitTableHandle(tableName.getSchemaName(), tableName.getTableName(), TupleDomain.all())
+                .withVersion(version);
+    }
+
+    private static GitTableHandle.TableVersion parseTableVersion(ConnectorSession session, ConnectorTableVersion version)
+    {
+        Type versionType = version.getVersionType();
+        if (version.getPointerType() == PointerType.TARGET_ID) {
+            if (versionType instanceof VarcharType) {
+                String ref = ((Slice) version.getVersion()).toStringUtf8().trim();
+                if (ref.isEmpty()) {
+                    throw new TrinoException(INVALID_ARGUMENTS, "Table version reference must not be empty");
+                }
+                return GitTableHandle.TableVersion.forRef(ref);
+            }
+            throw new TrinoException(NOT_SUPPORTED, "Unsupported type for table version: " + versionType.getDisplayName());
+        }
+        if (versionType.equals(DATE)) {
+            long epochSeconds = LocalDate.ofEpochDay((Long) version.getVersion())
+                    .atStartOfDay()
+                    .atZone(session.getTimeZoneKey().getZoneId())
+                    .toInstant()
+                    .getEpochSecond();
+            return GitTableHandle.TableVersion.forTimestamp(epochSeconds);
+        }
+        if (versionType instanceof TimestampType timestampType) {
+            long epochMicros = timestampType.isShort()
+                    ? (long) version.getVersion()
+                    : ((LongTimestamp) version.getVersion()).getEpochMicros();
+            long epochSecondsUtc = floorDiv(epochMicros, 1_000_000L);
+            long epochSeconds = LocalDateTime.ofInstant(Instant.ofEpochSecond(epochSecondsUtc), ZoneOffset.UTC)
+                    .atZone(session.getTimeZoneKey().getZoneId())
+                    .toInstant()
+                    .getEpochSecond();
+            return GitTableHandle.TableVersion.forTimestamp(epochSeconds);
+        }
+        if (versionType instanceof TimestampWithTimeZoneType timestampTzType) {
+            long epochMillis = timestampTzType.isShort()
+                    ? unpackMillisUtc((long) version.getVersion())
+                    : ((LongTimestampWithTimeZone) version.getVersion()).getEpochMillis();
+            return GitTableHandle.TableVersion.forTimestamp(floorDiv(epochMillis, 1_000L));
+        }
+        throw new TrinoException(NOT_SUPPORTED, "Unsupported temporal type for table version: " + versionType.getDisplayName());
     }
 
     @Override
@@ -221,7 +285,7 @@ public class GitMetadata
             return Optional.empty();
         }
         return Optional.of(new LimitApplicationResult<>(
-                new GitTableHandle(handle.schemaName(), handle.tableName(), handle.constraint(), OptionalLong.of(limit)),
+                handle.withLimit(OptionalLong.of(limit)),
                 false,
                 false));
     }
@@ -243,7 +307,7 @@ public class GitMetadata
                 .filter((column, domain) -> !isEnforced(gitTable, column, domain))
                 .transformKeys(ColumnHandle.class::cast);
         return Optional.of(new ConstraintApplicationResult<>(
-                new GitTableHandle(handle.schemaName(), handle.tableName(), newConstraint, handle.limit()),
+                handle.withConstraint(newConstraint),
                 unenforced,
                 constraint.getExpression(),
                 false));
@@ -303,9 +367,14 @@ public class GitMetadata
         return getValues(constraint, "change_type", false).map(ImmutableSet::copyOf);
     }
 
-    public static Optional<Set<String>> getRefNames(TupleDomain<GitColumnHandle> constraint)
+    public static Optional<Set<String>> getRefNames(TupleDomain<GitColumnHandle> constraint, GitClient.Table gitTable)
     {
-        return getValues(constraint, "name", false).map(ImmutableSet::copyOf);
+        String column = switch (gitTable) {
+            case NOTES -> "note_ref";
+            case REFLOG -> "ref_name";
+            default -> "name";
+        };
+        return getValues(constraint, column, false).map(ImmutableSet::copyOf);
     }
 
     public static CommitTimeBounds getCommitTimeBounds(TupleDomain<GitColumnHandle> constraint)
@@ -377,11 +446,11 @@ public class GitMetadata
             return !domain.isNullAllowed()
                     && (domain.isNullableDiscreteSet() || extractDirectoryPrefix(domain).isPresent());
         }
-        if (gitTable == GitClient.Table.TREES && name.equals("depth")) {
+        if ((gitTable == GitClient.Table.TREES || gitTable == GitClient.Table.FILES) && name.equals("depth")) {
             return !domain.isNullAllowed() && !domain.isAll() && !domain.isNone()
                     && !domain.getValues().getRanges().getSpan().isHighUnbounded();
         }
-        if (gitTable == GitClient.Table.DIFF_STATS && name.equals("old_path_name")) {
+        if ((gitTable == GitClient.Table.DIFF_STATS || gitTable == GitClient.Table.DIFFS) && name.equals("old_path_name")) {
             return domain.isNullableDiscreteSet() && !domain.isNullAllowed();
         }
         if ((gitTable == GitClient.Table.COMMITS || gitTable == GitClient.Table.COMMIT_STATS) && name.equals("commit_time")) {
@@ -396,10 +465,16 @@ public class GitMetadata
         if (gitTable.getIdColumn().map(name::equals).orElse(false) && domain.isNullableDiscreteSet()) {
             return true;
         }
-        if ((gitTable == GitClient.Table.BRANCHES || gitTable == GitClient.Table.TAGS) && name.equals("name")) {
+        if ((gitTable == GitClient.Table.BRANCHES || gitTable == GitClient.Table.TAGS || gitTable == GitClient.Table.REFS) && name.equals("name")) {
             return domain.isNullableDiscreteSet() && !domain.isNullAllowed();
         }
-        if (gitTable == GitClient.Table.DIFF_STATS && name.equals("change_type")) {
+        if (gitTable == GitClient.Table.NOTES && name.equals("note_ref")) {
+            return domain.isNullableDiscreteSet() && !domain.isNullAllowed();
+        }
+        if (gitTable == GitClient.Table.REFLOG && name.equals("ref_name")) {
+            return domain.isNullableDiscreteSet() && !domain.isNullAllowed();
+        }
+        if ((gitTable == GitClient.Table.DIFF_STATS || gitTable == GitClient.Table.DIFFS) && name.equals("change_type")) {
             return domain.isNullableDiscreteSet() && !domain.isNullAllowed();
         }
         return false;

@@ -139,7 +139,52 @@ public class TreesTable
 
     public record TreeEntry(Slice commitId, FileMode fileMode, int mode, Slice objectId, Slice fileName, String pathName, int depth, Supplier<Map<String, String>> attributes) {}
 
-    private static Slice formatMode(int mode)
+    static boolean matchesPathTargets(String path, byte[] fullPathBytes, boolean isSubtree, List<String> targets)
+    {
+        String fallbackPath = null;
+        for (String target : targets) {
+            if (path.equals(target) || isPathDescendant(path, target)) {
+                return true;
+            }
+            if (isSubtree && isPathDescendant(target, path)) {
+                return true;
+            }
+            // a valid UTF-8 directory with non-ASCII bytes can decode as ISO-8859-1 when concatenated with an invalid-UTF-8 child
+            if (isSubtree && hasNonAscii(fullPathBytes)) {
+                if (fallbackPath == null) {
+                    fallbackPath = new String(fullPathBytes, ISO_8859_1);
+                }
+                if (fallbackPath.equals(target) || isPathDescendant(fallbackPath, target) || isPathDescendant(target, fallbackPath)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasNonAscii(byte[] bytes)
+    {
+        for (byte value : bytes) {
+            if (value < 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isPathDescendant(String candidate, String directory)
+    {
+        return candidate.length() > directory.length()
+                && candidate.startsWith(directory)
+                && candidate.charAt(directory.length()) == '/';
+    }
+
+    static Slice formatFileMode(FileMode fileMode)
+    {
+        return FILE_MODES.getOrDefault(fileMode, UNKNOWN_FILE_MODE);
+    }
+
+    static Slice formatMode(int mode)
     {
         Slice cached = OCTAL_MODES.get(mode);
         return cached != null ? cached : utf8Slice("%06o".formatted(mode));
@@ -473,35 +518,7 @@ public class TreesTable
             if (pathTargets.isEmpty()) {
                 return true;
             }
-            String fallbackPath = null;
-            for (String target : pathTargets.orElseThrow()) {
-                if (path.equals(target) || isPathDescendant(path, target)) {
-                    return true;
-                }
-                if (isSubtree && isPathDescendant(target, path)) {
-                    return true;
-                }
-                // a valid UTF-8 directory with non-ASCII bytes can decode as ISO-8859-1 when concatenated with an invalid-UTF-8 child
-                if (isSubtree && hasNonAscii(fullPathBytes)) {
-                    if (fallbackPath == null) {
-                        fallbackPath = new String(fullPathBytes, ISO_8859_1);
-                    }
-                    if (fallbackPath.equals(target) || isPathDescendant(fallbackPath, target) || isPathDescendant(target, fallbackPath)) {
-                        return true;
-                    }
-                }
-            }
-            return false;
-        }
-
-        private static boolean hasNonAscii(byte[] bytes)
-        {
-            for (byte value : bytes) {
-                if (value < 0) {
-                    return true;
-                }
-            }
-            return false;
+            return matchesPathTargets(path, fullPathBytes, isSubtree, pathTargets.orElseThrow());
         }
 
         private static byte[] concatPath(byte[] prefix, byte[] name)
@@ -520,13 +537,6 @@ public class TreesTable
             byte[] withSlash = Arrays.copyOf(path, path.length + 1);
             withSlash[path.length] = '/';
             return withSlash;
-        }
-
-        private static boolean isPathDescendant(String path, String ancestor)
-        {
-            return path.length() > ancestor.length()
-                    && path.startsWith(ancestor)
-                    && path.charAt(ancestor.length()) == '/';
         }
 
         private static List<AttributesLayer> appendLayer(List<AttributesLayer> existing, AttributesLayer added)

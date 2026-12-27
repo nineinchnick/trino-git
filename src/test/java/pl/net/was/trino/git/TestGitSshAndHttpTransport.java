@@ -373,12 +373,23 @@ public class TestGitSshAndHttpTransport
                         .hasMessageContaining("trees.attributes");
                 assertThatThrownBy(() -> queryRunner.execute("SELECT * FROM git.blobless.idents"))
                         .hasMessageContaining(".mailmap");
+                assertThatThrownBy(() -> queryRunner.execute("SELECT count(*) FROM git.blobless.diffs"))
+                        .hasMessageContaining("not supported on filtered partial clone");
+                assertThatThrownBy(() -> queryRunner.execute("SELECT count(*) FROM git.blobless.submodules"))
+                        .hasMessageContaining("not supported on filtered partial clone");
+                assertThatThrownBy(() -> queryRunner.execute("SELECT count(*) FROM git.blobless.notes"))
+                        .hasMessageContaining("not supported on filtered partial clone");
+                assertThat(queryRunner.execute("SELECT count(*) FROM git.blobless.files WHERE path = 'c.txt'").getOnlyValue()).isEqualTo(1L);
+                assertThatThrownBy(() -> queryRunner.execute("SELECT path, contents FROM git.blobless.files"))
+                        .hasMessageContaining("files.contents");
 
-                // depth-only shallow clone allows commits/objects/trees but rejects diff_stats and commit_stats
+                // depth-only shallow clone allows commits/objects/trees but rejects diff_stats, commit_stats, and diffs
                 assertThat(queryRunner.execute("SELECT count(*) FROM git.shallow.commits").getOnlyValue()).isEqualTo(1L);
                 assertThatThrownBy(() -> queryRunner.execute("SELECT count(*) FROM git.shallow.diff_stats"))
                         .hasMessageContaining("not supported on shallow clone");
                 assertThatThrownBy(() -> queryRunner.execute("SELECT count(*) FROM git.shallow.commit_stats"))
+                        .hasMessageContaining("not supported on shallow clone");
+                assertThatThrownBy(() -> queryRunner.execute("SELECT count(*) FROM git.shallow.diffs"))
                         .hasMessageContaining("not supported on shallow clone");
 
                 // local_direct pointing at existing blobless or shallow clones enforces the same SQL protections
