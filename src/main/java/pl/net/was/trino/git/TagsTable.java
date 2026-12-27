@@ -100,6 +100,21 @@ public class TagsTable
         return current;
     }
 
+    static boolean isFilteredClone(Repository repository)
+    {
+        String partialClone = repository.getConfig().getString("extensions", null, "partialClone");
+        if (partialClone != null && !partialClone.isEmpty()) {
+            return true;
+        }
+        for (String remote : repository.getConfig().getSubsections("remote")) {
+            if (repository.getConfig().getString("remote", remote, "partialclonefilter") != null
+                    || repository.getConfig().getBoolean("remote", remote, "promisor", false)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static final class TagsIterator
             extends AbstractIterator<Tag>
             implements RowIterator<Tag>
@@ -163,21 +178,6 @@ public class TagsTable
             catch (IOException e) {
                 throw new TrinoException(GIT_READ_ERROR, "Failed to read tag " + tag.getName(), e);
             }
-        }
-
-        private static boolean isFilteredClone(Repository repository)
-        {
-            String partialClone = repository.getConfig().getString("extensions", null, "partialClone");
-            if (partialClone != null && !partialClone.isEmpty()) {
-                return true;
-            }
-            for (String remote : repository.getConfig().getSubsections("remote")) {
-                if (repository.getConfig().getString("remote", remote, "partialclonefilter") != null
-                        || repository.getConfig().getBoolean("remote", remote, "promisor", false)) {
-                    return true;
-                }
-            }
-            return false;
         }
 
         private void disposePreviousTag()

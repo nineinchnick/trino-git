@@ -13,6 +13,7 @@
  */
 package pl.net.was.trino.git;
 
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.function.Function;
 
@@ -31,6 +32,11 @@ public interface RowIterator<T>
 
     @Override
     void close();
+
+    static <T> RowIterator<T> empty()
+    {
+        return of(Collections.emptyIterator(), Function.identity(), () -> {});
+    }
 
     static <S, T> RowIterator<T> of(Iterator<S> source, Function<S, T> mapper, Runnable onClose)
     {
