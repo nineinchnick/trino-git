@@ -75,8 +75,15 @@ The catalog supports these properties:
 | `git.clone-depth`               | Maximum commit depth for shallow fetches (minimum `1`).                                                                                                                         |                                                       |
 | `git.filter`                    | Git partial clone filter spec, such as `blob:none` or `blob:limit=1m`.                                                                                                          |                                                       |
 | `git.fetch-refspecs`            | Comma-separated Git refspecs fetched into cached bare clones.                                                                                                                   | `+refs/heads/*:refs/heads/*,+refs/tags/*:refs/tags/*` |
-| `git.writable`                  | Configuration flag reserved for upcoming write support (`#330`-`#332`). Exposed in `git.system.repositories`; the connector is currently read-only.                              | `false`                                               |
-| `git.protected-branches`        | Comma-separated branch ref patterns reserved for upcoming write support (`#330`-`#332`).                                                                                         |                                                       |
+| `git.allow-writes`              | Master catalog switch enabling write operations on repositories that also set `writable=true`.                                                                                  | `false`                                               |
+| `git.writable`                  | Default per-repository writable flag (writes require both `git.allow-writes=true` and `writable=true`). Exposed in `git.system.repositories`.                                   | `false`                                               |
+| `git.protected-branches`        | Comma-separated branch glob patterns protected from writes and destructive updates (overridable per repository in `git.repositories-file`). `*` matches a single path segment (`release/*` matches `release/1.0`, not `release/2026/1.0`; use `release/**` for nested segments). | `main,master,release/*`                               |
+| `git.allow-protected-branch-writes` | Allow non-destructive fast-forward writes to branches matching `git.protected-branches`. Deleting or force-updating protected branches remains blocked.                     | `false`                                               |
+| `git.allow-force-push`          | Allow non-fast-forward ref updates and force-with-lease pushes when session property `allow_force_update=true`. Always enforces compare-and-swap expected remote OID leases (never blind force).          | `false`                                               |
+| `git.author-email-template`     | Template for default commit author and committer email addresses, supporting `${user}`.                                                                                         | `${user}@trino.local`                                 |
+| `git.allow-auto-commit-message` | Generate a default commit message when `commit_message` is omitted.                                                                                                             | `false`                                               |
+| `git.include-query-id-trailer`  | Append a `Trino-Query-Id: <query_id>` trailer to commits created by the connector.                                                                                              | `true`                                                |
+| `git.max-write-payload-bytes`   | Maximum total file-content payload size in bytes accepted by a single write operation (`1kB`-`1GB`); metadata inputs are bounded separately (max 10,000 changes, 4,096-byte paths, 1 MiB commit messages, 64 additional parents). | `64MB`                                                |
 | `git.cache-directory`           | Directory where every node clones `remote_clone` / `partial_clone` repositories. Must be a real directory owned by and accessible only by the user running Trino.               | `${java.io.tmpdir}/trino-git`                         |
 | `git.fetch-interval`            | Minimum time between fetching new commits from a repository, on every node. Set to `0s` to always fetch.                                                                        | `1m`                                                  |
 | `git.timeout`                   | Timeout for network operations when cloning or fetching a repository.                                                                                                           | `5m`                                                  |
@@ -412,7 +419,7 @@ Coordinator system table reporting live status and metadata for every configured
 | `schema_name`        | `varchar`                     | Configured schema name                                                             |
 | `url`                | `varchar`                     | Sanitized repository URL                                                           |
 | `mode`               | `varchar`                     | Storage mode: `remote_clone`, `local_direct`, or `partial_clone`                   |
-| `writable`           | `boolean`                     | Configured writable flag (reserved for upcoming write support; connector is currently read-only) |
+| `writable`           | `boolean`                     | Whether the repository is marked writable (writes also require catalog `git.allow-writes = true`) |
 | `head_ref`           | `varchar`                     | Symbolic `HEAD` target ref name, `NULL` if detached, unborn, or not loaded         |
 | `head_commit_id`     | `varchar`                     | Commit id pointed to by `HEAD`, `NULL` if unborn or not loaded                     |
 | `branch_count`       | `bigint`                      | Number of branches (`refs/heads/*`), `NULL` if not loaded                          |
@@ -480,6 +487,21 @@ Cache repository refs, bounded reachability and ancestry indexes, and scalar res
 * `git.system.resolve_ref(schema, revstr)` - resolves refs, reachable full/abbreviated SHAs, `~N`/`^N`, `^{type}` (including `^{object}`), and `rev:path`, returning `NULL` if unresolved. On filtered partial clones, abbreviated SHAs, non-commit/non-tag full SHAs, and paths requiring omitted trees fail with `NOT_SUPPORTED`.
 * `git.system."describe"(schema, ref)` (alias `git.system.git_describe(schema, ref)`) - describes `ref` from the nearest reachable annotated tag by commit count (`<tag>` or `<tag>-<n>-g<sha>`), or `NULL` if no annotated tag is reachable. Note: quote `"describe"` or use `git_describe` because `DESCRIBE` is a Trino SQL keyword.
 
+# Session Properties
+
+Write behavior can be configured per Trino session via `SET SESSION git.<property> = <value>` (used by upcoming SQL DML in `#331` and write procedures in `#332`):
+
+| Property                   | Type      | Description                                                                                                                                      | Default                                             |
+|----------------------------|-----------|--------------------------------------------------------------------------------------------------------------------------------------------------|-----------------------------------------------------|
+| `branch`                   | `varchar` | Target branch for write operations (short name or `refs/heads/...`).                                                                             | Repository symbolic `HEAD` branch                   |
+| `commit_message`           | `varchar` | Commit message for write operations (required unless `git.allow-auto-commit-message=true`).                                                      | `NULL`                                              |
+| `author_name`              | `varchar` | Commit author name.                                                                                                                              | Trino session user                                  |
+| `author_email`             | `varchar` | Commit author email.                                                                                                                             | Rendered `git.author-email-template`                |
+| `push`                     | `boolean` | Push commits and ref updates atomically to the remote with compare-and-swap expected-OID leases. Set `false` to stage local commits on the coordinator before pushing. | `true` for remote repos, `false` for `local_direct` |
+| `allow_empty_commit`       | `boolean` | Allow creating a commit with no tree changes.                                                                                                    | `false`                                             |
+| `create_branch_if_missing` | `boolean` | Create the target branch if it does not exist yet.                                                                                               | `false`                                             |
+| `allow_force_update`       | `boolean` | Allow non-fast-forward ref updates and force-with-lease pushes when `git.allow-force-push=true`.                                                 | `false`                                             |
+
 # Procedures
 
 * `CALL git.system.refresh()` - makes every node fetch new commits the next time it reads a repository,
@@ -495,6 +517,7 @@ Cache repository refs, bounded reachability and ancestry indexes, and scalar res
 * The connector provides lightweight table and column statistics so Trino can reorder joins such as `commits JOIN trees`.
 * Queries can return data up to `git.fetch-interval` old. All tables in one query read the same commits: the coordinator
   pins the refs of every repository when a query first reads it, so the coordinator keeps a clone too.
+* Write operations require both `git.allow-writes=true` and repository `writable=true`, are rejected on shallow/partial clones, on refs outside `git.fetch-refspecs`, and on branches checked out in non-bare `local_direct` repositories or linked worktrees, and do not support `RetryMode.RETRIES_ENABLED`. Unpushed changes created with `SET SESSION git.push = false` are staged durably in an isolated coordinator staging repository and remain invisible to distributed read snapshots and object lookups until pushed atomically to the remote (mixed update+delete batches must push deletions separately). Because Git's `receive-pack` protocol does not advertise arbitrary remote symbolic ref aliases, enforce matching server-side branch protection rules alongside `git.protected-branches`.
 
 # Build
 
