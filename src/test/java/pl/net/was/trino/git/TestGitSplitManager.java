@@ -94,6 +94,48 @@ public class TestGitSplitManager
         List<GitSplit> splits = getSplits(new GitTableHandle("default", "branches", TupleDomain.all()));
         assertThat(splits).hasSize(1);
         assertThat(splits.getFirst().commitIds()).isEmpty();
+        assertThat(splits.getFirst().getAffinityKey()).contains("default");
+    }
+
+    @Test
+    public void testSplitsFilteredObjects()
+    {
+        GitColumnHandle objectId = new GitColumnHandle("object_id", VARCHAR, 0);
+        // include 4 existing object ids plus 1 missing id; with commitsPerSplit=3 this yields 2 splits
+        TupleDomain<GitColumnHandle> constraint = TupleDomain.withColumnDomains(Map.of(objectId, multipleValues(VARCHAR, List.of(
+                utf8Slice(repository.getInitialCommit().getName()),
+                utf8Slice(repository.getMergeCommit().getName()),
+                utf8Slice(repository.getInitialCommit().getTree().getName()),
+                utf8Slice(repository.getMergeCommit().getTree().getName()),
+                utf8Slice("0000000000000000000000000000000000000000")))));
+        List<GitSplit> splits = getSplits(new GitTableHandle("default", "objects", constraint));
+        assertThat(splits).hasSize(2);
+        assertThat(splits).extracting(split -> split.commitIds().orElseThrow().size()).containsExactly(3, 1);
+        assertThat(splits).allSatisfy(split -> assertThat(split.snapshot().refs()).isEmpty());
+    }
+
+    @Test
+    public void testDisabledSplitAffinity()
+    {
+        GitConfig config = new GitConfig()
+                .setUrl(repository.getUri())
+                .setSplitAffinity(false);
+        GitSplitManager noAffinityManager = new GitSplitManager(new PinnedSnapshots(repositoryManager, new RefreshGenerations()), repositoryManager, config);
+        List<GitSplit> splits = new ArrayList<>();
+        try (ConnectorSplitSource splitSource = noAffinityManager.getSplits(
+                new GitTransactionHandle(randomUUID()),
+                SESSION,
+                new GitTableHandle("default", "branches", TupleDomain.all()),
+                Set.of(),
+                Constraint.alwaysTrue())) {
+            while (!splitSource.isFinished()) {
+                for (ConnectorSplit split : splitSource.getNextBatch(2, DynamicFilterSnapshot.EMPTY).join()) {
+                    splits.add((GitSplit) split);
+                }
+            }
+        }
+        assertThat(splits).hasSize(1);
+        assertThat(splits.getFirst().getAffinityKey()).isEmpty();
     }
 
     private List<GitSplit> getSplits(GitTableHandle table)

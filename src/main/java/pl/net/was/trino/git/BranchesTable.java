@@ -16,15 +16,18 @@ package pl.net.was.trino.git;
 import com.google.common.base.Suppliers;
 import io.trino.spi.TrinoException;
 import org.eclipse.jgit.api.Git;
+import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.Ref;
+import org.eclipse.jgit.lib.Repository;
 import org.eclipse.jgit.revwalk.RevCommit;
 import org.eclipse.jgit.revwalk.RevWalk;
 
 import java.io.IOException;
 import java.util.Comparator;
-import java.util.Iterator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Supplier;
 
 import static io.trino.spi.type.BooleanType.BOOLEAN;
@@ -55,7 +58,8 @@ public class BranchesTable
     @Override
     public RowIterator<Branch> read(Git repo, List<Ref> refs, ScanFilter filter)
     {
-        RevWalk walk = new RevWalk(repo.getRepository());
+        Repository repository = repo.getRepository();
+        RevWalk walk = new RevWalk(repository);
         walk.setRetainBody(false);
         Optional<RevCommit> head;
         try {
@@ -65,12 +69,47 @@ public class BranchesTable
             walk.close();
             throw new TrinoException(GIT_READ_ERROR, "Failed to read HEAD", e);
         }
-        Iterator<Ref> branches = refs.stream()
+        List<Ref> branches = refs.stream()
                 .filter(ref -> ref.getName().startsWith(R_HEADS))
                 .filter(ref -> filter.refNames().map(names -> names.contains(ref.getName())).orElse(true))
                 .sorted(Comparator.comparing(Ref::getName))
-                .iterator();
-        return RowIterator.of(branches, branch -> new Branch(branch, Suppliers.memoize(() -> isMerged(walk, branch, head))), walk::close);
+                .toList();
+        if (branches.size() > 1 && head.isPresent()) {
+            ObjectId headId = head.orElseThrow().copy();
+            Supplier<Set<ObjectId>> headAncestors = Suppliers.memoize(() -> readHeadAncestors(repository, headId));
+            return RowIterator.of(branches.iterator(), branch -> new Branch(branch, Suppliers.memoize(() -> isMerged(walk, branch, headAncestors))), walk::close);
+        }
+        return RowIterator.of(branches.iterator(), branch -> new Branch(branch, Suppliers.memoize(() -> isMerged(walk, branch, head))), walk::close);
+    }
+
+    private static Set<ObjectId> readHeadAncestors(Repository repository, ObjectId headId)
+    {
+        try (RevWalk headWalk = new RevWalk(repository)) {
+            headWalk.setRetainBody(false);
+            headWalk.markStart(headWalk.parseCommit(headId));
+            Set<ObjectId> ancestors = new HashSet<>();
+            for (RevCommit commit : headWalk) {
+                ancestors.add(commit.copy());
+            }
+            return ancestors;
+        }
+        catch (IOException e) {
+            throw new TrinoException(GIT_READ_ERROR, "Failed to walk HEAD history", e);
+        }
+    }
+
+    private static Optional<Boolean> isMerged(RevWalk walk, Ref branch, Supplier<Set<ObjectId>> headAncestors)
+    {
+        try {
+            Optional<RevCommit> commit = getCommit(walk, Optional.of(branch));
+            if (commit.isEmpty()) {
+                return Optional.empty();
+            }
+            return Optional.of(headAncestors.get().contains(commit.orElseThrow().getId()));
+        }
+        catch (IOException e) {
+            throw new TrinoException(GIT_READ_ERROR, "Failed to check if %s is merged".formatted(branch.getName()), e);
+        }
     }
 
     private static Optional<Boolean> isMerged(RevWalk walk, Ref branch, Optional<RevCommit> head)

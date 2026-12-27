@@ -46,11 +46,15 @@ public class TestGitSplit
 
         assertThat(copy.isRemotelyAccessible()).isTrue();
 
-        GitSplit populated = new GitSplit(
-                new SchemaTableName("default", "trees"),
-                Optional.of(List.of("0123456789012345678901234567890123456789")),
-                Optional.of(List.of("README.md")),
-                new Snapshot(3, Optional.of(Map.of("refs/heads/main", "0123456789012345678901234567890123456789")), Optional.of("refs/heads/main")));
+        GitSplit populated = GitSplit.builder(
+                        new SchemaTableName("default", "trees"),
+                        new Snapshot(3, Optional.of(Map.of("refs/heads/main", "0123456789012345678901234567890123456789")), Optional.of("refs/heads/main")))
+                .setCommitIds(Optional.of(List.of("0123456789012345678901234567890123456789")))
+                .setPaths(Optional.of(List.of("README.md")))
+                .setSplitAffinity(false)
+                .build();
+        assertThat(populated.getAffinityKey()).isEmpty();
+        assertThat(split.getAffinityKey()).contains("default");
         String populatedJson = codec.toJson(populated);
         assertThat(populatedJson).doesNotContain("retainedSizeInBytes");
         assertThat(codec.fromJson(populatedJson)).isEqualTo(populated);

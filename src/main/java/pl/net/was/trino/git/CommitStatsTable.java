@@ -21,13 +21,10 @@ import io.trino.spi.type.ArrayType;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.diff.DiffEntry;
 import org.eclipse.jgit.diff.DiffFormatter;
-import org.eclipse.jgit.diff.Edit;
 import org.eclipse.jgit.lib.ObjectReader;
 import org.eclipse.jgit.lib.PersonIdent;
 import org.eclipse.jgit.lib.Ref;
 import org.eclipse.jgit.lib.Repository;
-import org.eclipse.jgit.patch.FileHeader;
-import org.eclipse.jgit.patch.FileHeader.PatchType;
 import org.eclipse.jgit.revwalk.RevCommit;
 import org.eclipse.jgit.revwalk.RevWalk;
 import org.eclipse.jgit.treewalk.AbstractTreeIterator;
@@ -118,6 +115,7 @@ public class CommitStatsTable
         private final RevWalk revWalk;
         private final ObjectReader reader;
         private final DiffFormatter formatter;
+        private final DiffLineCounter lineCounter = new DiffLineCounter();
         private final Iterator<RevCommit> commits;
         private final ScanFilter filter;
         private RevCommit previous;
@@ -199,13 +197,10 @@ public class CommitStatsTable
             long deleted = 0;
             try {
                 for (DiffEntry entry : entries) {
-                    FileHeader header = formatter.toFileHeader(entry);
-                    if (header.getPatchType() != PatchType.UNIFIED) {
-                        continue;
-                    }
-                    for (Edit edit : header.toEditList()) {
-                        added += edit.getLengthB();
-                        deleted += edit.getLengthA();
+                    Optional<DiffStatsTable.LineCounts> counts = lineCounter.countLines(reader, formatter, entry);
+                    if (counts.isPresent()) {
+                        added += counts.orElseThrow().added();
+                        deleted += counts.orElseThrow().deleted();
                     }
                 }
             }

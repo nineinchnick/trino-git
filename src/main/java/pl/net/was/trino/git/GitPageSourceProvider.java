@@ -68,7 +68,7 @@ public class GitPageSourceProvider
 
         GitClient.Table gitTable = GitClient.Table.fromName(gitSplit.table().getTableName());
         Optional<List<String>> commitIds = gitSplit.commitIds();
-        Optional<List<String>> requiredObjectIds = gitTable.isSplitByCommits() ? commitIds : Optional.empty();
+        Optional<List<String>> requiredObjectIds = (gitTable.isSplitByCommits() || gitTable == GitClient.Table.OBJECTS) ? commitIds : Optional.empty();
         Git repo = repositoryManager.getRepository(gitSplit.table().getSchemaName(), gitSplit.snapshot(), requiredObjectIds);
 
         Optional<List<String>> paths = gitSplit.paths().or(() -> gitTable.getPathColumn()

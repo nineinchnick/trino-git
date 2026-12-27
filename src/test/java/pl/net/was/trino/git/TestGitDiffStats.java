@@ -34,6 +34,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.VarcharType.VARCHAR;
@@ -161,6 +162,90 @@ public class TestGitDiffStats
         finally {
             manager.close();
         }
+    }
+
+    @Test
+    public void testFastPathLineCounts(@TempDir Path tempDir)
+            throws Exception
+    {
+        try (Git git = Git.init().setDirectory(tempDir.toFile()).setInitialBranch("main").call()) {
+            // empty file, no-trailing-newline file, >8 KB streaming text file, and binary file
+            Files.writeString(tempDir.resolve("empty.txt"), "");
+            Files.writeString(tempDir.resolve("no_newline.txt"), "line1\nline2");
+            Files.writeString(tempDir.resolve("large.txt"), "0123456789abcdef\n".repeat(1000));
+            Files.write(tempDir.resolve("image.bin"), new byte[] {0, 1, 2, 3, 4});
+            git.add().addFilepattern(".").call();
+            RevCommit addCommit = git.commit().setMessage("add").setAuthor(ident(1)).setCommitter(ident(1)).setSign(false).call();
+
+            // 100% rename of text and binary files, plus modify and delete
+            Files.move(tempDir.resolve("no_newline.txt"), tempDir.resolve("renamed.txt"));
+            Files.move(tempDir.resolve("image.bin"), tempDir.resolve("renamed.bin"));
+            Files.writeString(tempDir.resolve("large.txt"), "0123456789abcdef\n".repeat(1000) + "extra\n");
+            Files.delete(tempDir.resolve("empty.txt"));
+            git.add().addFilepattern(".").call();
+            git.rm().addFilepattern("no_newline.txt").addFilepattern("image.bin").addFilepattern("empty.txt").call();
+            RevCommit changeCommit = git.commit().setMessage("change").setAuthor(ident(2)).setCommitter(ident(2)).setSign(false).call();
+
+            List<GitColumnHandle> columns = List.of(
+                    new GitColumnHandle("commit_id", VARCHAR, 0),
+                    new GitColumnHandle("path_name", VARCHAR, 1),
+                    new GitColumnHandle("change_type", VARCHAR, 2),
+                    new GitColumnHandle("added_lines", INTEGER, 3),
+                    new GitColumnHandle("deleted_lines", INTEGER, 4));
+            ConnectorPageSource pageSource = new DiffStatsTable().createPageSource(
+                    columns,
+                    git,
+                    git.getRepository().getRefDatabase().getRefs(),
+                    ScanFilter.builder().setIds(Optional.of(List.of(addCommit.getName(), changeCommit.getName()))).build(),
+                    emptyDynamicFilter(),
+                    MemoryContext.NO_LIMIT);
+            List<List<Object>> rows = readRows(pageSource, columns);
+            assertThat(rows).containsExactlyInAnyOrder(
+                    List.of(addCommit.getName(), "empty.txt", "added", 0L, 0L),
+                    List.of(addCommit.getName(), "no_newline.txt", "added", 2L, 0L),
+                    List.of(addCommit.getName(), "large.txt", "added", 1000L, 0L),
+                    rowWithNullLines(addCommit.getName(), "image.bin", "added"),
+                    List.of(changeCommit.getName(), "renamed.txt", "renamed", 0L, 0L),
+                    rowWithNullLines(changeCommit.getName(), "renamed.bin", "renamed"),
+                    List.of(changeCommit.getName(), "large.txt", "modified", 1L, 0L),
+                    deletedRow(changeCommit.getName(), 0L, 0L));
+
+            // MODIFY-only filter skips rename detection and still returns exact modified entries
+            ConnectorPageSource modifyOnly = new DiffStatsTable().createPageSource(
+                    columns,
+                    git,
+                    git.getRepository().getRefDatabase().getRefs(),
+                    ScanFilter.builder()
+                            .setIds(Optional.of(List.of(changeCommit.getName())))
+                            .setChangeTypes(Optional.of(Set.of("modified")))
+                            .build(),
+                    emptyDynamicFilter(),
+                    MemoryContext.NO_LIMIT);
+            assertThat(readRows(modifyOnly, columns)).containsExactly(
+                    List.of(changeCommit.getName(), "large.txt", "modified", 1L, 0L));
+        }
+    }
+
+    private static List<Object> rowWithNullLines(String commitId, String path, String changeType)
+    {
+        List<Object> row = new ArrayList<>();
+        row.add(commitId);
+        row.add(path);
+        row.add(changeType);
+        row.add(null);
+        row.add(null);
+        return row;
+    }
+
+    private static List<Object> deletedRow(String commitId, long added, long deleted)
+    {
+        List<Object> row = new ArrayList<>();
+        row.add(commitId);
+        row.add(null);
+        row.add("deleted");
+        row.add(added);
+        row.add(deleted);
+        return row;
     }
 
     private List<List<Object>> read(Optional<List<String>> commitIds)

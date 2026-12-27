@@ -28,6 +28,7 @@ import io.trino.spi.connector.Constraint;
 import io.trino.spi.connector.DynamicFilterSnapshot;
 import io.trino.spi.connector.FixedSplitSource;
 import io.trino.spi.predicate.TupleDomain;
+import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.Repository;
 import org.eclipse.jgit.revwalk.RevCommit;
 import org.eclipse.jgit.revwalk.RevWalk;
@@ -57,6 +58,7 @@ public class GitSplitManager
     private final PinnedSnapshots pinnedSnapshots;
     private final GitRepositoryManager repositoryManager;
     private final int commitsPerSplit;
+    private final boolean splitAffinity;
 
     @Inject
     public GitSplitManager(PinnedSnapshots pinnedSnapshots, GitRepositoryManager repositoryManager, GitConfig config)
@@ -64,6 +66,7 @@ public class GitSplitManager
         this.pinnedSnapshots = requireNonNull(pinnedSnapshots, "pinnedSnapshots is null");
         this.repositoryManager = requireNonNull(repositoryManager, "repositoryManager is null");
         this.commitsPerSplit = config.getCommitsPerSplit();
+        this.splitAffinity = config.isSplitAffinity();
     }
 
     @Override
@@ -105,15 +108,28 @@ public class GitSplitManager
     {
         GitClient.Table gitTable = GitClient.Table.fromName(table.tableName());
         if (gitTable.getIdColumn().isEmpty() && gitTable.getPathColumn().isEmpty()) {
-            return new FixedSplitSource(List.of(new GitSplit(table.toSchemaTableName(), Optional.empty(), Optional.empty(), snapshot)));
+            return new FixedSplitSource(List.of(newSplit(table, Optional.empty(), Optional.empty(), snapshot)));
         }
 
         TupleDomain<GitColumnHandle> constraint = table.constraint()
                 .intersect(dynamicFilterSnapshot.currentPredicate().transformKeys(GitColumnHandle.class::cast));
         Optional<List<String>> ids = gitTable.getIdColumn().flatMap(idColumn -> getIds(constraint, idColumn));
         Optional<List<String>> paths = gitTable.getPathColumn().flatMap(pathColumn -> getPaths(constraint, pathColumn));
+        if (gitTable == GitClient.Table.OBJECTS && ids.isPresent()) {
+            List<String> requestedIds = ids.orElseThrow();
+            if (requestedIds.isEmpty()) {
+                return new FixedSplitSource(List.of());
+            }
+            Repository repository = repositoryManager.getRepository(table.schemaName(), snapshot).getRepository();
+            List<String> existingIds = filterExistingObjects(repository, requestedIds);
+            if (existingIds.isEmpty()) {
+                return new FixedSplitSource(List.of());
+            }
+            Snapshot objectSplitSnapshot = Snapshot.latest(snapshot.refreshGeneration());
+            return new LazySplitSource(splits(table, objectSplitSnapshot, Optional.empty(), existingIds.iterator()), () -> {});
+        }
         if (!gitTable.isSplitByCommits()) {
-            return new FixedSplitSource(List.of(new GitSplit(table.toSchemaTableName(), ids, paths, snapshot)));
+            return new FixedSplitSource(List.of(newSplit(table, ids, paths, snapshot)));
         }
         // commit-chunked splits carry explicit commit ids, so omit the full refs map to avoid duplicating it across every split
         Snapshot commitSplitSnapshot = Snapshot.latest(snapshot.refreshGeneration());
@@ -165,7 +181,32 @@ public class GitSplitManager
     {
         return Iterators.transform(
                 Iterators.partition(commitIds, commitsPerSplit),
-                chunk -> new GitSplit(table.toSchemaTableName(), Optional.of(chunk), paths, snapshot));
+                chunk -> newSplit(table, Optional.of(chunk), paths, snapshot));
+    }
+
+    private GitSplit newSplit(GitTableHandle table, Optional<List<String>> commitIds, Optional<List<String>> paths, Snapshot snapshot)
+    {
+        return GitSplit.builder(table.toSchemaTableName(), snapshot)
+                .setCommitIds(commitIds)
+                .setPaths(paths)
+                .setSplitAffinity(splitAffinity)
+                .build();
+    }
+
+    private static List<String> filterExistingObjects(Repository repository, List<String> requestedIds)
+    {
+        ImmutableList.Builder<String> existing = ImmutableList.builder();
+        try {
+            for (String id : requestedIds) {
+                if (repository.getObjectDatabase().has(ObjectId.fromString(id))) {
+                    existing.add(id);
+                }
+            }
+        }
+        catch (IOException e) {
+            throw new TrinoException(GIT_READ_ERROR, "Failed to check objects", e);
+        }
+        return existing.build();
     }
 
     /**

@@ -17,10 +17,12 @@ import com.google.common.base.Suppliers;
 import com.google.common.collect.AbstractIterator;
 import io.trino.spi.TrinoException;
 import org.eclipse.jgit.api.Git;
+import org.eclipse.jgit.errors.IncorrectObjectTypeException;
 import org.eclipse.jgit.errors.InvalidObjectIdException;
 import org.eclipse.jgit.errors.MissingObjectException;
 import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.ObjectLoader;
+import org.eclipse.jgit.lib.ObjectReader;
 import org.eclipse.jgit.lib.Ref;
 import org.eclipse.jgit.lib.Repository;
 import org.eclipse.jgit.revwalk.ObjectWalk;
@@ -58,25 +60,69 @@ public class ObjectsTable
     @Override
     public RowIterator<Blob> read(Git repo, List<Ref> refs, ScanFilter filter)
     {
-        return new ObjectsIterator(repo.getRepository(), refs, filter.ids());
+        if (filter.ids().isPresent()) {
+            return new SelectedObjectsIterator(repo.getRepository(), filter.ids().orElseThrow());
+        }
+        return new AllObjectsIterator(repo.getRepository(), refs);
     }
 
-    private static final class ObjectsIterator
+    private static Optional<byte[]> readContents(ObjectLoader loader)
+    {
+        // blobs larger than core.streamFileThreshold can't be loaded into memory at once
+        return loader.isLarge() ? Optional.empty() : Optional.of(loader.getCachedBytes());
+    }
+
+    private static final class SelectedObjectsIterator
+            extends AbstractIterator<Blob>
+            implements RowIterator<Blob>
+    {
+        private final ObjectReader reader;
+        private final Iterator<String> ids;
+
+        private SelectedObjectsIterator(Repository repository, List<String> objectIds)
+        {
+            this.reader = repository.newObjectReader();
+            this.ids = objectIds.iterator();
+        }
+
+        @Override
+        protected Blob computeNext()
+        {
+            while (ids.hasNext()) {
+                try {
+                    ObjectId objectId = ObjectId.fromString(ids.next());
+                    ObjectLoader loader = reader.open(objectId, OBJ_BLOB);
+                    String name = objectId.getName();
+                    return new Blob(name, Suppliers.memoize(() -> readContents(loader)));
+                }
+                catch (InvalidObjectIdException | MissingObjectException | IncorrectObjectTypeException _) {
+                    // ids from filters don't have to exist or point to blobs, they just don't match any rows
+                }
+                catch (IOException e) {
+                    throw new TrinoException(GIT_READ_ERROR, "Failed to read objects", e);
+                }
+            }
+            return endOfData();
+        }
+
+        @Override
+        public void close()
+        {
+            reader.close();
+        }
+    }
+
+    private static final class AllObjectsIterator
             extends AbstractIterator<Blob>
             implements RowIterator<Blob>
     {
         private final ObjectWalk walk;
-        private final Optional<Iterator<String>> objectIds;
         private boolean commitsWalked;
 
-        private ObjectsIterator(Repository repository, List<Ref> refs, Optional<List<String>> objectIds)
+        private AllObjectsIterator(Repository repository, List<Ref> refs)
         {
             walk = new ObjectWalk(repository);
             walk.setRetainBody(false);
-            this.objectIds = objectIds.map(List::iterator);
-            if (objectIds.isPresent()) {
-                return;
-            }
             try {
                 for (Ref ref : refs) {
                     if (ref.getObjectId() != null) {
@@ -94,16 +140,6 @@ public class ObjectsTable
         @Override
         protected Blob computeNext()
         {
-            Optional<RevObject> object = objectIds.isPresent() ? nextSelectedObject(objectIds.orElseThrow()) : nextObject();
-            if (object.isEmpty()) {
-                return endOfData();
-            }
-            RevObject blob = object.orElseThrow();
-            return new Blob(blob.getName(), Suppliers.memoize(() -> readContents(blob)));
-        }
-
-        private Optional<RevObject> nextObject()
-        {
             try {
                 if (!commitsWalked) {
                     // an object walk returns trees and blobs only after all commits
@@ -116,45 +152,26 @@ public class ObjectsTable
                 do {
                     object = walk.nextObject();
                     if (object == null) {
-                        return Optional.empty();
+                        return endOfData();
                     }
                 }
                 while (object.getType() != OBJ_BLOB);
-                return Optional.of(object);
+                String name = object.getName();
+                ObjectId id = object.copy();
+                return new Blob(name, Suppliers.memoize(() -> readBlobContents(id, name)));
             }
             catch (IOException e) {
                 throw new TrinoException(GIT_READ_ERROR, "Failed to read objects", e);
             }
         }
 
-        private Optional<RevObject> nextSelectedObject(Iterator<String> ids)
-        {
-            while (ids.hasNext()) {
-                try {
-                    RevObject selected = walk.parseAny(ObjectId.fromString(ids.next()));
-                    if (selected.getType() == OBJ_BLOB) {
-                        return Optional.of(selected);
-                    }
-                }
-                catch (InvalidObjectIdException | MissingObjectException _) {
-                    // ids from filters don't have to exist, they just don't match any rows
-                }
-                catch (IOException e) {
-                    throw new TrinoException(GIT_READ_ERROR, "Failed to read objects", e);
-                }
-            }
-            return Optional.empty();
-        }
-
-        private Optional<byte[]> readContents(RevObject blob)
+        private Optional<byte[]> readBlobContents(ObjectId objectId, String name)
         {
             try {
-                ObjectLoader loader = walk.getObjectReader().open(blob, OBJ_BLOB);
-                // blobs larger than core.streamFileThreshold can't be loaded into memory at once
-                return loader.isLarge() ? Optional.empty() : Optional.of(loader.getCachedBytes());
+                return readContents(walk.getObjectReader().open(objectId, OBJ_BLOB));
             }
             catch (IOException e) {
-                throw new TrinoException(GIT_READ_ERROR, "Failed to read object " + blob.getName(), e);
+                throw new TrinoException(GIT_READ_ERROR, "Failed to read object " + name, e);
             }
         }
 

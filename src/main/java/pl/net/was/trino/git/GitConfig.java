@@ -19,7 +19,10 @@ import io.airlift.configuration.Config;
 import io.airlift.configuration.ConfigDescription;
 import io.airlift.configuration.ConfigSecuritySensitive;
 import io.airlift.configuration.LegacyConfig;
+import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
+import io.airlift.units.MaxDataSize;
+import io.airlift.units.MinDataSize;
 import io.airlift.units.MinDuration;
 import jakarta.validation.constraints.AssertTrue;
 import jakarta.validation.constraints.Min;
@@ -36,6 +39,8 @@ import java.util.regex.Pattern;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static io.airlift.units.DataSize.Unit.KILOBYTE;
+import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static java.util.Locale.ENGLISH;
 import static java.util.concurrent.TimeUnit.MINUTES;
 
@@ -69,6 +74,10 @@ public class GitConfig
     private Duration fetchInterval = new Duration(1, MINUTES);
     private Duration timeout = new Duration(5, MINUTES);
     private int commitsPerSplit = 1000;
+    private boolean splitAffinity = true;
+    private DataSize packCacheSize = DataSize.of(64, MEGABYTE);
+    private DataSize deltaBaseCacheSize = DataSize.of(64, MEGABYTE);
+    private DataSize packWindowSize = DataSize.of(64, KILOBYTE);
 
     public URI getUrl()
     {
@@ -186,6 +195,25 @@ public class GitConfig
                 "http".equalsIgnoreCase(uri.getScheme()) && !isLoopback(uri.getHost()));
     }
 
+    @AssertTrue(message = "git.pack-window-size must be a power of 2")
+    public boolean isPackWindowSizePowerOfTwo()
+    {
+        if (packWindowSize == null) {
+            return true;
+        }
+        long bytes = packWindowSize.toBytes();
+        return bytes > 0 && (bytes & (bytes - 1)) == 0;
+    }
+
+    @AssertTrue(message = "git.pack-cache-size must be at least git.pack-window-size")
+    public boolean isPackCacheSizeAtLeastWindowSize()
+    {
+        if (packCacheSize == null || packWindowSize == null) {
+            return true;
+        }
+        return packCacheSize.toBytes() >= packWindowSize.toBytes();
+    }
+
     public Optional<String> getUsername()
     {
         return Optional.ofNullable(username);
@@ -267,6 +295,66 @@ public class GitConfig
     public GitConfig setCommitsPerSplit(int commitsPerSplit)
     {
         this.commitsPerSplit = commitsPerSplit;
+        return this;
+    }
+
+    public boolean isSplitAffinity()
+    {
+        return splitAffinity;
+    }
+
+    @Config("git.split-affinity")
+    @ConfigDescription("Pin splits of a repository to a single worker to reuse its local clone")
+    public GitConfig setSplitAffinity(boolean splitAffinity)
+    {
+        this.splitAffinity = splitAffinity;
+        return this;
+    }
+
+    @NotNull
+    @MinDataSize("1MB")
+    public DataSize getPackCacheSize()
+    {
+        return packCacheSize;
+    }
+
+    @Config("git.pack-cache-size")
+    @ConfigDescription("Total size of the JGit pack window cache")
+    public GitConfig setPackCacheSize(DataSize packCacheSize)
+    {
+        this.packCacheSize = packCacheSize;
+        return this;
+    }
+
+    @NotNull
+    @MinDataSize("1MB")
+    @MaxDataSize("1GB")
+    public DataSize getDeltaBaseCacheSize()
+    {
+        return deltaBaseCacheSize;
+    }
+
+    @Config("git.delta-base-cache-size")
+    @ConfigDescription("Maximum size of the JGit delta base cache")
+    public GitConfig setDeltaBaseCacheSize(DataSize deltaBaseCacheSize)
+    {
+        this.deltaBaseCacheSize = deltaBaseCacheSize;
+        return this;
+    }
+
+    @NotNull
+    @MinDataSize("4kB")
+    @MaxDataSize("16MB")
+    public DataSize getPackWindowSize()
+    {
+        return packWindowSize;
+    }
+
+    @Config("git.pack-window-size")
+    @ConfigDescription("Window size for JGit packfile reads, must be a power of 2")
+    public GitConfig setPackWindowSize(DataSize packWindowSize)
+    {
+        this.packWindowSize = packWindowSize;
         return this;
     }
 

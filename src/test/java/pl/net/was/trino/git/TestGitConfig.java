@@ -14,6 +14,7 @@
 package pl.net.was.trino.git;
 
 import com.google.common.collect.ImmutableMap;
+import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import jakarta.validation.constraints.AssertTrue;
 import org.junit.jupiter.api.Test;
@@ -30,6 +31,8 @@ import static io.airlift.configuration.testing.ConfigAssertions.assertRecordedDe
 import static io.airlift.configuration.testing.ConfigAssertions.recordDefaults;
 import static io.airlift.testing.ValidationAssertions.assertFailsValidation;
 import static io.airlift.testing.ValidationAssertions.assertValidates;
+import static io.airlift.units.DataSize.Unit.KILOBYTE;
+import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -50,7 +53,11 @@ public class TestGitConfig
                 .setCacheDirectory(Path.of(System.getProperty("java.io.tmpdir"), "trino-git").toFile())
                 .setFetchInterval(new Duration(1, MINUTES))
                 .setTimeout(new Duration(5, MINUTES))
-                .setCommitsPerSplit(1000));
+                .setCommitsPerSplit(1000)
+                .setSplitAffinity(true)
+                .setPackCacheSize(DataSize.of(64, MEGABYTE))
+                .setDeltaBaseCacheSize(DataSize.of(64, MEGABYTE))
+                .setPackWindowSize(DataSize.of(64, KILOBYTE)));
     }
 
     @Test
@@ -66,6 +73,10 @@ public class TestGitConfig
                 .put("git.fetch-interval", "10m")
                 .put("git.timeout", "30s")
                 .put("git.commits-per-split", "50")
+                .put("git.split-affinity", "false")
+                .put("git.pack-cache-size", "256MB")
+                .put("git.delta-base-cache-size", "128MB")
+                .put("git.pack-window-size", "16kB")
                 .buildOrThrow();
 
         GitConfig expected = new GitConfig()
@@ -77,7 +88,11 @@ public class TestGitConfig
                 .setCacheDirectory(Path.of("/var/cache/trino-git").toFile())
                 .setFetchInterval(new Duration(10, MINUTES))
                 .setTimeout(new Duration(30, SECONDS))
-                .setCommitsPerSplit(50);
+                .setCommitsPerSplit(50)
+                .setSplitAffinity(false)
+                .setPackCacheSize(DataSize.of(256, MEGABYTE))
+                .setDeltaBaseCacheSize(DataSize.of(128, MEGABYTE))
+                .setPackWindowSize(DataSize.of(16, KILOBYTE));
 
         assertFullMapping(properties, expected);
     }
@@ -183,5 +198,30 @@ public class TestGitConfig
                 "urlWithoutCredentials",
                 "git.url and git.repositories must not contain credentials, use git.username and git.password instead",
                 AssertTrue.class);
+    }
+
+    @Test
+    public void testWindowCacheValidation()
+    {
+        assertFailsValidation(
+                new GitConfig()
+                        .setUrl(URI.create("https://example.com/repo.git"))
+                        .setPackWindowSize(DataSize.of(12, KILOBYTE)),
+                "packWindowSizePowerOfTwo",
+                "git.pack-window-size must be a power of 2",
+                AssertTrue.class);
+        assertFailsValidation(
+                new GitConfig()
+                        .setUrl(URI.create("https://example.com/repo.git"))
+                        .setPackCacheSize(DataSize.of(1, MEGABYTE))
+                        .setPackWindowSize(DataSize.of(2, MEGABYTE)),
+                "packCacheSizeAtLeastWindowSize",
+                "git.pack-cache-size must be at least git.pack-window-size",
+                AssertTrue.class);
+        assertValidates(new GitConfig()
+                .setUrl(URI.create("https://example.com/repo.git"))
+                .setPackCacheSize(DataSize.of(16, MEGABYTE))
+                .setDeltaBaseCacheSize(DataSize.of(16, MEGABYTE))
+                .setPackWindowSize(DataSize.of(16, KILOBYTE)));
     }
 }

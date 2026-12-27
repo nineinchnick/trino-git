@@ -22,14 +22,11 @@ import io.trino.spi.TrinoException;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.diff.DiffEntry;
 import org.eclipse.jgit.diff.DiffFormatter;
-import org.eclipse.jgit.diff.Edit;
 import org.eclipse.jgit.lib.AbbreviatedObjectId;
 import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.ObjectReader;
 import org.eclipse.jgit.lib.Ref;
 import org.eclipse.jgit.lib.Repository;
-import org.eclipse.jgit.patch.FileHeader;
-import org.eclipse.jgit.patch.FileHeader.PatchType;
 import org.eclipse.jgit.revwalk.RevCommit;
 import org.eclipse.jgit.revwalk.RevWalk;
 import org.eclipse.jgit.treewalk.AbstractTreeIterator;
@@ -116,6 +113,7 @@ public class DiffStatsTable
         private final RevWalk revWalk;
         private final ObjectReader reader;
         private final DiffFormatter formatter;
+        private final DiffLineCounter lineCounter = new DiffLineCounter();
         private final Iterator<RevCommit> commits;
         private Iterator<DiffEntry> entries;
         private RevCommit commit;
@@ -139,7 +137,9 @@ public class DiffStatsTable
                 }
                 commits = walkCommits(revWalk, refs, filter.ids());
                 formatter.setRepository(repository);
-                formatter.setDetectRenames(true);
+                // RenameDetector only pairs ADD and DELETE entries, so MODIFY-only filters can skip it safely
+                boolean detectRenames = changeTypes.map(types -> !types.equals(Set.of(DiffEntry.ChangeType.MODIFY))).orElse(true);
+                formatter.setDetectRenames(detectRenames);
             }
             catch (Throwable t) {
                 formatter.close();
@@ -188,18 +188,7 @@ public class DiffStatsTable
         private Optional<LineCounts> readLineCounts(DiffEntry entry, String currentCommitName)
         {
             try {
-                FileHeader header = formatter.toFileHeader(entry);
-                // line counts are unknown for binary files
-                if (header.getPatchType() != PatchType.UNIFIED) {
-                    return Optional.empty();
-                }
-                int added = 0;
-                int deleted = 0;
-                for (Edit edit : header.toEditList()) {
-                    added += edit.getLengthB();
-                    deleted += edit.getLengthA();
-                }
-                return Optional.of(new LineCounts(added, deleted));
+                return lineCounter.countLines(reader, formatter, entry);
             }
             catch (IOException e) {
                 throw new TrinoException(GIT_READ_ERROR, "Failed to compare commit %s with its parent".formatted(currentCommitName), e);
