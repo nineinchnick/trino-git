@@ -217,11 +217,31 @@ public class TestGitMetadata
     @Test
     public void testGetCommitIdsSkipsInvalidIds()
     {
+        String hex64 = "0".repeat(64);
         TupleDomain<GitColumnHandle> constraint = TupleDomain.withColumnDomains(Map.of(
-                TREES_COMMIT_ID, multipleValues(VARCHAR, List.of(utf8Slice(COMMIT_A), utf8Slice(COMMIT_B.toUpperCase(ENGLISH)), utf8Slice(COMMIT_C.substring(0, 7))))));
+                TREES_COMMIT_ID, multipleValues(VARCHAR, List.of(
+                        utf8Slice(COMMIT_A),
+                        utf8Slice(COMMIT_B.toUpperCase(ENGLISH)),
+                        utf8Slice(COMMIT_C.substring(0, 7)),
+                        utf8Slice(hex64)))));
         assertThat(GitMetadata.getIds(constraint, "commit_id")).contains(List.of(COMMIT_A));
         assertThat(GitMetadata.getIds(TupleDomain.none(), "commit_id")).contains(List.of());
         assertThat(GitMetadata.getIds(TupleDomain.all(), "commit_id")).isEmpty();
+    }
+
+    @Test
+    public void testApplyFilterDoesNotPushDownNullablePathDomain()
+    {
+        GitTableHandle diffStats = new GitTableHandle("default", "diff_stats", TupleDomain.all());
+        GitColumnHandle pathName = new GitColumnHandle("path_name", VARCHAR, 4);
+        Constraint onlyNull = new Constraint(TupleDomain.withColumnDomains(Map.of(pathName, Domain.onlyNull(VARCHAR))));
+        assertThat(metadata.applyFilter(SESSION, diffStats, onlyNull)).isEmpty();
+        assertThat(GitMetadata.getPaths(onlyNull.getSummary().transformKeys(GitColumnHandle.class::cast), "path_name")).isEmpty();
+
+        Domain nullOrValue = Domain.create(singleValue(VARCHAR, utf8Slice("README.md")).getValues(), true);
+        Constraint nullableDiscrete = new Constraint(TupleDomain.withColumnDomains(Map.of(pathName, nullOrValue)));
+        assertThat(metadata.applyFilter(SESSION, diffStats, nullableDiscrete)).isEmpty();
+        assertThat(GitMetadata.getPaths(nullableDiscrete.getSummary().transformKeys(GitColumnHandle.class::cast), "path_name")).isEmpty();
     }
 
     private static Constraint commitIdsConstraint(GitColumnHandle column, String... commitIds)

@@ -13,8 +13,10 @@
  */
 package pl.net.was.trino.git;
 
+import com.google.common.collect.ImmutableList;
 import io.trino.spi.TrinoException;
 import org.eclipse.jgit.errors.IncorrectObjectTypeException;
+import org.eclipse.jgit.errors.InvalidObjectIdException;
 import org.eclipse.jgit.errors.MissingObjectException;
 import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.Ref;
@@ -50,20 +52,70 @@ final class CommitWalks
             }
             return revWalk.iterator();
         }
-        return commitIds.orElseThrow().stream().map(id -> {
-            try {
-                RevCommit commit = revWalk.parseCommit(ObjectId.fromString(id));
-                // annotated tags are peeled to the commit they point to, which has a different id
-                return commit.getId().getName().equals(id) ? commit : null;
+        return commitIds.orElseThrow().stream().map(id -> parseExactCommit(revWalk, id)).filter(Objects::nonNull).iterator();
+    }
+
+    static List<String> filterReachableCommits(RevWalk revWalk, List<Ref> refs, List<String> commitIds)
+    {
+        if (commitIds.isEmpty()) {
+            return List.of();
+        }
+        List<RevCommit> tips = peelCommitRefs(revWalk, refs);
+        if (tips.isEmpty()) {
+            return List.of();
+        }
+        ImmutableList.Builder<String> reachable = ImmutableList.builder();
+        for (String id : commitIds) {
+            RevCommit commit = parseExactCommit(revWalk, id);
+            if (commit == null) {
+                continue;
             }
-            catch (MissingObjectException | IncorrectObjectTypeException _) {
-                // ids from filters don't have to exist or point to commits, they just don't match any rows
-                return null;
+            try {
+                if (revWalk.isMergedIntoAnyCommit(commit, tips)) {
+                    reachable.add(id);
+                }
             }
             catch (IOException e) {
                 throw new TrinoException(GIT_READ_ERROR, "Failed to read commit " + id, e);
             }
-        }).filter(Objects::nonNull).iterator();
+        }
+        return reachable.build();
+    }
+
+    private static RevCommit parseExactCommit(RevWalk revWalk, String id)
+    {
+        try {
+            RevCommit commit = revWalk.parseCommit(ObjectId.fromString(id));
+            // annotated tags are peeled to the commit they point to, which has a different id
+            return commit.getId().getName().equals(id) ? commit : null;
+        }
+        catch (InvalidObjectIdException | MissingObjectException | IncorrectObjectTypeException _) {
+            // ids from filters don't have to exist or point to commits, they just don't match any rows
+            return null;
+        }
+        catch (IOException e) {
+            throw new TrinoException(GIT_READ_ERROR, "Failed to read commit " + id, e);
+        }
+    }
+
+    private static List<RevCommit> peelCommitRefs(RevWalk revWalk, List<Ref> refs)
+    {
+        ImmutableList.Builder<RevCommit> tips = ImmutableList.builder();
+        try {
+            for (Ref ref : refs) {
+                if (ref.getObjectId() == null) {
+                    continue;
+                }
+                RevObject object = revWalk.peel(revWalk.parseAny(ref.getObjectId()));
+                if (object instanceof RevCommit commit) {
+                    tips.add(commit);
+                }
+            }
+        }
+        catch (IOException e) {
+            throw new TrinoException(GIT_READ_ERROR, "Failed to read refs", e);
+        }
+        return tips.build();
     }
 
     private static void markStart(RevWalk revWalk, Ref ref)

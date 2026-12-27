@@ -55,7 +55,7 @@ import static java.util.Objects.requireNonNull;
 public class GitMetadata
         implements ConnectorMetadata
 {
-    private static final Predicate<String> OBJECT_ID = Pattern.compile("[0-9a-f]{40}|[0-9a-f]{64}").asMatchPredicate();
+    private static final Predicate<String> OBJECT_ID = Pattern.compile("[0-9a-f]{40}").asMatchPredicate();
 
     private final GitClient gitClient;
     private final CatalogName catalogName;
@@ -226,7 +226,7 @@ public class GitMetadata
 
         TupleDomain<GitColumnHandle> summary = constraint.getSummary().transformKeys(GitColumnHandle.class::cast);
         TupleDomain<GitColumnHandle> pushedDown = summary.filter((column, domain) ->
-                isEnforceable(column, domain, gitTable.getIdColumn()) || isEnforceable(column, domain, gitTable.getPathColumn()));
+                isIdEnforceable(column, domain, gitTable.getIdColumn()) || isPathPushable(column, domain, gitTable.getPathColumn()));
         TupleDomain<GitColumnHandle> newConstraint = handle.constraint().intersect(pushedDown);
         if (newConstraint.equals(handle.constraint())) {
             return Optional.empty();
@@ -234,7 +234,7 @@ public class GitMetadata
 
         // paths are only used to skip reading other files
         TupleDomain<ColumnHandle> unenforced = summary
-                .filter((column, domain) -> !isEnforceable(column, domain, gitTable.getIdColumn()))
+                .filter((column, domain) -> !isIdEnforceable(column, domain, gitTable.getIdColumn()))
                 .transformKeys(ColumnHandle.class::cast);
         return Optional.of(new ConstraintApplicationResult<>(
                 new GitTableHandle(handle.schemaName(), handle.tableName(), newConstraint),
@@ -245,7 +245,7 @@ public class GitMetadata
 
     public static Optional<List<String>> getIds(TupleDomain<GitColumnHandle> constraint, String idColumn)
     {
-        Optional<List<String>> values = getValues(constraint, idColumn);
+        Optional<List<String>> values = getValues(constraint, idColumn, true);
         // ids are never null, and always are lowercase, full length object ids,
         // so other values can never match and can be ignored
         return values.map(ids -> ids.stream()
@@ -254,7 +254,18 @@ public class GitMetadata
                 .collect(toImmutableList()));
     }
 
+    public static Optional<List<String>> getPaths(TupleDomain<GitColumnHandle> constraint, String pathColumn)
+    {
+        // diff_stats.path_name is NULL for deleted files, so domains allowing NULL cannot skip files
+        return getValues(constraint, pathColumn, false);
+    }
+
     public static Optional<List<String>> getValues(TupleDomain<GitColumnHandle> constraint, String column)
+    {
+        return getValues(constraint, column, true);
+    }
+
+    private static Optional<List<String>> getValues(TupleDomain<GitColumnHandle> constraint, String column, boolean ignoreNulls)
     {
         if (constraint.isNone()) {
             return Optional.of(List.of());
@@ -266,14 +277,23 @@ public class GitMetadata
         if (domain.isEmpty() || !domain.orElseThrow().isNullableDiscreteSet()) {
             return Optional.empty();
         }
-        // nulls can't be used to select commits, objects or files
+        if (!ignoreNulls && domain.orElseThrow().isNullAllowed()) {
+            return Optional.empty();
+        }
         return Optional.of(domain.orElseThrow().getNullableDiscreteSet().getNonNullValues().stream()
                 .map(value -> ((Slice) value).toStringUtf8())
                 .collect(toImmutableList()));
     }
 
-    private static boolean isEnforceable(GitColumnHandle column, Domain domain, Optional<String> pushedDownColumn)
+    private static boolean isIdEnforceable(GitColumnHandle column, Domain domain, Optional<String> idColumn)
     {
-        return pushedDownColumn.map(column.columnName()::equals).orElse(false) && domain.isNullableDiscreteSet();
+        return idColumn.map(column.columnName()::equals).orElse(false) && domain.isNullableDiscreteSet();
+    }
+
+    private static boolean isPathPushable(GitColumnHandle column, Domain domain, Optional<String> pathColumn)
+    {
+        return pathColumn.map(column.columnName()::equals).orElse(false)
+                && domain.isNullableDiscreteSet()
+                && !domain.isNullAllowed();
     }
 }

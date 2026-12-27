@@ -42,6 +42,7 @@ import java.util.function.Function;
 
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.CompletableFuture.completedFuture;
+import static pl.net.was.trino.git.CommitWalks.filterReachableCommits;
 import static pl.net.was.trino.git.CommitWalks.walkCommits;
 import static pl.net.was.trino.git.GitErrorCode.GIT_READ_ERROR;
 import static pl.net.was.trino.git.GitMetadata.getIds;
@@ -91,7 +92,19 @@ public class GitSplitManager
             return new FixedSplitSource(List.of(new GitSplit(table.toSchemaTableName(), ids, snapshot)));
         }
         if (ids.isPresent()) {
-            return new LazySplitSource(splits(table, snapshot, ids.orElseThrow().iterator()), () -> {});
+            List<String> requestedIds = ids.orElseThrow();
+            if (requestedIds.isEmpty()) {
+                return new FixedSplitSource(List.of());
+            }
+            Repository repository = repositoryManager.getRepository(table.schemaName(), snapshot).getRepository();
+            try (RevWalk revWalk = new RevWalk(repository)) {
+                revWalk.setRetainBody(false);
+                List<String> reachableIds = filterReachableCommits(revWalk, snapshot.getRefs(repository), requestedIds);
+                return new LazySplitSource(splits(table, snapshot, reachableIds.iterator()), () -> {});
+            }
+            catch (IOException e) {
+                throw new TrinoException(GIT_READ_ERROR, "Failed to read refs", e);
+            }
         }
         // the coordinator has a clone with the pinned commits, since it read the refs from it
         Repository repository = repositoryManager.getRepository(table.schemaName(), snapshot).getRepository();

@@ -95,6 +95,45 @@ final class TestGitConnectorQueries
                 "SELECT * FROM trees WHERE path_name = '%s'".formatted(GUIDE),
                 queryStats -> assertThat(queryStats.getPhysicalInputPositions()).isLessThan((long) computeScalar("SELECT count(*) FROM trees")),
                 _ -> {});
+        // nullable path_name filters on diff_stats must preserve deleted files (path_name IS NULL)
+        assertThat(query("SELECT old_path_name FROM diff_stats WHERE path_name IS NULL"))
+                .skippingTypesCheck()
+                .matches("VALUES '%s'".formatted(DELETED));
+        assertThat(query("SELECT count(*) FROM diff_stats WHERE path_name IS NULL OR path_name = '%s'".formatted(README)))
+                .matches("SELECT count(*) FROM diff_stats WHERE coalesce(path_name, '') IN ('', '%s')".formatted(README));
+    }
+
+    @Test
+    void testSixtyFourCharHexIdFilterReturnsEmpty()
+    {
+        String hex64 = "0".repeat(64);
+        assertThat(query("SELECT count(*) FROM commits WHERE object_id = '%s'".formatted(hex64))).matches("VALUES BIGINT '0'");
+        assertThat(query("SELECT count(*) FROM objects WHERE object_id = '%s'".formatted(hex64))).matches("VALUES BIGINT '0'");
+        assertThat(query("SELECT count(*) FROM trees WHERE commit_id = '%s'".formatted(hex64))).matches("VALUES BIGINT '0'");
+        assertThat(query("SELECT count(*) FROM diff_stats WHERE commit_id = '%s'".formatted(hex64))).matches("VALUES BIGINT '0'");
+    }
+
+    @Test
+    void testPointLookupSkipsUnreachableDeletedBranchCommit(@TempDir Path cacheDirectory)
+            throws Exception
+    {
+        try (TestingGitRepository upstream = new TestingGitRepository()) {
+            getQueryRunner().createCatalog("git_reachability", "git", ImmutableMap.of(
+                    "git.url", upstream.getUri().toString(),
+                    "git.cache-directory", cacheDirectory.toString(),
+                    "git.fetch-interval", "1h"));
+            String orphanId = id(upstream.getOrphanCommit());
+            assertThat(query("SELECT count(*) FROM git_reachability.default.commits WHERE object_id = '%s'".formatted(orphanId)))
+                    .matches("VALUES BIGINT '1'");
+
+            upstream.deleteBranch("gh-pages");
+            assertUpdate("CALL git_reachability.system.refresh()");
+
+            assertThat(query("SELECT count(*) FROM git_reachability.default.commits WHERE object_id = '%s'".formatted(orphanId)))
+                    .matches("VALUES BIGINT '0'");
+            assertThat(query("SELECT count(*) FROM git_reachability.default.diff_stats WHERE commit_id = '%s'".formatted(orphanId)))
+                    .matches("VALUES BIGINT '0'");
+        }
     }
 
     @Test
