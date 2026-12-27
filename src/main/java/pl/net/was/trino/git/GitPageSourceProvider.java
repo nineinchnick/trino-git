@@ -41,11 +41,13 @@ public class GitPageSourceProvider
         implements ConnectorPageSourceProvider
 {
     private final GitRepositoryManager repositoryManager;
+    private final GitClient gitClient;
 
     @Inject
-    public GitPageSourceProvider(GitRepositoryManager repositoryManager)
+    public GitPageSourceProvider(GitRepositoryManager repositoryManager, GitClient gitClient)
     {
         this.repositoryManager = requireNonNull(repositoryManager, "repositoryManager is null");
+        this.gitClient = requireNonNull(gitClient, "gitClient is null");
     }
 
     @Override
@@ -91,7 +93,7 @@ public class GitPageSourceProvider
                 .setLimit(gitTableHandle.limit())
                 .build();
         List<Ref> refs = readRefs(gitSplit, repo, commitIds);
-        return gitTable.getReader().createPageSource(handles.build(), repo, refs, filter, dynamicFilter, memoryContext);
+        return gitClient.getReader(gitTable).createPageSource(handles.build(), repo, refs, filter, dynamicFilter, memoryContext);
     }
 
     private static List<Ref> readRefs(GitSplit split, Git repo, Optional<List<String>> commitIds)

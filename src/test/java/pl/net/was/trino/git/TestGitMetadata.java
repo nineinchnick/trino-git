@@ -15,7 +15,6 @@ package pl.net.was.trino.git;
 
 import io.airlift.slice.Slices;
 import io.trino.spi.TrinoException;
-import io.trino.spi.catalog.CatalogName;
 import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.ConnectorTableMetadata;
@@ -51,6 +50,7 @@ import static io.trino.spi.type.TimestampWithTimeZoneType.createTimestampWithTim
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createUnboundedVarcharType;
 import static io.trino.testing.TestingConnectorSession.SESSION;
+import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static java.util.Locale.ENGLISH;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -77,7 +77,7 @@ public class TestGitMetadata
         String url = "fake.example";
         TestGitClient.setupRepo(URI.create(url));
 
-        metadata = new GitMetadata(new CatalogName("test"), new GitClient(new GitConfig().setUrl(URI.create("https://example.com/repo.git"))));
+        metadata = new GitMetadata(new GitClient(new GitConfig().setUrl(URI.create("https://example.com/repo.git")), TESTING_TYPE_MANAGER));
     }
 
     @Test

@@ -34,6 +34,7 @@ import java.util.Optional;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.testing.TestingConnectorSession.SESSION;
+import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.UUID.randomUUID;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -93,15 +94,16 @@ public class TestGitBranches
     private static List<List<Object>> readBranches(Path source, Path tempDir)
             throws IOException
     {
-        GitRepositoryManager repositoryManager = new GitRepositoryManager(new GitConfig()
+        GitConfig config = new GitConfig()
                 .setUrl(source.toUri())
-                .setCacheDirectory(tempDir.resolve("cache").toFile()));
+                .setCacheDirectory(tempDir.resolve("cache").toFile());
+        GitRepositoryManager repositoryManager = new GitRepositoryManager(config);
         try {
             List<GitColumnHandle> columns = List.of(
                     new GitColumnHandle("object_id", VARCHAR, 0),
                     new GitColumnHandle("name", VARCHAR, 1),
                     new GitColumnHandle("is_merged", BOOLEAN, 2));
-            ConnectorPageSource pageSource = new GitPageSourceProvider(repositoryManager).createPageSource(
+            ConnectorPageSource pageSource = new GitPageSourceProvider(repositoryManager, new GitClient(config, TESTING_TYPE_MANAGER)).createPageSource(
                     new GitTransactionHandle(randomUUID()),
                     SESSION,
                     new GitSplit(new SchemaTableName("default", "branches"), Optional.empty(), Snapshot.latest(0)),

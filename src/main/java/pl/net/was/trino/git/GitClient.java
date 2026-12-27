@@ -13,51 +13,43 @@
  */
 package pl.net.was.trino.git;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
+import io.trino.spi.type.TypeManager;
 
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
-import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 
 public class GitClient
 {
-    private final Set<String> schemaNames;
-
     public enum Table
     {
-        BRANCHES(new BranchesTable(), Optional.empty(), false, Optional.empty()),
-        COMMITS(new CommitsTable(), Optional.of("object_id"), true, Optional.empty()),
-        COMMIT_STATS(new CommitStatsTable(), Optional.of("object_id"), true, Optional.empty()),
-        DIFF_STATS(new DiffStatsTable(), Optional.of("commit_id"), true, Optional.of("path_name")),
-        IDENTS(new IdentsTable(), Optional.empty(), false, Optional.empty()),
-        TAGS(new TagsTable(), Optional.empty(), false, Optional.empty()),
-        TREES(new TreesTable(), Optional.of("commit_id"), true, Optional.of("path_name")),
-        OBJECTS(new ObjectsTable(), Optional.of("object_id"), false, Optional.empty());
+        BRANCHES(Optional.empty(), false, Optional.empty()),
+        COMMITS(Optional.of("object_id"), true, Optional.empty()),
+        COMMIT_STATS(Optional.of("object_id"), true, Optional.empty()),
+        DIFF_STATS(Optional.of("commit_id"), true, Optional.of("path_name")),
+        IDENTS(Optional.empty(), false, Optional.empty()),
+        TAGS(Optional.empty(), false, Optional.empty()),
+        TREES(Optional.of("commit_id"), true, Optional.of("path_name")),
+        OBJECTS(Optional.of("object_id"), false, Optional.empty());
 
-        private final GitTableReader<?> reader;
         private final Optional<String> idColumn;
         private final boolean splitByCommits;
         private final Optional<String> pathColumn;
 
-        Table(GitTableReader<?> reader, Optional<String> idColumn, boolean splitByCommits, Optional<String> pathColumn)
+        Table(Optional<String> idColumn, boolean splitByCommits, Optional<String> pathColumn)
         {
-            this.reader = reader;
             this.idColumn = idColumn;
             this.splitByCommits = splitByCommits;
             this.pathColumn = pathColumn;
-        }
-
-        public GitTableReader<?> getReader()
-        {
-            return reader;
         }
 
         /**
@@ -96,13 +88,31 @@ public class GitClient
         }
     }
 
-    private final Map<String, List<GitColumn>> columns = Stream.of(Table.values())
-            .collect(toImmutableMap(Table::getName, table -> table.getReader().getColumns().stream().map(TableColumn::column).collect(toImmutableList())));
+    private final Set<String> schemaNames;
+    private final Map<Table, GitTableReader<?>> readers;
+    private final Map<String, GitTable> tables;
 
     @Inject
-    public GitClient(GitConfig config)
+    public GitClient(GitConfig config, TypeManager typeManager)
     {
+        requireNonNull(config, "config is null");
+        requireNonNull(typeManager, "typeManager is null");
         this.schemaNames = ImmutableSet.copyOf(config.getAllRepositories().keySet());
+
+        EnumMap<Table, GitTableReader<?>> readerMap = new EnumMap<>(Table.class);
+        for (Table table : Table.values()) {
+            readerMap.put(table, createReader(table, typeManager));
+        }
+        this.readers = ImmutableMap.copyOf(readerMap);
+
+        ImmutableMap.Builder<String, GitTable> tableBuilder = ImmutableMap.builder();
+        for (Table table : Table.values()) {
+            List<GitColumn> columns = this.readers.get(table).getColumns().stream()
+                    .map(TableColumn::column)
+                    .collect(toImmutableList());
+            tableBuilder.put(table.getName(), new GitTable(table.getName(), columns));
+        }
+        this.tables = tableBuilder.buildOrThrow();
     }
 
     public Set<String> getSchemaNames()
@@ -113,19 +123,38 @@ public class GitClient
     public Set<String> getTableNames(String schema)
     {
         requireNonNull(schema, "schema is null");
-
-        return columns.keySet();
+        if (!schemaNames.contains(schema)) {
+            return Set.of();
+        }
+        return tables.keySet();
     }
 
     public GitTable getTable(String schema, String tableName)
     {
         requireNonNull(schema, "schema is null");
         requireNonNull(tableName, "tableName is null");
-
-        List<GitColumn> selected = columns.get(tableName);
-        if (selected == null) {
+        if (!schemaNames.contains(schema)) {
             return null;
         }
-        return new GitTable(tableName, selected);
+        return tables.get(tableName);
+    }
+
+    public GitTableReader<?> getReader(Table table)
+    {
+        return requireNonNull(readers.get(requireNonNull(table, "table is null")), "Unknown table: " + table);
+    }
+
+    private static GitTableReader<?> createReader(Table table, TypeManager typeManager)
+    {
+        return switch (table) {
+            case BRANCHES -> new BranchesTable();
+            case COMMITS -> new CommitsTable();
+            case COMMIT_STATS -> new CommitStatsTable();
+            case DIFF_STATS -> new DiffStatsTable();
+            case IDENTS -> new IdentsTable();
+            case TAGS -> new TagsTable();
+            case TREES -> new TreesTable(typeManager);
+            case OBJECTS -> new ObjectsTable();
+        };
     }
 }

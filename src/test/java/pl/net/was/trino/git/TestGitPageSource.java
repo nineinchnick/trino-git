@@ -45,6 +45,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createUnboundedVarcharType;
 import static io.trino.testing.TestingConnectorSession.SESSION;
+import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static java.util.Arrays.asList;
 import static java.util.UUID.randomUUID;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -64,10 +65,11 @@ public class TestGitPageSource
             throws Exception
     {
         URI uri = TestGitClient.setupRepo(URI.create("page-source-test.invalid"));
-        repositoryManager = new GitRepositoryManager(new GitConfig()
+        GitConfig config = new GitConfig()
                 .setUrl(uri)
-                .setCacheDirectory(tempDir.resolve("cache").toFile()));
-        pageSourceProvider = new GitPageSourceProvider(repositoryManager);
+                .setCacheDirectory(tempDir.resolve("cache").toFile());
+        repositoryManager = new GitRepositoryManager(config);
+        pageSourceProvider = new GitPageSourceProvider(repositoryManager, new GitClient(config, TESTING_TYPE_MANAGER));
     }
 
     @AfterAll

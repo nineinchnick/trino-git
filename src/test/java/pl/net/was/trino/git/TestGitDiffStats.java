@@ -41,6 +41,7 @@ import java.util.Set;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.testing.TestingConnectorSession.SESSION;
+import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static java.time.ZoneOffset.UTC;
 import static java.util.UUID.randomUUID;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -58,6 +59,7 @@ public class TestGitDiffStats
             new GitColumnHandle("change_type", VARCHAR, 3),
             new GitColumnHandle("added_lines", INTEGER, 4));
 
+    private GitConfig config;
     private GitRepositoryManager repositoryManager;
     private RevCommit root;
     private RevCommit feature;
@@ -82,9 +84,10 @@ public class TestGitDiffStats
             assertThat(result.getMergeStatus().isSuccessful()).isTrue();
             merge = git.commit().setMessage("merge").setAuthor(ident(4)).setCommitter(ident(4)).setSign(false).call();
         }
-        repositoryManager = new GitRepositoryManager(new GitConfig()
+        config = new GitConfig()
                 .setUrl(source.toUri())
-                .setCacheDirectory(tempDir.resolve("cache").toFile()));
+                .setCacheDirectory(tempDir.resolve("cache").toFile());
+        repositoryManager = new GitRepositoryManager(config);
     }
 
     @AfterAll
@@ -326,7 +329,7 @@ public class TestGitDiffStats
     private List<List<Object>> read(Optional<List<String>> commitIds)
             throws IOException
     {
-        ConnectorPageSource pageSource = new GitPageSourceProvider(repositoryManager).createPageSource(
+        ConnectorPageSource pageSource = new GitPageSourceProvider(repositoryManager, new GitClient(config, TESTING_TYPE_MANAGER)).createPageSource(
                 new GitTransactionHandle(randomUUID()),
                 SESSION,
                 new GitSplit(new SchemaTableName("default", "diff_stats"), commitIds, Snapshot.latest(0)),

@@ -21,7 +21,7 @@ import com.google.common.collect.Iterators;
 import io.airlift.slice.Slice;
 import io.trino.spi.TrinoException;
 import io.trino.spi.type.MapType;
-import io.trino.spi.type.TypeOperators;
+import io.trino.spi.type.TypeManager;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.api.errors.JGitInternalException;
 import org.eclipse.jgit.attributes.Attribute;
@@ -66,6 +66,7 @@ import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.nio.charset.StandardCharsets.ISO_8859_1;
+import static java.util.Objects.requireNonNull;
 import static org.eclipse.jgit.lib.Constants.DOT_GIT_ATTRIBUTES;
 import static org.eclipse.jgit.lib.Constants.OBJ_BLOB;
 import static pl.net.was.trino.git.ColumnValues.writeInt;
@@ -104,7 +105,6 @@ public class TreesTable
             return null;
         }
     };
-    private static final MapType ATTRIBUTES_TYPE = new MapType(VARCHAR, VARCHAR, new TypeOperators());
     private static final Slice UNKNOWN_FILE_MODE = utf8Slice("unknown");
     private static final Map<FileMode, Slice> FILE_MODES = Map.of(
             FileMode.REGULAR_FILE, utf8Slice("file"),
@@ -118,17 +118,24 @@ public class TreesTable
             FileMode.SYMLINK.getBits(), utf8Slice("120000"),
             FileMode.GITLINK.getBits(), utf8Slice("160000"),
             FileMode.TREE.getBits(), utf8Slice("040000"));
-    private static final List<TableColumn<TreeEntry>> COLUMNS = List.of(
-            column("commit_id", VARCHAR, "Commit id", (entry, out) -> writeSlice(out, entry.commitId())),
-            // there are also deprecated modes, used only by very old versions of git
-            column("file_mode", VARCHAR, "One of file, executable, symlink, submodule, directory", (entry, out) -> writeSlice(out, FILE_MODES.getOrDefault(entry.fileMode(), UNKNOWN_FILE_MODE))),
-            // like git ls-tree
-            column("mode", VARCHAR, "Raw file mode in octal, like 100644, the same as in git ls-tree", (entry, out) -> writeSlice(out, formatMode(entry.mode()))),
-            column("object_id", VARCHAR, "Id of the file contents, the directory tree, or the submodule commit", (entry, out) -> writeSlice(out, entry.objectId())),
-            column("file_name", VARCHAR, "File name", (entry, out) -> writeSlice(out, entry.fileName())),
-            column("path_name", VARCHAR, "Full file path", (entry, out) -> writeString(out, entry.pathName())),
-            column("attributes", ATTRIBUTES_TYPE, "Git attributes of the file from .gitattributes, true or false for attributes that are set or unset", (entry, out) -> writeVarcharMap(out, entry.attributes().get())),
-            column("depth", INTEGER, "Number of parent directories of the file", (entry, out) -> writeInt(out, entry.depth())));
+
+    private final List<TableColumn<TreeEntry>> columns;
+
+    public TreesTable(TypeManager typeManager)
+    {
+        MapType attributesType = new MapType(VARCHAR, VARCHAR, requireNonNull(typeManager, "typeManager is null").getTypeOperators());
+        this.columns = List.of(
+                column("commit_id", VARCHAR, "Commit id", (entry, out) -> writeSlice(out, entry.commitId())),
+                // there are also deprecated modes, used only by very old versions of git
+                column("file_mode", VARCHAR, "One of file, executable, symlink, submodule, directory", (entry, out) -> writeSlice(out, FILE_MODES.getOrDefault(entry.fileMode(), UNKNOWN_FILE_MODE))),
+                // like git ls-tree
+                column("mode", VARCHAR, "Raw file mode in octal, like 100644, the same as in git ls-tree", (entry, out) -> writeSlice(out, formatMode(entry.mode()))),
+                column("object_id", VARCHAR, "Id of the file contents, the directory tree, or the submodule commit", (entry, out) -> writeSlice(out, entry.objectId())),
+                column("file_name", VARCHAR, "File name", (entry, out) -> writeSlice(out, entry.fileName())),
+                column("path_name", VARCHAR, "Full file path", (entry, out) -> writeString(out, entry.pathName())),
+                column("attributes", attributesType, "Git attributes of the file from .gitattributes, true or false for attributes that are set or unset", (entry, out) -> writeVarcharMap(out, entry.attributes().get())),
+                column("depth", INTEGER, "Number of parent directories of the file", (entry, out) -> writeInt(out, entry.depth())));
+    }
 
     public record TreeEntry(Slice commitId, FileMode fileMode, int mode, Slice objectId, Slice fileName, String pathName, int depth, Supplier<Map<String, String>> attributes) {}
 
@@ -141,7 +148,7 @@ public class TreesTable
     @Override
     public List<TableColumn<TreeEntry>> getColumns()
     {
-        return COLUMNS;
+        return columns;
     }
 
     @Override

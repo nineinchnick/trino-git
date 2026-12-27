@@ -13,8 +13,6 @@
  */
 package pl.net.was.trino.git;
 
-import com.fasterxml.jackson.annotation.JsonCreator;
-import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.collect.ImmutableList;
 import io.trino.spi.connector.ColumnMetadata;
 
@@ -22,44 +20,28 @@ import java.util.List;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Strings.isNullOrEmpty;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static java.util.Objects.requireNonNull;
 
-public class GitTable
+public record GitTable(String name, List<GitColumn> columns, List<ColumnMetadata> columnsMetadata)
 {
-    private final String name;
-    private final List<GitColumn> columns;
-    private final List<ColumnMetadata> columnsMetadata;
-
-    @JsonCreator
-    public GitTable(
-            @JsonProperty("name") String name,
-            @JsonProperty("columns") List<GitColumn> columns)
+    public GitTable
     {
         checkArgument(!isNullOrEmpty(name), "name is null or is empty");
-        this.name = requireNonNull(name, "name is null");
-        this.columns = List.copyOf(requireNonNull(columns, "columns is null"));
-
-        ImmutableList.Builder<ColumnMetadata> columnsMetadata = ImmutableList.builder();
-        for (GitColumn column : this.columns) {
-            columnsMetadata.add(column.getColumnMetadata());
-        }
-        this.columnsMetadata = columnsMetadata.build();
+        columns = ImmutableList.copyOf(requireNonNull(columns, "columns is null"));
+        columnsMetadata = ImmutableList.copyOf(requireNonNull(columnsMetadata, "columnsMetadata is null"));
+        checkArgument(columnsMetadata.equals(metadataFor(columns)), "columnsMetadata must match columns");
     }
 
-    @JsonProperty
-    public String getName()
+    public GitTable(String name, List<GitColumn> columns)
     {
-        return name;
+        this(name, columns, metadataFor(requireNonNull(columns, "columns is null")));
     }
 
-    @JsonProperty
-    public List<GitColumn> getColumns()
+    private static List<ColumnMetadata> metadataFor(List<GitColumn> columns)
     {
-        return columns;
-    }
-
-    public List<ColumnMetadata> getColumnsMetadata()
-    {
-        return columnsMetadata;
+        return columns.stream()
+                .map(GitColumn::getColumnMetadata)
+                .collect(toImmutableList());
     }
 }

@@ -20,7 +20,6 @@ import com.google.inject.Inject;
 import io.airlift.slice.Slice;
 import io.trino.spi.StandardErrorCode;
 import io.trino.spi.TrinoException;
-import io.trino.spi.catalog.CatalogName;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.ConnectorMetadata;
@@ -40,6 +39,7 @@ import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.statistics.TableStatistics;
 
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -63,32 +63,28 @@ public class GitMetadata
     private static final Predicate<String> OBJECT_ID = Pattern.compile("[0-9a-f]{40}").asMatchPredicate();
 
     private final GitClient gitClient;
+    private final List<String> schemaNames;
     private final Optional<GitTableStatistics> tableStatistics;
 
     @Inject
-    public GitMetadata(CatalogName catalogName, GitClient gitClient, GitTableStatistics tableStatistics)
+    public GitMetadata(GitClient gitClient, GitTableStatistics tableStatistics)
     {
-        requireNonNull(catalogName, "catalogName is null");
         this.gitClient = requireNonNull(gitClient, "client is null");
+        this.schemaNames = List.copyOf(gitClient.getSchemaNames());
         this.tableStatistics = Optional.of(requireNonNull(tableStatistics, "tableStatistics is null"));
     }
 
-    GitMetadata(CatalogName catalogName, GitClient gitClient)
+    GitMetadata(GitClient gitClient)
     {
-        requireNonNull(catalogName, "catalogName is null");
         this.gitClient = requireNonNull(gitClient, "client is null");
+        this.schemaNames = List.copyOf(gitClient.getSchemaNames());
         this.tableStatistics = Optional.empty();
     }
 
     @Override
     public List<String> listSchemaNames(ConnectorSession session)
     {
-        return listSchemaNames();
-    }
-
-    public List<String> listSchemaNames()
-    {
-        return List.copyOf(gitClient.getSchemaNames());
+        return schemaNames;
     }
 
     @Override
@@ -121,11 +117,10 @@ public class GitMetadata
         if (optionalSchemaName.isPresent() && !gitClient.getSchemaNames().contains(optionalSchemaName.orElseThrow())) {
             return List.of();
         }
-        Set<String> schemaNames = optionalSchemaName.map(Set::of)
-                .orElseGet(() -> Set.copyOf(gitClient.getSchemaNames()));
+        Collection<String> selectedSchemas = optionalSchemaName.map(List::of).orElse(schemaNames);
 
         ImmutableList.Builder<SchemaTableName> builder = ImmutableList.builder();
-        for (String schemaName : schemaNames) {
+        for (String schemaName : selectedSchemas) {
             for (String tableName : gitClient.getTableNames(schemaName)) {
                 builder.add(new SchemaTableName(schemaName, tableName));
             }
@@ -145,7 +140,7 @@ public class GitMetadata
 
         ImmutableMap.Builder<String, ColumnHandle> columnHandles = ImmutableMap.builder();
         int index = 0;
-        for (ColumnMetadata column : table.getColumnsMetadata()) {
+        for (ColumnMetadata column : table.columnsMetadata()) {
             columnHandles.put(column.getName(), new GitColumnHandle(column.getName(), column.getType(), index));
             index++;
         }
@@ -182,7 +177,7 @@ public class GitMetadata
             return null;
         }
 
-        return new ConnectorTableMetadata(tableName, table.getColumnsMetadata());
+        return new ConnectorTableMetadata(tableName, table.columnsMetadata());
     }
 
     @Override
@@ -194,7 +189,7 @@ public class GitMetadata
             throw new TableNotFoundException(table.toSchemaTableName());
         }
         String columnName = ((GitColumnHandle) columnHandle).columnName();
-        return gitTable.getColumnsMetadata().stream()
+        return gitTable.columnsMetadata().stream()
                 .filter(column -> column.getName().equals(columnName))
                 .collect(onlyElement());
     }
