@@ -34,6 +34,8 @@ import static io.trino.spi.type.VarcharType.VARCHAR;
  */
 final class ColumnValues
 {
+    private static final int MAX_OFFSET_MINUTES = 14 * 60;
+
     private ColumnValues() {}
 
     static Slice toSlice(Optional<String> value)
@@ -43,7 +45,12 @@ final class ColumnValues
 
     static long toTimestamp(PersonIdent ident)
     {
-        return packDateTimeWithZone(ident.getWhenAsInstant().toEpochMilli(), ident.getZoneOffset().getTotalSeconds() / 60);
+        int offsetMinutes = ident.getZoneOffset().getTotalSeconds() / 60;
+        // Trino supports timezone offsets in [-14:00, +14:00], while JGit accepts [-18:00, +18:00]
+        if (offsetMinutes < -MAX_OFFSET_MINUTES || offsetMinutes > MAX_OFFSET_MINUTES) {
+            offsetMinutes = 0;
+        }
+        return packDateTimeWithZone(ident.getWhenAsInstant().toEpochMilli(), offsetMinutes);
     }
 
     static Block toVarcharArray(List<String> values)

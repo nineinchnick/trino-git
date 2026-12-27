@@ -77,6 +77,52 @@ public class TestGitIdents
         assertThat(rows).containsExactlyInAnyOrder(
                 List.of("joe@example.com", "Joe Developer", List.of("joe@laptop.local"), List.of("J. Developer", "joe")),
                 List.of("ann@example.com", "Ann", List.of(), List.of()));
+        repositoryManager.close();
+    }
+
+    @Test
+    public void testMailmapFormat4DisambiguationEmptyValuesAndCaseInsensitiveEmails(@TempDir Path tempDir)
+            throws Exception
+    {
+        try (Git git = Git.init().setDirectory(tempDir.toFile()).setInitialBranch("main").call()) {
+            Files.writeString(tempDir.resolve(".mailmap"),
+                    """
+                    Joe R. Developer <joe@example.com> Joe <bugs@example.com>
+                    Jane Doe <jane@example.com> Jane <bugs@example.com>
+                    """);
+            git.add().addFilepattern(".mailmap").call();
+            commit(git, "Joe", "bugs@example.com");
+            commit(git, "Jane", "bugs@example.com");
+            commit(git, "", "one@example.com");
+            commit(git, "", "two@example.com");
+            commit(git, "Carol", "Carol@Example.com");
+            commit(git, "C. Smith", "carol@example.com");
+
+            Mailmap mailmap = Mailmap.read(git.getRepository(), git.getRepository().getRefDatabase().getRefs());
+            List<Identities.Group> groups = Identities.group(git.getRepository(), git.getRepository().getRefDatabase().getRefs(), mailmap);
+            assertThat(groups).containsExactlyInAnyOrder(
+                    new Identities.Group(new Mailmap.Identity("Joe R. Developer", "joe@example.com"), List.of("bugs@example.com"), List.of("Joe")),
+                    new Identities.Group(new Mailmap.Identity("Jane Doe", "jane@example.com"), List.of("bugs@example.com"), List.of("Jane")),
+                    new Identities.Group(new Mailmap.Identity("", "one@example.com"), List.of(), List.of()),
+                    new Identities.Group(new Mailmap.Identity("", "two@example.com"), List.of(), List.of()),
+                    new Identities.Group(new Mailmap.Identity("C. Smith", "Carol@Example.com"), List.of("carol@example.com"), List.of("Carol")));
+        }
+    }
+
+    @Test
+    public void testDeepIdentityChainDoesNotOverflowStack(@TempDir Path tempDir)
+            throws Exception
+    {
+        try (Git git = Git.init().setDirectory(tempDir.toFile()).setInitialBranch("main").call()) {
+            for (int i = 0; i < 15_000; i++) {
+                PersonIdent author = new PersonIdent("user" + i, "email" + i + "@example.com", Instant.ofEpochSecond(1_600_000_000L + i), UTC);
+                PersonIdent committer = new PersonIdent("user" + (i + 1), "email" + i + "@example.com", Instant.ofEpochSecond(1_600_000_000L + i), UTC);
+                git.commit().setMessage("c" + i).setAllowEmpty(true).setAuthor(author).setCommitter(committer).setSign(false).call();
+            }
+            List<Identities.Group> groups = Identities.group(git.getRepository(), git.getRepository().getRefDatabase().getRefs(), Mailmap.EMPTY);
+            assertThat(groups).hasSize(1);
+            assertThat(groups.getFirst().extraNames()).hasSize(15_000);
+        }
     }
 
     private static void commit(Git git, String name, String email)
