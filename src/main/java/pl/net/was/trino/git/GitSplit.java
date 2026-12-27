@@ -13,13 +13,16 @@
  */
 package pl.net.was.trino.git;
 
+import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.collect.ImmutableList;
 import io.airlift.slice.SizeOf;
 import io.trino.spi.connector.ConnectorSplit;
 import io.trino.spi.connector.SchemaTableName;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 
 import static io.airlift.slice.SizeOf.estimatedSizeOf;
@@ -27,22 +30,70 @@ import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
 import static java.util.Objects.requireNonNull;
 
-public record GitSplit(SchemaTableName table, Optional<List<String>> commitIds, Optional<List<String>> paths, Snapshot snapshot)
+public final class GitSplit
         implements ConnectorSplit
 {
     private static final int INSTANCE_SIZE = instanceSize(GitSplit.class);
 
-    public GitSplit
+    private final SchemaTableName table;
+    private final Optional<List<String>> commitIds;
+    private final Optional<List<String>> paths;
+    private final Snapshot snapshot;
+    private final boolean splitAffinity;
+
+    @JsonCreator
+    GitSplit(
+            @JsonProperty("table") SchemaTableName table,
+            @JsonProperty("commitIds") Optional<List<String>> commitIds,
+            @JsonProperty("paths") Optional<List<String>> paths,
+            @JsonProperty("snapshot") Snapshot snapshot,
+            @JsonProperty("splitAffinity") Optional<Boolean> splitAffinity)
     {
-        requireNonNull(table, "table is null");
-        commitIds = requireNonNull(commitIds, "commitIds is null").map(ImmutableList::copyOf);
-        paths = requireNonNull(paths, "paths is null").map(ImmutableList::copyOf);
-        requireNonNull(snapshot, "snapshot is null");
+        this.table = requireNonNull(table, "table is null");
+        this.commitIds = requireNonNull(commitIds, "commitIds is null").map(ImmutableList::copyOf);
+        this.paths = requireNonNull(paths, "paths is null").map(ImmutableList::copyOf);
+        this.snapshot = requireNonNull(snapshot, "snapshot is null");
+        this.splitAffinity = requireNonNull(splitAffinity, "splitAffinity is null").orElse(true);
     }
 
     public GitSplit(SchemaTableName table, Optional<List<String>> commitIds, Snapshot snapshot)
     {
-        this(table, commitIds, Optional.empty(), snapshot);
+        this(table, commitIds, Optional.empty(), snapshot, Optional.of(true));
+    }
+
+    public static Builder builder(SchemaTableName table, Snapshot snapshot)
+    {
+        return new Builder(table, snapshot);
+    }
+
+    @JsonProperty
+    public SchemaTableName table()
+    {
+        return table;
+    }
+
+    @JsonProperty
+    public Optional<List<String>> commitIds()
+    {
+        return commitIds;
+    }
+
+    @JsonProperty
+    public Optional<List<String>> paths()
+    {
+        return paths;
+    }
+
+    @JsonProperty
+    public Snapshot snapshot()
+    {
+        return snapshot;
+    }
+
+    @JsonProperty
+    public boolean splitAffinity()
+    {
+        return splitAffinity;
     }
 
     // only used by the scheduler on the coordinator
@@ -50,6 +101,9 @@ public record GitSplit(SchemaTableName table, Optional<List<String>> commitIds, 
     @Override
     public Optional<String> getAffinityKey()
     {
+        if (!splitAffinity) {
+            return Optional.empty();
+        }
         // every worker reading a repository needs its own clone, so read it on as few workers as possible
         return Optional.of(table.getSchemaName());
     }
@@ -62,5 +116,72 @@ public record GitSplit(SchemaTableName table, Optional<List<String>> commitIds, 
                 + sizeOf(commitIds, ids -> estimatedSizeOf(ids, SizeOf::estimatedSizeOf))
                 + sizeOf(paths, values -> estimatedSizeOf(values, SizeOf::estimatedSizeOf))
                 + snapshot.getRetainedSizeInBytes();
+    }
+
+    @Override
+    public boolean equals(Object o)
+    {
+        if (this == o) {
+            return true;
+        }
+        if (!(o instanceof GitSplit other)) {
+            return false;
+        }
+        return splitAffinity == other.splitAffinity
+                && table.equals(other.table)
+                && commitIds.equals(other.commitIds)
+                && paths.equals(other.paths)
+                && snapshot.equals(other.snapshot);
+    }
+
+    @Override
+    public int hashCode()
+    {
+        return Objects.hash(table, commitIds, paths, snapshot, splitAffinity);
+    }
+
+    @Override
+    public String toString()
+    {
+        return "GitSplit[table=%s, commitIds=%s, paths=%s, snapshot=%s, splitAffinity=%s]"
+                .formatted(table, commitIds, paths, snapshot, splitAffinity);
+    }
+
+    public static final class Builder
+    {
+        private final SchemaTableName table;
+        private final Snapshot snapshot;
+        private Optional<List<String>> commitIds = Optional.empty();
+        private Optional<List<String>> paths = Optional.empty();
+        private boolean splitAffinity = true;
+
+        private Builder(SchemaTableName table, Snapshot snapshot)
+        {
+            this.table = requireNonNull(table, "table is null");
+            this.snapshot = requireNonNull(snapshot, "snapshot is null");
+        }
+
+        public Builder setCommitIds(Optional<List<String>> commitIds)
+        {
+            this.commitIds = requireNonNull(commitIds, "commitIds is null");
+            return this;
+        }
+
+        public Builder setPaths(Optional<List<String>> paths)
+        {
+            this.paths = requireNonNull(paths, "paths is null");
+            return this;
+        }
+
+        public Builder setSplitAffinity(boolean splitAffinity)
+        {
+            this.splitAffinity = splitAffinity;
+            return this;
+        }
+
+        public GitSplit build()
+        {
+            return new GitSplit(table, commitIds, paths, snapshot, Optional.of(splitAffinity));
+        }
     }
 }

@@ -32,6 +32,7 @@ import org.eclipse.jgit.lib.Repository;
 import org.eclipse.jgit.lib.StoredConfig;
 import org.eclipse.jgit.storage.file.FileBasedConfig;
 import org.eclipse.jgit.storage.file.FileRepositoryBuilder;
+import org.eclipse.jgit.storage.file.WindowCacheConfig;
 import org.eclipse.jgit.transport.CredentialItem;
 import org.eclipse.jgit.transport.CredentialsProvider;
 import org.eclipse.jgit.transport.FetchResult;
@@ -98,6 +99,8 @@ public class GitRepositoryManager
             RefUpdate.Result.REJECTED_MISSING_OBJECT,
             RefUpdate.Result.REJECTED_OTHER_REASON);
     private static final ConcurrentMap<Path, ReentrantLock> LOCKS = new ConcurrentHashMap<>();
+    private static final Object WINDOW_CACHE_LOCK = new Object();
+    private static volatile WindowCacheSettings installedWindowCache;
     private static final String REMOTE = "origin";
     // messages of TransportException from JGitText, which is not a public API
     private static final List<String> AUTHENTICATION_ERRORS = List.of(
@@ -121,6 +124,7 @@ public class GitRepositoryManager
     public GitRepositoryManager(GitConfig config)
     {
         isolateFromHostGitConfig();
+        configureWindowCache(config);
         this.repositories = ImmutableMap.copyOf(config.getAllRepositories());
         this.cacheDirectory = config.getCacheDirectory().toPath().toAbsolutePath().normalize();
         this.credentialsProvider = config.getUsername()
@@ -559,6 +563,30 @@ public class GitRepositoryManager
             return -1;
         }
     }
+
+    private static void configureWindowCache(GitConfig config)
+    {
+        WindowCacheSettings settings = new WindowCacheSettings(
+                config.getPackCacheSize().toBytes(),
+                toIntExact(config.getDeltaBaseCacheSize().toBytes()),
+                toIntExact(config.getPackWindowSize().toBytes()));
+        if (settings.equals(installedWindowCache)) {
+            return;
+        }
+        synchronized (WINDOW_CACHE_LOCK) {
+            if (settings.equals(installedWindowCache)) {
+                return;
+            }
+            WindowCacheConfig windowCacheConfig = new WindowCacheConfig();
+            windowCacheConfig.setPackedGitLimit(settings.packCacheBytes());
+            windowCacheConfig.setDeltaBaseCacheLimit(settings.deltaBaseCacheBytes());
+            windowCacheConfig.setPackedGitWindowSize(settings.packWindowBytes());
+            windowCacheConfig.install();
+            installedWindowCache = settings;
+        }
+    }
+
+    private record WindowCacheSettings(long packCacheBytes, int deltaBaseCacheBytes, int packWindowBytes) {}
 
     private record OpenRepository(Repository repository, long fetchedNanos, long refreshGeneration)
     {

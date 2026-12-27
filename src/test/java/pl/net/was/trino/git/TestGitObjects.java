@@ -68,6 +68,25 @@ public class TestGitObjects
                             blobId("loose"),
                             tagged.getName())
                     .containsValues("packed", "loose", "tagged");
+
+            // direct ObjectReader lookup skips missing and non-blob ids
+            String commitId = git.getRepository().resolve("HEAD").getName();
+            List<GitColumnHandle> columns = List.of(
+                    new GitColumnHandle("object_id", VARCHAR, 0),
+                    new GitColumnHandle("contents", VARBINARY, 1));
+            ConnectorPageSource selected = new ObjectsTable().createPageSource(
+                    columns,
+                    git,
+                    git.getRepository().getRefDatabase().getRefs(),
+                    ScanFilter.builder()
+                            .setIds(Optional.of(List.of(
+                                    blobId("loose"),
+                                    commitId,
+                                    "0000000000000000000000000000000000000000")))
+                            .build(),
+                    emptyDynamicFilter(),
+                    MemoryContext.NO_LIMIT);
+            assertThat(readRows(selected, columns)).containsExactly(List.of(blobId("loose"), "loose"));
         }
     }
 

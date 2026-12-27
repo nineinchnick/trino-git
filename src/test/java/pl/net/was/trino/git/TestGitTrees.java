@@ -118,4 +118,44 @@ public class TestGitTrees
                 "run.sh", Map.of("text", "true", "eol", "lf"),
                 "data.bin", Map.of("diff", "false")));
     }
+
+    @Test
+    public void testNestedAttributesAndCachedSubtreesAcrossCommits(@TempDir Path tempDir)
+            throws Exception
+    {
+        try (Git git = Git.init().setDirectory(tempDir.toFile()).setInitialBranch("main").call()) {
+            Files.writeString(tempDir.resolve(".gitattributes"), "*.txt text eol=lf\n*.bin binary\n");
+            Files.createDirectories(tempDir.resolve("sub"));
+            Files.writeString(tempDir.resolve("sub/.gitattributes"), "*.txt eol=crlf\n");
+            Files.writeString(tempDir.resolve("sub/a.txt"), "a");
+            Files.writeString(tempDir.resolve("sub/b.bin"), "b");
+            Files.writeString(tempDir.resolve("root.txt"), "v1");
+            git.add().addFilepattern(".").call();
+            git.commit().setMessage("first").setSign(false).call();
+
+            // second commit leaves sub/ untouched so the subtree entry cache hits
+            Files.writeString(tempDir.resolve("root.txt"), "v2");
+            git.add().addFilepattern("root.txt").call();
+            git.commit().setMessage("second").setSign(false).call();
+
+            MapType mapType = new MapType(VARCHAR, VARCHAR, new TypeOperators());
+            List<GitColumnHandle> columns = List.of(
+                    new GitColumnHandle("path_name", VARCHAR, 0),
+                    new GitColumnHandle("attributes", mapType, 1));
+            ConnectorPageSource pageSource = new TreesTable().createPageSource(
+                    columns,
+                    git,
+                    git.getRepository().getRefDatabase().getRefs(),
+                    ScanFilter.builder().setPaths(Optional.of(List.of("sub/a.txt", "sub/b.bin"))).build(),
+                    emptyDynamicFilter(),
+                    MemoryContext.NO_LIMIT);
+            List<List<Object>> rows = readRows(pageSource, columns);
+            // each of the 2 commits yields sub, sub/a.txt, and sub/b.bin
+            assertThat(rows).hasSize(6);
+            assertThat(rows.stream().filter(row -> row.get(0).equals("sub/a.txt")).toList())
+                    .allSatisfy(row -> assertThat(row.get(1)).isEqualTo(Map.of("text", "true", "eol", "crlf")));
+            assertThat(rows.stream().filter(row -> row.get(0).equals("sub/b.bin")).toList())
+                    .allSatisfy(row -> assertThat(row.get(1)).isEqualTo(Map.of("binary", "true", "diff", "false", "merge", "false", "text", "false")));
+        }
+    }
 }
