@@ -37,6 +37,7 @@ public class GitPageSource<T>
     private final List<BiConsumer<T, BlockBuilder>> writers;
     private final DynamicFilter dynamicFilter;
     private final MemoryContext memoryContext;
+    private final OptionalLong limit;
     private final PageBuilder pageBuilder;
     private boolean finished;
     private long completedBytes;
@@ -45,10 +46,16 @@ public class GitPageSource<T>
 
     public GitPageSource(RowIterator<T> rows, List<Type> types, List<BiConsumer<T, BlockBuilder>> writers, DynamicFilter dynamicFilter, MemoryContext memoryContext)
     {
+        this(rows, types, writers, dynamicFilter, memoryContext, OptionalLong.empty());
+    }
+
+    public GitPageSource(RowIterator<T> rows, List<Type> types, List<BiConsumer<T, BlockBuilder>> writers, DynamicFilter dynamicFilter, MemoryContext memoryContext, OptionalLong limit)
+    {
         this.rows = requireNonNull(rows, "rows is null");
         this.writers = List.copyOf(requireNonNull(writers, "writers is null"));
         this.dynamicFilter = requireNonNull(dynamicFilter, "dynamicFilter is null");
         this.memoryContext = requireNonNull(memoryContext, "memoryContext is null");
+        this.limit = requireNonNull(limit, "limit is null");
         this.pageBuilder = new PageBuilder(List.copyOf(requireNonNull(types, "types is null")));
     }
 
@@ -82,14 +89,17 @@ public class GitPageSource<T>
         if (finished) {
             return null;
         }
-        if (dynamicFilter.getCurrentPredicate().isNone()) {
+        if (dynamicFilter.getCurrentPredicate().isNone()
+                || (limit.isPresent() && completedPositions >= limit.orElseThrow())) {
             finished = true;
             rows.close();
             return null;
         }
+        long remaining = limit.isPresent() ? limit.orElseThrow() - completedPositions : MAX_ROWS_PER_PAGE;
+        int maxRows = (int) Math.min(MAX_ROWS_PER_PAGE, remaining);
         long startNanos = System.nanoTime();
         try {
-            while (!pageBuilder.isFull() && pageBuilder.getPositionCount() < MAX_ROWS_PER_PAGE && rows.hasNext()) {
+            while (!pageBuilder.isFull() && pageBuilder.getPositionCount() < maxRows && rows.hasNext()) {
                 T row = rows.next();
                 pageBuilder.declarePosition();
                 for (int channel = 0; channel < writers.size(); channel++) {

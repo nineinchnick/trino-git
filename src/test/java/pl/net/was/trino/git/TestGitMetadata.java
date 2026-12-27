@@ -162,13 +162,22 @@ public class TestGitMetadata
     @Test
     public void testListAndGetViews()
     {
-        assertThat(metadata.listViews(SESSION, Optional.empty()))
-                .containsExactly(new SchemaTableName("default", "commit_stats"));
-        assertThat(metadata.listViews(SESSION, Optional.of("default")))
-                .containsExactly(new SchemaTableName("default", "commit_stats"));
+        assertThat(metadata.listViews(SESSION, Optional.empty())).isEmpty();
+        assertThat(metadata.listViews(SESSION, Optional.of("default"))).isEmpty();
         assertThat(metadata.listViews(SESSION, Optional.of("unknown"))).isEmpty();
-        assertThat(metadata.getView(SESSION, new SchemaTableName("default", "commit_stats"))).isPresent();
+        assertThat(metadata.getView(SESSION, new SchemaTableName("default", "commit_stats"))).isEmpty();
         assertThat(metadata.getView(SESSION, new SchemaTableName("unknown", "commit_stats"))).isEmpty();
+    }
+
+    @Test
+    public void testApplyLimit()
+    {
+        GitTableHandle commits = new GitTableHandle("default", "commits", TupleDomain.all());
+        var first = metadata.applyLimit(SESSION, commits, 10).orElseThrow();
+        assertThat(((GitTableHandle) first.getHandle()).limit()).hasValue(10L);
+        assertThat(metadata.applyLimit(SESSION, first.getHandle(), 20)).isEmpty();
+        var tighter = metadata.applyLimit(SESSION, first.getHandle(), 5).orElseThrow();
+        assertThat(((GitTableHandle) tighter.getHandle()).limit()).hasValue(5L);
     }
 
     @Test

@@ -21,7 +21,6 @@ import pl.net.was.trino.git.Identities.Group;
 
 import java.io.IOException;
 import java.util.List;
-import java.util.Optional;
 
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static pl.net.was.trino.git.ColumnValues.writeString;
@@ -45,7 +44,7 @@ public class IdentsTable
     }
 
     @Override
-    public RowIterator<Group> read(Git repo, List<Ref> refs, Optional<List<String>> ids, Optional<List<String>> paths)
+    public RowIterator<Group> read(Git repo, List<Ref> refs, ScanFilter filter)
     {
         Mailmap mailmap;
         try {

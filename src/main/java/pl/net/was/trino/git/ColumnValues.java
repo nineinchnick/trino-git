@@ -23,9 +23,12 @@ import org.eclipse.jgit.lib.PersonIdent;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalDouble;
 
+import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
+import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_SECONDS;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
@@ -88,6 +91,20 @@ final class ColumnValues
     static void writeInt(BlockBuilder out, int value)
     {
         INTEGER.writeLong(out, value);
+    }
+
+    static void writeBigint(BlockBuilder out, long value)
+    {
+        BIGINT.writeLong(out, value);
+    }
+
+    static void writeOptionalDouble(BlockBuilder out, OptionalDouble value)
+    {
+        if (value.isEmpty()) {
+            out.appendNull();
+            return;
+        }
+        DOUBLE.writeDouble(out, value.orElseThrow());
     }
 
     static void writeOptionalInt(BlockBuilder out, Optional<Integer> value)

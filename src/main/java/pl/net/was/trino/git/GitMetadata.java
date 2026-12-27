@@ -15,6 +15,7 @@ package pl.net.was.trino.git;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
 import io.airlift.slice.Slice;
 import io.trino.spi.StandardErrorCode;
@@ -28,20 +29,24 @@ import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.ConnectorTableMetadata;
 import io.trino.spi.connector.ConnectorTableProperties;
 import io.trino.spi.connector.ConnectorTableVersion;
-import io.trino.spi.connector.ConnectorViewDefinition;
 import io.trino.spi.connector.Constraint;
 import io.trino.spi.connector.ConstraintApplicationResult;
+import io.trino.spi.connector.LimitApplicationResult;
 import io.trino.spi.connector.RelationColumnsMetadata;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.TableNotFoundException;
 import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.statistics.TableStatistics;
 
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
@@ -49,6 +54,7 @@ import java.util.regex.Pattern;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.MoreCollectors.onlyElement;
+import static io.trino.spi.type.DateTimeEncoding.unpackMillisUtc;
 import static java.util.Objects.requireNonNull;
 
 public class GitMetadata
@@ -57,13 +63,21 @@ public class GitMetadata
     private static final Predicate<String> OBJECT_ID = Pattern.compile("[0-9a-f]{40}").asMatchPredicate();
 
     private final GitClient gitClient;
-    private final CatalogName catalogName;
+    private final Optional<GitTableStatistics> tableStatistics;
 
     @Inject
-    public GitMetadata(CatalogName catalogName, GitClient gitClient)
+    public GitMetadata(CatalogName catalogName, GitClient gitClient, GitTableStatistics tableStatistics)
     {
-        this.catalogName = requireNonNull(catalogName, "catalogName is null");
+        requireNonNull(catalogName, "catalogName is null");
         this.gitClient = requireNonNull(gitClient, "client is null");
+        this.tableStatistics = Optional.of(requireNonNull(tableStatistics, "tableStatistics is null"));
+    }
+
+    GitMetadata(CatalogName catalogName, GitClient gitClient)
+    {
+        requireNonNull(catalogName, "catalogName is null");
+        this.gitClient = requireNonNull(gitClient, "client is null");
+        this.tableStatistics = Optional.empty();
     }
 
     @Override
@@ -83,7 +97,7 @@ public class GitMetadata
         if (startVersion.isPresent() || endVersion.isPresent()) {
             throw new TrinoException(StandardErrorCode.NOT_SUPPORTED, "This connector does not support versioned tables");
         }
-        if (!listSchemaNames(session).contains(tableName.getSchemaName())) {
+        if (!gitClient.getSchemaNames().contains(tableName.getSchemaName())) {
             return null;
         }
 
@@ -114,9 +128,6 @@ public class GitMetadata
         for (String schemaName : schemaNames) {
             for (String tableName : gitClient.getTableNames(schemaName)) {
                 builder.add(new SchemaTableName(schemaName, tableName));
-            }
-            for (String viewName : gitClient.getViewNames()) {
-                builder.add(new SchemaTableName(schemaName, viewName));
             }
         }
         return builder.build();
@@ -155,9 +166,6 @@ public class GitMetadata
                 relationColumns.put(tableName, RelationColumnsMetadata.forTable(tableName, tableMetadata.getColumns()));
             }
         }
-        for (SchemaTableName viewName : listViews(session, schemaName)) {
-            getView(session, viewName).ifPresent(view -> relationColumns.put(viewName, RelationColumnsMetadata.forView(viewName, view.getColumns())));
-        }
         return relationFilter.apply(relationColumns.keySet()).stream()
                 .map(relationColumns::get)
                 .iterator();
@@ -165,7 +173,7 @@ public class GitMetadata
 
     private ConnectorTableMetadata getTableMetadata(SchemaTableName tableName)
     {
-        if (!listSchemaNames().contains(tableName.getSchemaName())) {
+        if (!gitClient.getSchemaNames().contains(tableName.getSchemaName())) {
             return null;
         }
 
@@ -181,8 +189,12 @@ public class GitMetadata
     public ColumnMetadata getColumnMetadata(ConnectorSession session, ConnectorTableHandle tableHandle, ColumnHandle columnHandle)
     {
         GitTableHandle table = (GitTableHandle) tableHandle;
+        GitTable gitTable = gitClient.getTable(table.schemaName(), table.tableName());
+        if (gitTable == null) {
+            throw new TableNotFoundException(table.toSchemaTableName());
+        }
         String columnName = ((GitColumnHandle) columnHandle).columnName();
-        return gitClient.getTable(table.schemaName(), table.tableName()).getColumnsMetadata().stream()
+        return gitTable.getColumnsMetadata().stream()
                 .filter(column -> column.getName().equals(columnName))
                 .collect(onlyElement());
     }
@@ -194,27 +206,29 @@ public class GitMetadata
     }
 
     @Override
-    public List<SchemaTableName> listViews(ConnectorSession session, Optional<String> optionalSchemaName)
+    public TableStatistics getTableStatistics(ConnectorSession session, ConnectorTableHandle tableHandle)
     {
-        if (optionalSchemaName.isPresent() && !gitClient.getSchemaNames().contains(optionalSchemaName.orElseThrow())) {
-            return List.of();
+        GitTableHandle handle = (GitTableHandle) tableHandle;
+        GitTable table = gitClient.getTable(handle.schemaName(), handle.tableName());
+        if (table == null) {
+            return TableStatistics.empty();
         }
-        Set<String> schemaNames = optionalSchemaName.map(Set::of)
-                .orElseGet(() -> Set.copyOf(gitClient.getSchemaNames()));
-
-        ImmutableList.Builder<SchemaTableName> builder = ImmutableList.builder();
-        for (String schemaName : schemaNames) {
-            for (String tableName : gitClient.getViewNames()) {
-                builder.add(new SchemaTableName(schemaName, tableName));
-            }
-        }
-        return builder.build();
+        return tableStatistics
+                .map(stats -> stats.getTableStatistics(handle, table))
+                .orElse(TableStatistics.empty());
     }
 
     @Override
-    public Optional<ConnectorViewDefinition> getView(ConnectorSession session, SchemaTableName viewName)
+    public Optional<LimitApplicationResult<ConnectorTableHandle>> applyLimit(ConnectorSession session, ConnectorTableHandle tableHandle, long limit)
     {
-        return Optional.ofNullable(gitClient.getView(catalogName.toString(), viewName.getSchemaName(), viewName.getTableName()));
+        GitTableHandle handle = (GitTableHandle) tableHandle;
+        if (handle.limit().isPresent() && handle.limit().orElseThrow() <= limit) {
+            return Optional.empty();
+        }
+        return Optional.of(new LimitApplicationResult<>(
+                new GitTableHandle(handle.schemaName(), handle.tableName(), handle.constraint(), OptionalLong.of(limit)),
+                false,
+                false));
     }
 
     @Override
@@ -222,27 +236,22 @@ public class GitMetadata
     {
         GitTableHandle handle = (GitTableHandle) table;
         GitClient.Table gitTable = GitClient.Table.fromName(handle.tableName());
-        if (gitTable.getIdColumn().isEmpty() && gitTable.getPathColumn().isEmpty()) {
-            return Optional.empty();
-        }
 
         TupleDomain<GitColumnHandle> summary = constraint.getSummary().transformKeys(GitColumnHandle.class::cast);
-        TupleDomain<GitColumnHandle> pushedDown = summary.filter((column, domain) ->
-                isIdEnforceable(column, domain, gitTable.getIdColumn()) || isPathPushable(column, domain, gitTable.getPathColumn()));
+        TupleDomain<GitColumnHandle> pushedDown = summary.filter((column, domain) -> isPushable(gitTable, column, domain));
         TupleDomain<GitColumnHandle> newConstraint = handle.constraint().intersect(pushedDown);
         if (newConstraint.equals(handle.constraint())) {
             return Optional.empty();
         }
 
-        // paths are only used to skip reading other files
         TupleDomain<ColumnHandle> unenforced = summary
-                .filter((column, domain) -> !isIdEnforceable(column, domain, gitTable.getIdColumn()))
+                .filter((column, domain) -> !isEnforced(gitTable, column, domain))
                 .transformKeys(ColumnHandle.class::cast);
         return Optional.of(new ConstraintApplicationResult<>(
-                new GitTableHandle(handle.schemaName(), handle.tableName(), newConstraint),
+                new GitTableHandle(handle.schemaName(), handle.tableName(), newConstraint, handle.limit()),
                 unenforced,
                 constraint.getExpression(),
-                true));
+                false));
     }
 
     public static Optional<List<String>> getIds(TupleDomain<GitColumnHandle> constraint, String idColumn)
@@ -262,9 +271,80 @@ public class GitMetadata
         return getValues(constraint, pathColumn, false);
     }
 
+    public static Optional<String> getPathPrefix(TupleDomain<GitColumnHandle> constraint, String pathColumn)
+    {
+        if (constraint.isNone() || constraint.isAll()) {
+            return Optional.empty();
+        }
+        Optional<Domain> domain = findDomain(constraint, pathColumn);
+        if (domain.isEmpty() || domain.orElseThrow().isNullAllowed() || domain.orElseThrow().isNullableDiscreteSet()) {
+            return Optional.empty();
+        }
+        return extractDirectoryPrefix(domain.orElseThrow());
+    }
+
+    public static OptionalInt getMaxDepth(TupleDomain<GitColumnHandle> constraint)
+    {
+        if (constraint.isNone() || constraint.isAll()) {
+            return OptionalInt.empty();
+        }
+        Optional<Domain> domain = findDomain(constraint, "depth");
+        if (domain.isEmpty() || domain.orElseThrow().isNullAllowed() || domain.orElseThrow().isAll() || domain.orElseThrow().isNone()) {
+            return OptionalInt.empty();
+        }
+        Range span = domain.orElseThrow().getValues().getRanges().getSpan();
+        if (span.isHighUnbounded()) {
+            return OptionalInt.empty();
+        }
+        long high = (long) span.getHighBoundedValue();
+        if (!span.isHighInclusive()) {
+            high--;
+        }
+        return OptionalInt.of((int) Math.min(Integer.MAX_VALUE, Math.max(-1, high)));
+    }
+
+    public static Optional<Set<String>> getChangeTypes(TupleDomain<GitColumnHandle> constraint)
+    {
+        return getValues(constraint, "change_type", false).map(ImmutableSet::copyOf);
+    }
+
+    public static Optional<Set<String>> getRefNames(TupleDomain<GitColumnHandle> constraint)
+    {
+        return getValues(constraint, "name", false).map(ImmutableSet::copyOf);
+    }
+
+    public static CommitTimeBounds getCommitTimeBounds(TupleDomain<GitColumnHandle> constraint)
+    {
+        if (constraint.isNone() || constraint.isAll()) {
+            return CommitTimeBounds.UNBOUNDED;
+        }
+        Optional<Domain> domain = findDomain(constraint, "commit_time");
+        if (domain.isEmpty() || domain.orElseThrow().isNullAllowed() || domain.orElseThrow().isAll() || domain.orElseThrow().isNone()) {
+            return CommitTimeBounds.UNBOUNDED;
+        }
+        Range span = domain.orElseThrow().getValues().getRanges().getSpan();
+        OptionalLong minEpochSeconds = span.isLowUnbounded()
+                ? OptionalLong.empty()
+                : OptionalLong.of(Math.floorDiv(unpackMillisUtc((long) span.getLowBoundedValue()), 1000L));
+        OptionalLong maxEpochSeconds = span.isHighUnbounded()
+                ? OptionalLong.empty()
+                : OptionalLong.of(Math.floorDiv(unpackMillisUtc((long) span.getHighBoundedValue()), 1000L));
+        return new CommitTimeBounds(minEpochSeconds, maxEpochSeconds);
+    }
+
     public static Optional<List<String>> getValues(TupleDomain<GitColumnHandle> constraint, String column)
     {
         return getValues(constraint, column, true);
+    }
+
+    public record CommitTimeBounds(OptionalLong minEpochSeconds, OptionalLong maxEpochSeconds)
+    {
+        public static final CommitTimeBounds UNBOUNDED = new CommitTimeBounds(OptionalLong.empty(), OptionalLong.empty());
+
+        public boolean isBounded()
+        {
+            return minEpochSeconds.isPresent() || maxEpochSeconds.isPresent();
+        }
     }
 
     private static Optional<List<String>> getValues(TupleDomain<GitColumnHandle> constraint, String column, boolean ignoreNulls)
@@ -272,10 +352,7 @@ public class GitMetadata
         if (constraint.isNone()) {
             return Optional.of(List.of());
         }
-        Optional<Domain> domain = constraint.getDomains().orElseThrow().entrySet().stream()
-                .filter(entry -> entry.getKey().columnName().equals(column))
-                .map(Map.Entry::getValue)
-                .findFirst();
+        Optional<Domain> domain = findDomain(constraint, column);
         if (domain.isEmpty() || !domain.orElseThrow().isNullableDiscreteSet()) {
             return Optional.empty();
         }
@@ -287,15 +364,84 @@ public class GitMetadata
                 .collect(toImmutableList()));
     }
 
-    private static boolean isIdEnforceable(GitColumnHandle column, Domain domain, Optional<String> idColumn)
+    private static Optional<Domain> findDomain(TupleDomain<GitColumnHandle> constraint, String column)
     {
-        return idColumn.map(column.columnName()::equals).orElse(false) && domain.isNullableDiscreteSet();
+        return constraint.getDomains().orElseThrow().entrySet().stream()
+                .filter(entry -> entry.getKey().columnName().equals(column))
+                .map(Map.Entry::getValue)
+                .findFirst();
     }
 
-    private static boolean isPathPushable(GitColumnHandle column, Domain domain, Optional<String> pathColumn)
+    private static boolean isPushable(GitClient.Table gitTable, GitColumnHandle column, Domain domain)
     {
-        return pathColumn.map(column.columnName()::equals).orElse(false)
-                && domain.isNullableDiscreteSet()
-                && !domain.isNullAllowed();
+        if (isEnforced(gitTable, column, domain)) {
+            return true;
+        }
+        String name = column.columnName();
+        if (gitTable.getPathColumn().map(name::equals).orElse(false)) {
+            return !domain.isNullAllowed()
+                    && (domain.isNullableDiscreteSet() || extractDirectoryPrefix(domain).isPresent());
+        }
+        if (gitTable == GitClient.Table.TREES && name.equals("depth")) {
+            return !domain.isNullAllowed() && !domain.isAll() && !domain.isNone()
+                    && !domain.getValues().getRanges().getSpan().isHighUnbounded();
+        }
+        if (gitTable == GitClient.Table.DIFF_STATS && name.equals("old_path_name")) {
+            return domain.isNullableDiscreteSet() && !domain.isNullAllowed();
+        }
+        if ((gitTable == GitClient.Table.COMMITS || gitTable == GitClient.Table.COMMIT_STATS) && name.equals("commit_time")) {
+            return !domain.isNullAllowed() && !domain.isAll() && !domain.isNone();
+        }
+        return false;
+    }
+
+    private static boolean isEnforced(GitClient.Table gitTable, GitColumnHandle column, Domain domain)
+    {
+        String name = column.columnName();
+        if (gitTable.getIdColumn().map(name::equals).orElse(false) && domain.isNullableDiscreteSet()) {
+            return true;
+        }
+        if ((gitTable == GitClient.Table.BRANCHES || gitTable == GitClient.Table.TAGS) && name.equals("name")) {
+            return domain.isNullableDiscreteSet() && !domain.isNullAllowed();
+        }
+        if (gitTable == GitClient.Table.DIFF_STATS && name.equals("change_type")) {
+            return domain.isNullableDiscreteSet() && !domain.isNullAllowed();
+        }
+        return false;
+    }
+
+    private static Optional<String> extractDirectoryPrefix(Domain domain)
+    {
+        if (domain.isAll() || domain.isNone()) {
+            return Optional.empty();
+        }
+        Range span = domain.getValues().getRanges().getSpan();
+        if (span.isLowUnbounded() || span.isHighUnbounded()) {
+            return Optional.empty();
+        }
+        String low = ((Slice) span.getLowBoundedValue()).toStringUtf8();
+        String high = ((Slice) span.getHighBoundedValue()).toStringUtf8();
+        int minLength = Math.min(low.length(), high.length());
+        int commonLength = 0;
+        while (commonLength < minLength && low.charAt(commonLength) == high.charAt(commonLength)) {
+            commonLength++;
+        }
+        String prefix;
+        // Trino represents LIKE 'dir/%' as [dir/, dir0) because '0' == '/' + 1 in ASCII
+        if (commonLength > 0 && commonLength < low.length() && commonLength < high.length()
+                && low.charAt(commonLength) == '/' && high.charAt(commonLength) == '0') {
+            prefix = low.substring(0, commonLength);
+        }
+        else {
+            int lastSlash = low.lastIndexOf('/', commonLength - 1);
+            if (lastSlash <= 0) {
+                return Optional.empty();
+            }
+            prefix = low.substring(0, lastSlash);
+        }
+        if (prefix.isEmpty() || prefix.startsWith("/") || prefix.endsWith("/") || prefix.contains("//")) {
+            return Optional.empty();
+        }
+        return Optional.of(prefix);
     }
 }

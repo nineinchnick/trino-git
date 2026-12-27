@@ -18,6 +18,8 @@ import io.airlift.testing.EquivalenceTester;
 import io.trino.spi.predicate.TupleDomain;
 import org.junit.jupiter.api.Test;
 
+import java.util.OptionalLong;
+
 import static io.airlift.json.JsonCodec.jsonCodec;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -32,6 +34,9 @@ public class TestGitTableHandle
         String json = codec.toJson(tableHandle);
         GitTableHandle copy = codec.fromJson(json);
         assertThat(copy).isEqualTo(tableHandle);
+
+        GitTableHandle limited = new GitTableHandle("schemaName", "commits", TupleDomain.all(), OptionalLong.of(25));
+        assertThat(codec.fromJson(codec.toJson(limited))).isEqualTo(limited);
     }
 
     @Test

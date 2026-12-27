@@ -24,7 +24,6 @@ import org.eclipse.jgit.revwalk.RevWalk;
 
 import java.util.Iterator;
 import java.util.List;
-import java.util.Optional;
 import java.util.function.Supplier;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -61,9 +60,9 @@ public class CommitsTable
     }
 
     @Override
-    public RowIterator<CommitRow> read(Git repo, List<Ref> refs, Optional<List<String>> ids, Optional<List<String>> paths)
+    public RowIterator<CommitRow> read(Git repo, List<Ref> refs, ScanFilter filter)
     {
-        return new CommitsIterator(repo, refs, ids);
+        return new CommitsIterator(repo, refs, filter);
     }
 
     private static final class CommitsIterator
@@ -72,13 +71,15 @@ public class CommitsTable
     {
         private final RevWalk revWalk;
         private final Iterator<RevCommit> commits;
+        private final ScanFilter filter;
         private RevCommit previous;
 
-        private CommitsIterator(Git repo, List<Ref> refs, Optional<List<String>> ids)
+        private CommitsIterator(Git repo, List<Ref> refs, ScanFilter filter)
         {
+            this.filter = filter;
             revWalk = new RevWalk(repo.getRepository());
             try {
-                commits = walkCommits(revWalk, refs, ids);
+                commits = walkCommits(revWalk, refs, filter.ids());
             }
             catch (Throwable t) {
                 revWalk.close();
@@ -92,13 +93,17 @@ public class CommitsTable
             if (previous != null) {
                 previous.disposeBody();
             }
-            if (!commits.hasNext()) {
-                previous = null;
-                return endOfData();
+            while (commits.hasNext()) {
+                RevCommit commit = commits.next();
+                if (!filter.matchesCommitTime(commit.getCommitTime())) {
+                    commit.disposeBody();
+                    continue;
+                }
+                previous = commit;
+                return new CommitRow(commit, Suppliers.memoize(commit::getAuthorIdent), Suppliers.memoize(commit::getCommitterIdent));
             }
-            RevCommit commit = commits.next();
-            previous = commit;
-            return new CommitRow(commit, Suppliers.memoize(commit::getAuthorIdent), Suppliers.memoize(commit::getCommitterIdent));
+            previous = null;
+            return endOfData();
         }
 
         @Override

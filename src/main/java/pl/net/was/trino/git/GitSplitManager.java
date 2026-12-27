@@ -137,7 +137,18 @@ public class GitSplitManager
         RevWalk revWalk = new RevWalk(repository);
         revWalk.setRetainBody(false);
         try {
-            Iterator<String> allCommitIds = Iterators.transform(walkCommits(revWalk, snapshot.getRefs(repository), Optional.empty()), RevCommit::getName);
+            Iterator<RevCommit> commitIterator = walkCommits(revWalk, snapshot.getRefs(repository), Optional.empty());
+            GitMetadata.CommitTimeBounds timeBounds = GitMetadata.getCommitTimeBounds(table.constraint());
+            if ((gitTable == GitClient.Table.COMMITS || gitTable == GitClient.Table.COMMIT_STATS) && timeBounds.isBounded()) {
+                commitIterator = Iterators.filter(commitIterator, commit ->
+                        (timeBounds.minEpochSeconds().isEmpty() || commit.getCommitTime() >= timeBounds.minEpochSeconds().orElseThrow())
+                                && (timeBounds.maxEpochSeconds().isEmpty() || commit.getCommitTime() <= timeBounds.maxEpochSeconds().orElseThrow()));
+            }
+            Iterator<String> allCommitIds = Iterators.transform(commitIterator, RevCommit::getName);
+            if (table.limit().isPresent() && (gitTable == GitClient.Table.COMMITS || gitTable == GitClient.Table.COMMIT_STATS)) {
+                int maxCommits = (int) Math.min(table.limit().orElseThrow(), Integer.MAX_VALUE);
+                allCommitIds = Iterators.limit(allCommitIds, maxCommits);
+            }
             return new LazySplitSource(splits(table, commitSplitSnapshot, paths, allCommitIds), revWalk::close);
         }
         catch (IOException e) {
