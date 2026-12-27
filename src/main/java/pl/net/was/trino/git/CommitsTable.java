@@ -57,6 +57,12 @@ public class CommitsTable
     public RowIterator<RevCommit> read(Git repo, List<Ref> refs, Optional<List<String>> ids, Optional<List<String>> paths)
     {
         RevWalk revWalk = new RevWalk(repo.getRepository());
-        return RowIterator.of(walkCommits(revWalk, refs, ids), commit -> commit, revWalk::close);
+        try {
+            return RowIterator.of(walkCommits(revWalk, refs, ids), commit -> commit, revWalk::close);
+        }
+        catch (Throwable t) {
+            revWalk.close();
+            throw t;
+        }
     }
 }

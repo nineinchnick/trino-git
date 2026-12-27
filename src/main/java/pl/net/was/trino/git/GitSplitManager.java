@@ -117,6 +117,10 @@ public class GitSplitManager
             revWalk.close();
             throw new TrinoException(GIT_READ_ERROR, "Failed to read refs", e);
         }
+        catch (Throwable t) {
+            revWalk.close();
+            throw t;
+        }
     }
 
     private Iterator<GitSplit> splits(GitTableHandle table, Snapshot snapshot, Iterator<String> commitIds)

@@ -120,11 +120,19 @@ public class DiffStatsTable
         {
             this.paths = paths.map(ImmutableSet::copyOf);
             revWalk = new RevWalk(repository);
-            commits = walkCommits(revWalk, refs, commitIds);
             reader = repository.newObjectReader();
             formatter = new DiffFormatter(NullOutputStream.INSTANCE);
-            formatter.setRepository(repository);
-            formatter.setDetectRenames(true);
+            try {
+                commits = walkCommits(revWalk, refs, commitIds);
+                formatter.setRepository(repository);
+                formatter.setDetectRenames(true);
+            }
+            catch (Throwable t) {
+                formatter.close();
+                reader.close();
+                revWalk.close();
+                throw t;
+            }
         }
 
         @Override

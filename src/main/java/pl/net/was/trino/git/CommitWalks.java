@@ -13,6 +13,7 @@
  */
 package pl.net.was.trino.git;
 
+import com.google.common.collect.AbstractIterator;
 import com.google.common.collect.ImmutableList;
 import io.trino.spi.TrinoException;
 import org.eclipse.jgit.errors.IncorrectObjectTypeException;
@@ -50,7 +51,20 @@ final class CommitWalks
             catch (IOException e) {
                 throw new TrinoException(GIT_READ_ERROR, "Failed to read refs", e);
             }
-            return revWalk.iterator();
+            return new AbstractIterator<>()
+            {
+                @Override
+                protected RevCommit computeNext()
+                {
+                    try {
+                        RevCommit next = revWalk.next();
+                        return next != null ? next : endOfData();
+                    }
+                    catch (IOException e) {
+                        throw new TrinoException(GIT_READ_ERROR, "Failed to read commits", e);
+                    }
+                }
+            };
         }
         return commitIds.orElseThrow().stream().map(id -> parseExactCommit(revWalk, id)).filter(Objects::nonNull).iterator();
     }
