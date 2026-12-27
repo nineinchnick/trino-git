@@ -577,10 +577,7 @@ public class GitRepositoryManager
 
     private void validateRequiredObjects(RepositorySpec spec, OpenRepository openRepository, Snapshot snapshot, Optional<List<String>> requiredObjectIds)
     {
-        if (snapshot.refs().isPresent() && !openRepository.hasPinnedCommits(snapshot)) {
-            throw recordError(spec, new TrinoException(GIT_FETCH_ERROR, "Pinned commits for %s are not available after fetch".formatted(sanitizeUrl(spec.url()))));
-        }
-        if (requiredObjectIds.isPresent() && !openRepository.hasObjects(requiredObjectIds.orElseThrow())) {
+        if (!openRepository.satisfiesPinnedRequirements(snapshot, requiredObjectIds)) {
             throw recordError(spec, new TrinoException(GIT_FETCH_ERROR, "Pinned commits for %s are not available after fetch".formatted(sanitizeUrl(spec.url()))));
         }
     }
@@ -679,8 +676,8 @@ public class GitRepositoryManager
             if (existing.isPresent()) {
                 Git repo = existing.orElseThrow();
                 OpenRepository candidate = new OpenRepository(repo.getRepository(), 0L, 0L);
-                boolean needsFetch = !(requiredObjectIds.isPresent() && candidate.hasObjects(requiredObjectIds.orElseThrow()))
-                        && !(requiredObjectIds.isEmpty() && snapshot.refs().isPresent() && candidate.hasPinnedCommits(snapshot));
+                boolean needsFetch = !((requiredObjectIds.isPresent() || snapshot.refs().isPresent())
+                        && candidate.satisfiesPinnedRequirements(snapshot, requiredObjectIds));
                 if (!needsFetch) {
                     log.debug("Reusing cached repository for %s without network fetch", safeUrl);
                     recordSuccess(spec, false);
@@ -1397,15 +1394,18 @@ public class GitRepositoryManager
 
     private record OpenRepository(Repository repository, long fetchedNanos, long refreshGeneration)
     {
+        boolean satisfiesPinnedRequirements(Snapshot snapshot, Optional<List<String>> requiredObjectIds)
+        {
+            if (requiredObjectIds.isPresent() && !hasObjects(requiredObjectIds.orElseThrow())) {
+                return false;
+            }
+            return snapshot.refs().isEmpty() || hasPinnedCommits(snapshot);
+        }
+
         boolean isFresh(long fetchIntervalNanos, Snapshot snapshot, Optional<List<String>> requiredObjectIds)
         {
-            if (requiredObjectIds.isPresent()) {
-                // commit-chunked splits only need their own commit ids to exist locally, avoiding O(refs) checks
-                return hasObjects(requiredObjectIds.orElseThrow());
-            }
-            if (snapshot.refs().isPresent()) {
-                // a pinned snapshot already specifies exact object ids; avoid redundant network fetches when they are local
-                return hasPinnedCommits(snapshot);
+            if (requiredObjectIds.isPresent() || snapshot.refs().isPresent()) {
+                return satisfiesPinnedRequirements(snapshot, requiredObjectIds);
             }
             return fetchedNanos != 0L
                     && fetchIntervalNanos > 0

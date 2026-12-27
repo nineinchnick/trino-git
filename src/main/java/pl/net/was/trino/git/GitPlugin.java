@@ -17,6 +17,7 @@ import io.trino.spi.Plugin;
 import io.trino.spi.connector.ConnectorFactory;
 
 import java.util.List;
+import java.util.Set;
 
 public class GitPlugin
         implements Plugin
@@ -25,5 +26,11 @@ public class GitPlugin
     public Iterable<ConnectorFactory> getConnectorFactories()
     {
         return List.of(new GitConnectorFactory());
+    }
+
+    @Override
+    public Set<Class<?>> getFunctions()
+    {
+        return Set.of(GitScalarFunctions.class);
     }
 }

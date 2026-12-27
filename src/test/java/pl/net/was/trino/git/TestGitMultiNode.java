@@ -21,6 +21,7 @@ import io.trino.spi.connector.ConnectorFactory;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.QueryRunner;
+import io.trino.transaction.TransactionId;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.lib.CommitBuilder;
 import org.eclipse.jgit.lib.ObjectId;
@@ -204,6 +205,124 @@ public class TestGitMultiNode
         List<Path> workerCaches = findWorkerCaches(cacheRoot.resolve("git_no_affinity"));
         assertThat(workerCaches).hasSize(2);
         assertThat(workerCaches).allSatisfy(cache -> assertThat(countSubdirectories(cache)).isEqualTo(1));
+    }
+
+    @Test
+    public void testScalarFunctionsMultiNodeSnapshotConsistencyAndTransactions()
+            throws Exception
+    {
+        try (TestingGitRepository upstream = new TestingGitRepository()) {
+            // both coordinator and workers use a 1h cache interval and update via explicit refresh calls
+            workerFetchIntervalOverrides.put("git_scalar_multi", "1h");
+            getQueryRunner().createCatalog("git_scalar_multi", CONNECTOR_NAME, Map.of(
+                    "git.url", upstream.getUri().toString(),
+                    "git.allowed-schemes", "file",
+                    "git.fetch-interval", "1h",
+                    "git.commits-per-split", "2"));
+
+            RevCommit initialTip = upstream.getEmptyCommit();
+            assertThat(query("SELECT git_scalar_multi.system.resolve_ref('default', 'main')"))
+                    .matches("VALUES VARCHAR '%s'".formatted(initialTip.getName()));
+            // per-row scalar function evaluated on workers alongside commits table scan
+            assertThat(query(
+                    """
+                    SELECT count(*)
+                    FROM git_scalar_multi.default.commits
+                    WHERE git_scalar_multi.system.is_ancestor('default', object_id, 'main')
+                    """))
+                    .matches("VALUES BIGINT '7'");
+
+            // advance upstream and refresh: both coordinator-folded and worker-evaluated calls observe the new tip
+            RevCommit advancedTip = upstream.addEmptyCommit("Multi-node scalar update");
+            assertUpdate("CALL git_scalar_multi.system.refresh('default')");
+            assertThat(query("SELECT git_scalar_multi.system.resolve_ref('default', 'main')"))
+                    .matches("VALUES VARCHAR '%s'".formatted(advancedTip.getName()));
+            assertThat(query(
+                    """
+                    SELECT count(*)
+                    FROM git_scalar_multi.default.commits
+                    WHERE git_scalar_multi.system.is_ancestor('default', object_id, 'main')
+                    """))
+                    .matches("VALUES BIGINT '8'");
+
+            // explicit multi-statement transaction keeps coordinator and worker scalar evaluations pinned
+            // even after an external divergent force-push and refresh
+            DistributedQueryRunner runner = getDistributedQueryRunner();
+            TransactionId txId = runner.getTransactionManager().beginTransaction(false);
+            Session txSession = Session.builder(getSession()).setTransactionId(txId).build();
+            try {
+                assertThat(runner.execute(txSession, "SELECT git_scalar_multi.system.resolve_ref('default', 'main')").getOnlyValue())
+                        .isEqualTo(advancedTip.getName());
+
+                // force-push main to a divergent commit and refresh outside the open transaction
+                ObjectId divergentTip;
+                try (Git source = Git.open(Path.of(upstream.getUri()).toFile());
+                        ObjectInserter inserter = source.getRepository().newObjectInserter()) {
+                    PersonIdent ident = new PersonIdent("Alice", "alice@example.com", Instant.parse("2024-08-01T10:00:00Z"), ZoneOffset.UTC);
+                    CommitBuilder builder = new CommitBuilder();
+                    builder.setTreeId(upstream.getInitialCommit().getTree());
+                    builder.setParentId(upstream.getInitialCommit());
+                    builder.setAuthor(ident);
+                    builder.setCommitter(ident);
+                    builder.setMessage("Divergent commit during open transaction");
+                    divergentTip = inserter.insert(builder);
+                    inserter.flush();
+
+                    RefUpdate reset = source.getRepository().updateRef("refs/heads/main");
+                    reset.setNewObjectId(divergentTip);
+                    reset.setForceUpdate(true);
+                    assertThat(reset.forceUpdate()).isEqualTo(RefUpdate.Result.FORCED);
+                }
+                assertUpdate("CALL git_scalar_multi.system.refresh('default')");
+
+                // run an autocommit worker scan BEFORE querying the open transaction so worker clones actually
+                // fetch divergentTip and update their local refs/heads/main to divergentTip
+                assertThat(query("SELECT git_scalar_multi.system.resolve_ref('default', 'main')"))
+                        .matches("VALUES VARCHAR '%s'".formatted(divergentTip.getName()));
+                assertThat(query(
+                        """
+                        SELECT DISTINCT git_scalar_multi.system.resolve_ref('default', CASE WHEN object_id IS NOT NULL THEN 'main' END)
+                        FROM git_scalar_multi.default.commits
+                        """))
+                        .matches("VALUES VARCHAR '%s'".formatted(divergentTip.getName()));
+                assertThat(query(
+                        """
+                        SELECT count(*)
+                        FROM git_scalar_multi.default.commits
+                        WHERE git_scalar_multi.system.is_ancestor('default', object_id, 'main')
+                        """))
+                        .matches("VALUES BIGINT '2'");
+
+                // even after workers have fetched divergentTip, the open explicit transaction must still resolve
+                // advancedTip on both coordinator and workers via its pinned snapshot
+                assertThat(runner.execute(txSession, "SELECT git_scalar_multi.system.resolve_ref('default', 'main')").getOnlyValue())
+                        .isEqualTo(advancedTip.getName());
+                assertThat(runner.execute(
+                                txSession,
+                                """
+                                SELECT DISTINCT git_scalar_multi.system.resolve_ref('default', CASE WHEN object_id IS NOT NULL THEN 'main' END)
+                                FROM git_scalar_multi.default.commits
+                                """)
+                        .getOnlyValue())
+                        .isEqualTo(advancedTip.getName());
+                assertThat(runner.execute(
+                                txSession,
+                                "SELECT count(*) FROM git_scalar_multi.default.commits WHERE git_scalar_multi.system.is_ancestor('default', object_id, 'main')")
+                        .getOnlyValue())
+                        .isEqualTo(8L);
+
+                runner.getTransactionManager().asyncCommit(txId).get();
+            }
+            catch (Throwable t) {
+                runner.getTransactionManager().asyncAbort(txId).get();
+                throw t;
+            }
+
+            // worker evaluation without a co-located git split rejects unpinned execution instead of falling back to Snapshot.latest()
+            assertQueryFails(
+                    "SELECT git_scalar_multi.system.resolve_ref('default', ref_name) FROM UNNEST(ARRAY['main', 'HEAD']) AS t(ref_name)",
+                    ".*pinned transaction snapshot.*");
+        }
     }
 
     private static long countSubdirectories(Path directory)
