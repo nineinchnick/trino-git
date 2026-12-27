@@ -16,6 +16,7 @@ package pl.net.was.trino.git;
 import com.google.common.base.Suppliers;
 import com.google.common.collect.AbstractIterator;
 import io.trino.spi.TrinoException;
+import io.trino.spi.type.RowType;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.ObjectReader;
@@ -41,12 +42,24 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.eclipse.jgit.lib.Constants.R_NOTES;
 import static pl.net.was.trino.git.ColumnValues.writeOptionalString;
 import static pl.net.was.trino.git.ColumnValues.writeString;
+import static pl.net.was.trino.git.ColumnValues.writeVarcharRow;
 import static pl.net.was.trino.git.GitErrorCode.GIT_READ_ERROR;
 import static pl.net.was.trino.git.TableColumn.column;
 
 public class NotesTable
         implements GitTableReader<NotesTable.NoteRow>
 {
+    static final RowType MERGE_ROW_ID_TYPE = RowType.from(List.of(
+            RowType.field("note_ref", VARCHAR),
+            RowType.field("target_object_id", VARCHAR),
+            RowType.field("note_object_id", VARCHAR)));
+
+    private static final TableColumn<NoteRow> MERGE_ROW_ID_COLUMN = column(
+            MERGE_ROW_ID_COLUMN_NAME,
+            MERGE_ROW_ID_TYPE,
+            "Merge row identity",
+            (row, out) -> writeVarcharRow(out, row.noteRef(), row.targetObjectId(), row.noteObjectId()));
+
     private static final List<TableColumn<NoteRow>> COLUMNS = List.of(
             column("note_ref", VARCHAR, "Full notes ref name, like refs/notes/commits", (row, out) -> writeString(out, row.noteRef())),
             column("target_object_id", VARCHAR, "Id of the annotated target object", (row, out) -> writeString(out, row.targetObjectId())),
@@ -66,6 +79,12 @@ public class NotesTable
     public List<TableColumn<NoteRow>> getColumns()
     {
         return COLUMNS;
+    }
+
+    @Override
+    public Optional<TableColumn<NoteRow>> getMergeRowIdColumn()
+    {
+        return Optional.of(MERGE_ROW_ID_COLUMN);
     }
 
     @Override

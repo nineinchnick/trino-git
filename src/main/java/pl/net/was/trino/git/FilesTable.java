@@ -16,7 +16,9 @@ package pl.net.was.trino.git;
 import com.google.common.base.Suppliers;
 import com.google.common.collect.AbstractIterator;
 import io.trino.spi.TrinoException;
+import io.trino.spi.block.RowBlockBuilder;
 import io.trino.spi.type.MapType;
+import io.trino.spi.type.RowType;
 import io.trino.spi.type.TypeManager;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.lib.FileMode;
@@ -53,6 +55,23 @@ import static pl.net.was.trino.git.TableColumn.column;
 public class FilesTable
         implements GitTableReader<FilesTable.FileRow>
 {
+    static final RowType MERGE_ROW_ID_TYPE = RowType.from(List.of(
+            RowType.field("path", VARCHAR),
+            RowType.field("object_id", VARCHAR),
+            RowType.field("mode", VARCHAR),
+            RowType.field("raw_path", VARBINARY)));
+
+    private static final TableColumn<FileRow> MERGE_ROW_ID_COLUMN = column(
+            MERGE_ROW_ID_COLUMN_NAME,
+            MERGE_ROW_ID_TYPE,
+            "Merge row identity",
+            (row, out) -> ((RowBlockBuilder) out).buildEntry(fieldBuilders -> {
+                writeString(fieldBuilders.get(0), row.entry().pathName());
+                writeSlice(fieldBuilders.get(1), row.entry().objectId());
+                writeSlice(fieldBuilders.get(2), TreesTable.formatMode(row.entry().mode()));
+                VARBINARY.writeSlice(fieldBuilders.get(3), row.entry().rawPath());
+            }));
+
     private final TreesTable treesTable;
     private final long maxBlobBytes;
     private final List<TableColumn<FileRow>> columns;
@@ -89,6 +108,12 @@ public class FilesTable
     public List<TableColumn<FileRow>> getColumns()
     {
         return columns;
+    }
+
+    @Override
+    public Optional<TableColumn<FileRow>> getMergeRowIdColumn()
+    {
+        return Optional.of(MERGE_ROW_ID_COLUMN);
     }
 
     @Override

@@ -16,6 +16,7 @@ package pl.net.was.trino.git;
 import com.google.common.base.Suppliers;
 import com.google.common.collect.AbstractIterator;
 import io.trino.spi.TrinoException;
+import io.trino.spi.type.RowType;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.errors.MissingObjectException;
 import org.eclipse.jgit.lib.Constants;
@@ -43,12 +44,23 @@ import static pl.net.was.trino.git.ColumnValues.writeBoolean;
 import static pl.net.was.trino.git.ColumnValues.writeOptionalString;
 import static pl.net.was.trino.git.ColumnValues.writeOptionalTimestamp;
 import static pl.net.was.trino.git.ColumnValues.writeString;
+import static pl.net.was.trino.git.ColumnValues.writeVarcharRow;
 import static pl.net.was.trino.git.GitErrorCode.GIT_READ_ERROR;
 import static pl.net.was.trino.git.TableColumn.column;
 
 public class TagsTable
         implements GitTableReader<TagsTable.Tag>
 {
+    static final RowType MERGE_ROW_ID_TYPE = RowType.from(List.of(
+            RowType.field("name", VARCHAR),
+            RowType.field("object_id", VARCHAR)));
+
+    private static final TableColumn<Tag> MERGE_ROW_ID_COLUMN = column(
+            MERGE_ROW_ID_COLUMN_NAME,
+            MERGE_ROW_ID_TYPE,
+            "Merge row identity",
+            (tag, out) -> writeVarcharRow(out, tag.ref().getName(), tag.ref().getObjectId().getName()));
+
     private static final List<TableColumn<Tag>> COLUMNS = List.of(
             column("object_id", VARCHAR, "Id of the object the tag points to: a tag object, commit, tree, or blob", (tag, out) -> writeString(out, tag.ref().getObjectId().getName())),
             column("commit_id", VARCHAR, "Id of the tagged commit, NULL if the tag points to a tree or a blob", (tag, out) -> writeOptionalString(out, tag.target().get().commitId())),
@@ -75,6 +87,12 @@ public class TagsTable
     public List<TableColumn<Tag>> getColumns()
     {
         return COLUMNS;
+    }
+
+    @Override
+    public Optional<TableColumn<Tag>> getMergeRowIdColumn()
+    {
+        return Optional.of(MERGE_ROW_ID_COLUMN);
     }
 
     @Override

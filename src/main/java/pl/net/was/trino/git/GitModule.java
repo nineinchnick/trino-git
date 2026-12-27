@@ -39,6 +39,7 @@ public class GitModule
         binder.bind(GitClient.class).in(Scopes.SINGLETON);
         binder.bind(GitSplitManager.class).in(Scopes.SINGLETON);
         binder.bind(GitPageSourceProvider.class).in(Scopes.SINGLETON);
+        binder.bind(GitPageSinkProvider.class).in(Scopes.SINGLETON);
         binder.bind(GitRepositoryManager.class).in(Scopes.SINGLETON);
         binder.bind(RefreshGenerations.class).in(Scopes.SINGLETON);
         binder.bind(PinnedSnapshots.class).in(Scopes.SINGLETON);

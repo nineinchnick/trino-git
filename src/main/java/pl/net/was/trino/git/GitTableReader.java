@@ -20,6 +20,7 @@ import io.trino.spi.connector.MemoryContext;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.lib.Ref;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -32,7 +33,14 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
  */
 public interface GitTableReader<T>
 {
+    String MERGE_ROW_ID_COLUMN_NAME = "$row_id";
+
     List<TableColumn<T>> getColumns();
+
+    default Optional<TableColumn<T>> getMergeRowIdColumn()
+    {
+        return Optional.empty();
+    }
 
     /**
      * Reads the rows matching the pushed-down filter.
@@ -53,7 +61,8 @@ public interface GitTableReader<T>
             DynamicFilter dynamicFilter,
             MemoryContext memoryContext)
     {
-        Map<String, TableColumn<T>> columnsByName = Maps.uniqueIndex(getColumns(), column -> column.column().name());
+        Map<String, TableColumn<T>> columnsByName = new HashMap<>(Maps.uniqueIndex(getColumns(), column -> column.column().name()));
+        getMergeRowIdColumn().ifPresent(rowIdColumn -> columnsByName.put(rowIdColumn.column().name(), rowIdColumn));
         List<TableColumn<T>> selected = columnHandles.stream()
                 .map(handle -> {
                     TableColumn<T> column = columnsByName.get(handle.columnName());

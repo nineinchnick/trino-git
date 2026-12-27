@@ -16,10 +16,15 @@ package pl.net.was.trino.git;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
 import io.airlift.bootstrap.LifeCycleManager;
+import io.airlift.slice.Slice;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.Connector;
+import io.trino.spi.connector.ConnectorInsertTableHandle;
+import io.trino.spi.connector.ConnectorMergeTableHandle;
 import io.trino.spi.connector.ConnectorMetadata;
+import io.trino.spi.connector.ConnectorOutputMetadata;
+import io.trino.spi.connector.ConnectorPageSinkProvider;
 import io.trino.spi.connector.ConnectorPageSourceProvider;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.ConnectorSplitManager;
@@ -32,9 +37,12 @@ import io.trino.spi.connector.Constraint;
 import io.trino.spi.connector.ConstraintApplicationResult;
 import io.trino.spi.connector.LimitApplicationResult;
 import io.trino.spi.connector.RelationColumnsMetadata;
+import io.trino.spi.connector.RetryMode;
+import io.trino.spi.connector.RowChangeParadigm;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.SystemTable;
 import io.trino.spi.connector.TableFunctionApplicationResult;
+import io.trino.spi.connector.WriterScalingOptions;
 import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.FunctionDependencyDeclaration;
 import io.trino.spi.function.FunctionId;
@@ -45,6 +53,7 @@ import io.trino.spi.function.table.ConnectorTableFunction;
 import io.trino.spi.function.table.ConnectorTableFunctionHandle;
 import io.trino.spi.procedure.Procedure;
 import io.trino.spi.session.PropertyMetadata;
+import io.trino.spi.statistics.ComputedStatistics;
 import io.trino.spi.statistics.TableStatistics;
 import io.trino.spi.transaction.IsolationLevel;
 
@@ -66,6 +75,7 @@ public class GitConnector
     private final GitMetadata metadata;
     private final GitSplitManager splitManager;
     private final GitPageSourceProvider pageSourceProvider;
+    private final GitPageSinkProvider pageSinkProvider;
     private final Set<Procedure> procedures;
     private final Set<SystemTable> systemTables;
     private final Set<ConnectorTableFunction> tableFunctions;
@@ -79,6 +89,7 @@ public class GitConnector
             GitMetadata metadata,
             GitSplitManager splitManager,
             GitPageSourceProvider pageSourceProvider,
+            GitPageSinkProvider pageSinkProvider,
             Set<Procedure> procedures,
             Set<SystemTable> systemTables,
             Set<ConnectorTableFunction> tableFunctions,
@@ -90,6 +101,7 @@ public class GitConnector
         this.metadata = requireNonNull(metadata, "metadata is null");
         this.splitManager = requireNonNull(splitManager, "splitManager is null");
         this.pageSourceProvider = requireNonNull(pageSourceProvider, "pageSourceProvider is null");
+        this.pageSinkProvider = requireNonNull(pageSinkProvider, "pageSinkProvider is null");
         this.procedures = ImmutableSet.copyOf(requireNonNull(procedures, "procedures is null"));
         this.systemTables = ImmutableSet.copyOf(requireNonNull(systemTables, "systemTables is null"));
         this.tableFunctions = ImmutableSet.copyOf(requireNonNull(tableFunctions, "tableFunctions is null"));
@@ -136,6 +148,12 @@ public class GitConnector
     public ConnectorPageSourceProvider getPageSourceProvider()
     {
         return pageSourceProvider;
+    }
+
+    @Override
+    public ConnectorPageSinkProvider getPageSinkProvider()
+    {
+        return pageSinkProvider;
     }
 
     @Override
@@ -303,6 +321,68 @@ public class GitConnector
         public Optional<ConstraintApplicationResult<ConnectorTableHandle>> applyFilter(ConnectorSession session, ConnectorTableHandle table, Constraint constraint)
         {
             return delegate.applyFilter(session, table, constraint);
+        }
+
+        @Override
+        public boolean supportsMissingColumnsOnInsert()
+        {
+            return delegate.supportsMissingColumnsOnInsert();
+        }
+
+        @Override
+        public WriterScalingOptions getInsertWriterScalingOptions(ConnectorSession session, ConnectorTableHandle tableHandle)
+        {
+            return delegate.getInsertWriterScalingOptions(session, tableHandle);
+        }
+
+        @Override
+        public ConnectorInsertTableHandle beginInsert(ConnectorSession session, ConnectorTableHandle tableHandle, List<ColumnHandle> columns, RetryMode retryMode)
+        {
+            return delegate.beginInsert(session, tableHandle, columns, retryMode);
+        }
+
+        @Override
+        public Optional<ConnectorOutputMetadata> finishInsert(
+                ConnectorSession session,
+                ConnectorInsertTableHandle insertHandle,
+                List<ConnectorTableHandle> sourceTableHandles,
+                Collection<Slice> fragments,
+                Collection<ComputedStatistics> computedStatistics)
+        {
+            return delegate.finishInsert(session, insertHandle, sourceTableHandles, fragments, computedStatistics);
+        }
+
+        @Override
+        public RowChangeParadigm getRowChangeParadigm(ConnectorSession session, ConnectorTableHandle tableHandle)
+        {
+            return delegate.getRowChangeParadigm(session, tableHandle);
+        }
+
+        @Override
+        public ColumnHandle getMergeRowIdColumnHandle(ConnectorSession session, ConnectorTableHandle tableHandle)
+        {
+            return delegate.getMergeRowIdColumnHandle(session, tableHandle);
+        }
+
+        @Override
+        public ConnectorMergeTableHandle beginMerge(
+                ConnectorSession session,
+                ConnectorTableHandle tableHandle,
+                Map<Integer, Collection<ColumnHandle>> updateCaseColumns,
+                RetryMode retryMode)
+        {
+            return delegate.beginMerge(session, tableHandle, updateCaseColumns, retryMode);
+        }
+
+        @Override
+        public Optional<ConnectorOutputMetadata> finishMerge(
+                ConnectorSession session,
+                ConnectorMergeTableHandle mergeTableHandle,
+                List<ConnectorTableHandle> sourceTableHandles,
+                Collection<Slice> fragments,
+                Collection<ComputedStatistics> computedStatistics)
+        {
+            return delegate.finishMerge(session, mergeTableHandle, sourceTableHandles, fragments, computedStatistics);
         }
     }
 }

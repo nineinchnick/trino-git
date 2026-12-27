@@ -168,6 +168,35 @@ public class TestGitJsonSerialization
                 .withVersion(Optional.of(GitTableHandle.TableVersion.forTimestamp(1_700_000_000L)));
         assertThat(codec.fromJson(codec.toJson(versionedTimeHandle))).isEqualTo(versionedTimeHandle);
 
+        GitTableHandle pinnedFilesHandle = new GitTableHandle("default", "files", TupleDomain.all())
+                .withPinnedCommitId(Optional.of("0123456789abcdef0123456789abcdef01234567"));
+        assertThat(codec.fromJson(codec.toJson(pinnedFilesHandle))).isEqualTo(pinnedFilesHandle);
+
+        JsonCodec<GitInsertTableHandle> insertCodec = codecFactory.jsonCodec(GitInsertTableHandle.class);
+        GitInsertTableHandle insertHandle = GitInsertTableHandle.builder("default", "files")
+                .setInputColumns(List.of(
+                        new GitColumnHandle("path", VARCHAR, 0),
+                        new GitColumnHandle("text", VARCHAR, 9)))
+                .setTargetBranchRef(Optional.of("refs/heads/feature"))
+                .setExpectedOldOid(Optional.of("0123456789abcdef0123456789abcdef01234567"))
+                .setMaxWritePayloadBytes(1024 * 1024)
+                .build();
+        assertThat(insertCodec.fromJson(insertCodec.toJson(insertHandle))).isEqualTo(insertHandle);
+
+        JsonCodec<GitMergeTableHandle> mergeCodec = codecFactory.jsonCodec(GitMergeTableHandle.class);
+        GitMergeTableHandle mergeHandle = GitMergeTableHandle.builder(
+                        pinnedFilesHandle,
+                        new GitColumnHandle(GitTableReader.MERGE_ROW_ID_COLUMN_NAME, FilesTable.MERGE_ROW_ID_TYPE, -1))
+                .setDataColumns(List.of(
+                        new GitColumnHandle("path", VARCHAR, 0),
+                        new GitColumnHandle("text", VARCHAR, 9)))
+                .setUpdateCaseColumnNames(Map.of(0, List.of("text"), 1, List.of("mode", "path")))
+                .setTargetBranchRef(Optional.of("refs/heads/feature"))
+                .setExpectedOldOid(Optional.of("0123456789abcdef0123456789abcdef01234567"))
+                .setMaxWritePayloadBytes(1024 * 1024)
+                .build();
+        assertThat(mergeCodec.fromJson(mergeCodec.toJson(mergeHandle))).isEqualTo(mergeHandle);
+
         GitTableFunctionSpec grepSpec = GitTableFunctionSpec.builder(GitTableFunctionSpec.Kind.GREP)
                 .setPattern(Optional.of("TODO"))
                 .setToRef(Optional.of("main"))

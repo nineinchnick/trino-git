@@ -205,5 +205,14 @@ final class ColumnValues
         });
     }
 
+    static void writeVarcharRow(BlockBuilder out, String... values)
+    {
+        ((RowBlockBuilder) out).buildEntry(fieldBuilders -> {
+            for (int i = 0; i < values.length; i++) {
+                writeString(fieldBuilders.get(i), values[i]);
+            }
+        });
+    }
+
     record DiffHunk(int oldStart, int oldLines, int newStart, int newLines) {}
 }
