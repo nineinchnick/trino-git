@@ -56,11 +56,18 @@ public class TestCommitWalks
                 assertThat(ImmutableList.copyOf(CommitWalks.walkCommits(revWalk, git.getRepository().getRefDatabase().getRefs(), Optional.empty())))
                         .containsExactlyInAnyOrder(first, second);
             }
-            // ids from filters that are missing or aren't commits don't match any commit
+            // ids from filters that are missing, malformed, or aren't commits don't match any commit
             try (RevWalk revWalk = new RevWalk(git.getRepository())) {
-                List<String> commitIds = List.of(first.getName(), blob.getName(), "0123456789012345678901234567890123456789");
+                List<String> commitIds = List.of(first.getName(), blob.getName(), "0123456789012345678901234567890123456789", "0".repeat(64));
                 assertThat(ImmutableList.copyOf(CommitWalks.walkCommits(revWalk, git.getRepository().getRefDatabase().getRefs(), Optional.of(commitIds))))
                         .containsExactly(first);
+            }
+            // unreachable commits are filtered out by filterReachableCommits
+            git.branchDelete().setBranchNames("z-branch").setForce(true).call();
+            try (RevWalk revWalk = new RevWalk(git.getRepository())) {
+                List<String> commitIds = List.of(first.getName(), second.getName(), blob.getName(), "0".repeat(64));
+                assertThat(CommitWalks.filterReachableCommits(revWalk, git.getRepository().getRefDatabase().getRefs(), commitIds))
+                        .containsExactly(first.getName());
             }
         }
     }

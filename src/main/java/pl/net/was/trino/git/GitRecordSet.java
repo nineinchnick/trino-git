@@ -52,7 +52,7 @@ public class GitRecordSet
         this.tableName = split.table().getTableName();
         this.commitIds = split.commitIds();
         this.paths = GitClient.Table.fromName(tableName).getPathColumn()
-                .flatMap(pathColumn -> GitMetadata.getValues(table.constraint(), pathColumn));
+                .flatMap(pathColumn -> GitMetadata.getPaths(table.constraint(), pathColumn));
         this.repo = requireNonNull(repo, "repo is null");
         try {
             this.refs = split.snapshot().getRefs(repo.getRepository());

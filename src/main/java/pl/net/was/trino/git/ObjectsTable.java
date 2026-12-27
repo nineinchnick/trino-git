@@ -18,6 +18,7 @@ import com.google.common.collect.AbstractIterator;
 import io.airlift.slice.Slices;
 import io.trino.spi.TrinoException;
 import org.eclipse.jgit.api.Git;
+import org.eclipse.jgit.errors.InvalidObjectIdException;
 import org.eclipse.jgit.errors.MissingObjectException;
 import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.ObjectLoader;
@@ -134,7 +135,7 @@ public class ObjectsTable
                         return Optional.of(selected);
                     }
                 }
-                catch (MissingObjectException _) {
+                catch (InvalidObjectIdException | MissingObjectException _) {
                     // ids from filters don't have to exist, they just don't match any rows
                 }
                 catch (IOException e) {
