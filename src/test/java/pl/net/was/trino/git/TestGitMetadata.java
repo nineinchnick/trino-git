@@ -27,15 +27,10 @@ import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.ArrayType;
-import org.eclipse.jgit.api.errors.GitAPIException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.Execution;
-import org.junit.jupiter.api.parallel.ExecutionMode;
 
-import java.io.IOException;
 import java.net.URI;
-import java.net.URISyntaxException;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -56,7 +51,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.tuple;
 
-@Execution(ExecutionMode.SAME_THREAD)
 public class TestGitMetadata
 {
     private static final String COMMIT_A = "080dfdf0aac7d302dc31d57f62942bb6533944f7";
@@ -70,13 +64,8 @@ public class TestGitMetadata
 
     @BeforeEach
     public void setUp()
-            throws IOException, GitAPIException, URISyntaxException
     {
         commitsTableHandle = new GitTableHandle("default", "commits", TupleDomain.all());
-
-        String url = "fake.example";
-        TestGitClient.setupRepo(URI.create(url));
-
         metadata = new GitMetadata(new GitClient(new GitConfig().setUrl(URI.create("https://example.com/repo.git")), TESTING_TYPE_MANAGER));
     }
 
@@ -110,8 +99,10 @@ public class TestGitMetadata
                 "commit_time", new GitColumnHandle("commit_time", createTimestampWithTimeZoneType(0), 8),
                 "author_time", new GitColumnHandle("author_time", createTimestampWithTimeZoneType(0), 9)));
 
-        // unknown table
+        // unknown table or unknown schema
         assertThatThrownBy(() -> metadata.getColumnHandles(SESSION, new GitTableHandle("unknown", "unknown", TupleDomain.all())))
+                .isInstanceOf(TableNotFoundException.class);
+        assertThatThrownBy(() -> metadata.getColumnHandles(SESSION, new GitTableHandle("unknown", "commits", TupleDomain.all())))
                 .isInstanceOf(TableNotFoundException.class);
     }
 
@@ -194,6 +185,11 @@ public class TestGitMetadata
                 .setType(createUnboundedVarcharType())
                 .setComment(Optional.of("Full commit message"))
                 .build());
+        assertThatThrownBy(() -> metadata.getColumnMetadata(
+                SESSION,
+                new GitTableHandle("unknown", "commits", TupleDomain.all()),
+                new GitColumnHandle("message", createUnboundedVarcharType(), 5)))
+                .isInstanceOf(TableNotFoundException.class);
     }
 
     @Test

@@ -18,7 +18,11 @@ import io.trino.testing.QueryRunner;
 import org.junit.jupiter.api.Test;
 
 import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
 
+import static com.google.common.io.MoreFiles.deleteRecursively;
+import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestGitMultipleRepositories
@@ -32,7 +36,9 @@ public class TestGitMultipleRepositories
             throws Exception
     {
         fixture = closeAfterClass(new TestingGitRepository());
-        other = TestGitClient.setupRepo(URI.create("multiple-repositories.invalid"));
+        Path otherDirectory = Files.createTempDirectory("trino-git-multi-");
+        closeAfterClass(() -> deleteRecursively(otherDirectory, ALLOW_INSECURE));
+        other = TestGitClient.setupRepo(otherDirectory);
         return GitQueryRunner.builder(fixture.getUri())
                 .addConnectorProperty("git.repositories", "other=" + other)
                 .build();
@@ -42,8 +48,7 @@ public class TestGitMultipleRepositories
     public void testSchemaPerRepository()
     {
         assertThat(query("SHOW SCHEMAS FROM git"))
-                .skippingTypesCheck()
-                .matches("VALUES 'default', 'information_schema', 'other'");
+                .matches("VALUES VARCHAR 'default', VARCHAR 'information_schema', VARCHAR 'other'");
         assertThat(query("SELECT count(*) FROM git.default.commits"))
                 .matches("VALUES BIGINT '8'");
         assertThat(query("SELECT count(*) FROM git.other.commits"))

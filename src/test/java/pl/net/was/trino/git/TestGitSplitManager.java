@@ -22,7 +22,9 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -40,17 +42,20 @@ import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 public class TestGitSplitManager
 {
     private TestingGitRepository repository;
+    private Path cacheDirectory;
     private GitRepositoryManager repositoryManager;
     private PinnedSnapshots pinnedSnapshots;
     private GitSplitManager splitManager;
 
     @BeforeAll
-    public void setUp()
+    public void setUp(@TempDir Path tempDir)
             throws Exception
     {
         repository = new TestingGitRepository();
+        cacheDirectory = tempDir.resolve("cache");
         GitConfig config = new GitConfig()
                 .setUrl(repository.getUri())
+                .setCacheDirectory(cacheDirectory.toFile())
                 .setCommitsPerSplit(3);
         repositoryManager = new GitRepositoryManager(config);
         pinnedSnapshots = new PinnedSnapshots(repositoryManager, new RefreshGenerations(config));
@@ -121,6 +126,7 @@ public class TestGitSplitManager
     {
         GitConfig config = new GitConfig()
                 .setUrl(repository.getUri())
+                .setCacheDirectory(cacheDirectory.toFile())
                 .setSplitAffinity(false);
         PinnedSnapshots noAffinitySnapshots = new PinnedSnapshots(repositoryManager, new RefreshGenerations(config));
         GitSplitManager noAffinityManager = new GitSplitManager(noAffinitySnapshots, repositoryManager, config);

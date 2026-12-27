@@ -58,12 +58,19 @@ import static pl.net.was.trino.git.GitErrorCode.GIT_REPOSITORY_NOT_FOUND;
 public class TestGitRepositoryManager
 {
     @Test
-    public void testCloneMissingRepository()
+    public void testCloneMissingRepository(@TempDir Path tempDir)
     {
-        GitRepositoryManager repositoryManager = new GitRepositoryManager(new GitConfig().setUrl(URI.create("file:///nonexistent/trino-git/repo")));
-        assertTrinoExceptionThrownBy(() -> repositoryManager.getRepository("default", Snapshot.latest(0)))
-                .hasErrorCode(GIT_REPOSITORY_NOT_FOUND)
-                .hasMessage("Failed to clone file:///nonexistent/trino-git/repo: repository not found");
+        GitRepositoryManager repositoryManager = new GitRepositoryManager(new GitConfig()
+                .setUrl(URI.create("file:///nonexistent/trino-git/repo"))
+                .setCacheDirectory(tempDir.resolve("cache").toFile()));
+        try {
+            assertTrinoExceptionThrownBy(() -> repositoryManager.getRepository("default", Snapshot.latest(0)))
+                    .hasErrorCode(GIT_REPOSITORY_NOT_FOUND)
+                    .hasMessage("Failed to clone file:///nonexistent/trino-git/repo: repository not found");
+        }
+        finally {
+            repositoryManager.close();
+        }
     }
 
     @Test
@@ -77,12 +84,17 @@ public class TestGitRepositoryManager
                 .setUrl(url)
                 .setFetchInterval(new Duration(0, SECONDS))
                 .setCacheDirectory(tempDir.resolve("cache").toFile()));
-        repositoryManager.getRepository("default", Snapshot.latest(0)).close();
+        try {
+            repositoryManager.getRepository("default", Snapshot.latest(0)).close();
 
-        deleteRecursively(source, ALLOW_INSECURE);
-        assertTrinoExceptionThrownBy(() -> repositoryManager.getRepository("default", Snapshot.latest(0)))
-                .hasErrorCode(GIT_REPOSITORY_NOT_FOUND)
-                .hasMessage("Failed to fetch %s: repository not found".formatted(url));
+            deleteRecursively(source, ALLOW_INSECURE);
+            assertTrinoExceptionThrownBy(() -> repositoryManager.getRepository("default", Snapshot.latest(0)))
+                    .hasErrorCode(GIT_REPOSITORY_NOT_FOUND)
+                    .hasMessage("Failed to fetch %s: repository not found".formatted(url));
+        }
+        finally {
+            repositoryManager.close();
+        }
     }
 
     @Test
@@ -104,9 +116,14 @@ public class TestGitRepositoryManager
                 GitRepositoryManager repositoryManager = new GitRepositoryManager(config
                         .setUrl(url)
                         .setCacheDirectory(tempDir.resolve("cache").toFile()));
-                assertTrinoExceptionThrownBy(() -> repositoryManager.getRepository("default", Snapshot.latest(0)))
-                        .hasErrorCode(GIT_AUTHENTICATION_ERROR)
-                        .hasMessage("Failed to clone %s: authentication failed, check git.username and git.password".formatted(url));
+                try {
+                    assertTrinoExceptionThrownBy(() -> repositoryManager.getRepository("default", Snapshot.latest(0)))
+                            .hasErrorCode(GIT_AUTHENTICATION_ERROR)
+                            .hasMessage("Failed to clone %s: authentication failed, check git.username and git.password".formatted(url));
+                }
+                finally {
+                    repositoryManager.close();
+                }
             }
         }
         finally {
@@ -115,21 +132,24 @@ public class TestGitRepositoryManager
     }
 
     @Test
-    public void testCredentialsAreNotStored()
+    public void testCredentialsAreNotStored(@TempDir Path tempDir)
             throws Exception
     {
-        URI url = TestGitClient.setupRepo(URI.create("credentials-source.invalid"));
-        deleteClone(url);
+        URI url = TestGitClient.setupRepo(tempDir.resolve("source"));
 
         GitRepositoryManager repositoryManager = new GitRepositoryManager(new GitConfig()
                 .setUrl(url)
                 .setUsername("user")
-                .setPassword("secret-password"));
+                .setPassword("secret-password")
+                .setCacheDirectory(tempDir.resolve("cache").toFile()));
         try (Git repo = repositoryManager.getRepository("default", Snapshot.latest(0))) {
             Path config = repo.getRepository().getDirectory().toPath().resolve("config");
             assertThat(Files.readString(config))
                     .contains(url.toString())
                     .doesNotContain("secret-password");
+        }
+        finally {
+            repositoryManager.close();
         }
     }
 
@@ -141,9 +161,14 @@ public class TestGitRepositoryManager
         GitRepositoryManager repositoryManager = new GitRepositoryManager(new GitConfig()
                 .setUrl(URI.create("file:///nonexistent/trino-git/repo"))
                 .setCacheDirectory(cacheDirectory.toFile()));
-        assertTrinoExceptionThrownBy(() -> repositoryManager.getRepository("default", Snapshot.latest(0)))
-                .hasErrorCode(GIT_OPEN_ERROR)
-                .hasMessageContaining("must be accessible only by its owner");
+        try {
+            assertTrinoExceptionThrownBy(() -> repositoryManager.getRepository("default", Snapshot.latest(0)))
+                    .hasErrorCode(GIT_OPEN_ERROR)
+                    .hasMessageContaining("must be accessible only by its owner");
+        }
+        finally {
+            repositoryManager.close();
+        }
     }
 
     @Test
@@ -164,9 +189,14 @@ public class TestGitRepositoryManager
         GitRepositoryManager repositoryManager = new GitRepositoryManager(new GitConfig()
                 .setUrl(URI.create("file:///nonexistent/trino-git/repo"))
                 .setCacheDirectory(symlink.toFile()));
-        assertTrinoExceptionThrownBy(() -> repositoryManager.getRepository("default", Snapshot.latest(0)))
-                .hasErrorCode(GIT_OPEN_ERROR)
-                .hasMessageContaining("symbolic link");
+        try {
+            assertTrinoExceptionThrownBy(() -> repositoryManager.getRepository("default", Snapshot.latest(0)))
+                    .hasErrorCode(GIT_OPEN_ERROR)
+                    .hasMessageContaining("symbolic link");
+        }
+        finally {
+            repositoryManager.close();
+        }
     }
 
     @Test
@@ -193,11 +223,11 @@ public class TestGitRepositoryManager
     }
 
     @Test
-    public void testConcurrentClones()
+    public void testConcurrentClones(@TempDir Path tempDir)
             throws Exception
     {
-        URI url = TestGitClient.setupRepo(URI.create("concurrent-source.invalid"));
-        deleteClone(url);
+        URI url = TestGitClient.setupRepo(tempDir.resolve("source"));
+        Path cacheDirectory = tempDir.resolve("cache");
 
         int threads = 16;
         ExecutorService executor = newFixedThreadPool(threads);
@@ -207,7 +237,9 @@ public class TestGitRepositoryManager
             for (int i = 0; i < threads; i++) {
                 commitCounts.add(executor.submit(() -> {
                     // separate instances, like separate catalogs using the same repository
-                    GitRepositoryManager repositoryManager = new GitRepositoryManager(new GitConfig().setUrl(url));
+                    GitRepositoryManager repositoryManager = new GitRepositoryManager(new GitConfig()
+                            .setUrl(url)
+                            .setCacheDirectory(cacheDirectory.toFile()));
                     barrier.await();
                     try (Git repo = repositoryManager.getRepository("default", Snapshot.latest(0))) {
                         return Streams.stream(repo.log().all().call()).count();
@@ -227,60 +259,79 @@ public class TestGitRepositoryManager
     }
 
     @Test
-    public void testReplacesIncompleteClone()
+    public void testReplacesIncompleteClone(@TempDir Path tempDir)
             throws Exception
     {
-        URI url = TestGitClient.setupRepo(URI.create("incomplete-source.invalid"));
-        deleteClone(url);
-        Path clone = GitRepositoryManager.getLocalPath(new GitConfig().getCacheDirectory().toPath(), url);
+        URI url = TestGitClient.setupRepo(tempDir.resolve("source"));
+        Path cacheDirectory = tempDir.resolve("cache");
+        Path clone = GitRepositoryManager.getLocalPath(cacheDirectory, url);
         Files.createDirectories(clone.resolve(".git"));
 
-        try (Git repo = new GitRepositoryManager(new GitConfig().setUrl(url)).getRepository("default", Snapshot.latest(0))) {
+        GitRepositoryManager repositoryManager = new GitRepositoryManager(new GitConfig()
+                .setUrl(url)
+                .setCacheDirectory(cacheDirectory.toFile()));
+        try (Git repo = repositoryManager.getRepository("default", Snapshot.latest(0))) {
             assertThat(repo.log().all().call()).hasSize(2);
+        }
+        finally {
+            repositoryManager.close();
         }
     }
 
     @Test
-    public void testReplacesCloneOfAnotherRepository()
+    public void testReplacesCloneOfAnotherRepository(@TempDir Path tempDir)
             throws Exception
     {
-        URI url = TestGitClient.setupRepo(URI.create("replaced-source.invalid"));
-        deleteClone(url);
-        Path clone = GitRepositoryManager.getLocalPath(new GitConfig().getCacheDirectory().toPath(), url);
+        URI url = TestGitClient.setupRepo(tempDir.resolve("source"));
+        Path cacheDirectory = tempDir.resolve("cache");
+        Path clone = GitRepositoryManager.getLocalPath(cacheDirectory, url);
         Git.init().setDirectory(clone.toFile()).call().close();
 
-        try (Git repo = new GitRepositoryManager(new GitConfig().setUrl(url)).getRepository("default", Snapshot.latest(0))) {
+        GitRepositoryManager repositoryManager = new GitRepositoryManager(new GitConfig()
+                .setUrl(url)
+                .setCacheDirectory(cacheDirectory.toFile()));
+        try (Git repo = repositoryManager.getRepository("default", Snapshot.latest(0))) {
             assertThat(repo.log().all().call()).hasSize(2);
+        }
+        finally {
+            repositoryManager.close();
         }
     }
 
     @Test
-    public void testFollowsRemoteBranches()
+    public void testFollowsRemoteBranches(@TempDir Path tempDir)
             throws Exception
     {
-        URI url = TestGitClient.setupRepo(URI.create("following-source.invalid"));
-        deleteClone(url);
-        GitRepositoryManager repositoryManager = new GitRepositoryManager(new GitConfig().setUrl(url).setFetchInterval(new Duration(0, SECONDS)));
-        repositoryManager.getRepository("default", Snapshot.latest(0)).close();
+        URI url = TestGitClient.setupRepo(tempDir.resolve("source"));
+        GitRepositoryManager repositoryManager = new GitRepositoryManager(new GitConfig()
+                .setUrl(url)
+                .setFetchInterval(new Duration(0, SECONDS))
+                .setCacheDirectory(tempDir.resolve("cache").toFile()));
+        try {
+            repositoryManager.getRepository("default", Snapshot.latest(0)).close();
 
-        try (Git source = Git.open(Path.of(url).toFile())) {
-            RevCommit commit = source.commit().setMessage("New commit").setAllowEmpty(true).setSign(false).call();
-            source.branchCreate().setName("feature").call();
-            source.getRepository().updateRef(HEAD).link("refs/heads/feature");
+            try (Git source = Git.open(Path.of(url).toFile())) {
+                RevCommit commit = source.commit().setMessage("New commit").setAllowEmpty(true).setSign(false).call();
+                source.branchCreate().setName("feature").call();
+                source.getRepository().updateRef(HEAD).link("refs/heads/feature");
 
-            try (Git repo = repositoryManager.getRepository("default", Snapshot.latest(0))) {
-                assertThat(repo.getRepository().exactRef("refs/heads/master").getObjectId()).isEqualTo(commit.getId());
-                assertThat(repo.getRepository().exactRef("refs/heads/feature").getObjectId()).isEqualTo(commit.getId());
-                assertThat(repo.getRepository().exactRef(HEAD).getTarget().getName()).isEqualTo("refs/heads/feature");
-                assertThat(repo.getRepository().getRefDatabase().getRefsByPrefix("refs/remotes/")).isEmpty();
+                try (Git repo = repositoryManager.getRepository("default", Snapshot.latest(0))) {
+                    assertThat(repo.getRepository().exactRef("refs/heads/master").getObjectId()).isEqualTo(commit.getId());
+                    assertThat(repo.getRepository().exactRef("refs/heads/feature").getObjectId()).isEqualTo(commit.getId());
+                    assertThat(repo.getRepository().exactRef(HEAD).getTarget().getName()).isEqualTo("refs/heads/feature");
+                    assertThat(repo.getRepository().getRefDatabase().getRefsByPrefix("refs/remotes/")).isEmpty();
+                }
+
+                source.getRepository().updateRef(HEAD).link("refs/heads/master");
+                source.branchDelete().setBranchNames("feature").setForce(true).call();
+                try (Git repo = repositoryManager.getRepository("default", Snapshot.latest(0))) {
+                    assertThat(repo.getRepository().exactRef("refs/heads/feature")).isNull();
+                    assertThat(repo.getRepository().exactRef(HEAD).getTarget().getName()).isEqualTo("refs/heads/master");
+                }
             }
-
-            source.getRepository().updateRef(HEAD).link("refs/heads/master");
-            source.branchDelete().setBranchNames("feature").setForce(true).call();
-            try (Git repo = repositoryManager.getRepository("default", Snapshot.latest(0))) {
-                assertThat(repo.getRepository().exactRef("refs/heads/feature")).isNull();
-                assertThat(repo.getRepository().exactRef(HEAD).getTarget().getName()).isEqualTo("refs/heads/master");
-            }
+        }
+        finally {
+            repositoryManager.close();
         }
     }
 
@@ -458,14 +509,5 @@ public class TestGitRepositoryManager
         assertTrinoExceptionThrownBy(() -> cold.getRepository("default", Snapshot.latest(0)))
                 .hasErrorCode(GIT_OPEN_ERROR)
                 .hasMessageContaining("closed");
-    }
-
-    private static void deleteClone(URI url)
-            throws IOException
-    {
-        Path clone = GitRepositoryManager.getLocalPath(new GitConfig().getCacheDirectory().toPath(), url);
-        if (Files.exists(clone)) {
-            deleteRecursively(clone, ALLOW_INSECURE);
-        }
     }
 }

@@ -16,7 +16,6 @@ package pl.net.was.trino.git;
 import io.trino.spi.connector.ConnectorPageSource;
 import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.type.MapType;
-import io.trino.spi.type.TypeOperators;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.lib.CommitBuilder;
 import org.eclipse.jgit.lib.FileMode;
@@ -104,7 +103,7 @@ public class TestGitTrees
         GitRepositoryManager repositoryManager = new GitRepositoryManager(new GitConfig()
                 .setUrl(source.toUri())
                 .setCacheDirectory(tempDir.resolve("cache").toFile()));
-        MapType mapType = new MapType(VARCHAR, VARCHAR, new TypeOperators());
+        MapType mapType = new MapType(VARCHAR, VARCHAR, TESTING_TYPE_MANAGER.getTypeOperators());
         List<GitColumnHandle> columns = List.of(
                 new GitColumnHandle("path_name", VARCHAR, 0),
                 new GitColumnHandle("attributes", mapType, 1));
@@ -150,7 +149,7 @@ public class TestGitTrees
             git.add().addFilepattern("root.txt").call();
             git.commit().setMessage("second").setSign(false).call();
 
-            MapType mapType = new MapType(VARCHAR, VARCHAR, new TypeOperators());
+            MapType mapType = new MapType(VARCHAR, VARCHAR, TESTING_TYPE_MANAGER.getTypeOperators());
             List<GitColumnHandle> columns = List.of(
                     new GitColumnHandle("path_name", VARCHAR, 0),
                     new GitColumnHandle("attributes", mapType, 1));
@@ -165,8 +164,10 @@ public class TestGitTrees
             // each of the 2 commits yields sub, sub/a.txt, and sub/b.bin
             assertThat(rows).hasSize(6);
             assertThat(rows.stream().filter(row -> row.get(0).equals("sub/a.txt")).toList())
+                    .hasSize(2)
                     .allSatisfy(row -> assertThat(row.get(1)).isEqualTo(Map.of("text", "true", "eol", "crlf")));
             assertThat(rows.stream().filter(row -> row.get(0).equals("sub/b.bin")).toList())
+                    .hasSize(2)
                     .allSatisfy(row -> assertThat(row.get(1)).isEqualTo(Map.of("binary", "true", "diff", "false", "merge", "false", "text", "false")));
         }
     }
@@ -182,7 +183,7 @@ public class TestGitTrees
             git.add().addFilepattern(".").call();
             git.commit().setMessage("attrs").setSign(false).call();
 
-            MapType mapType = new MapType(VARCHAR, VARCHAR, new TypeOperators());
+            MapType mapType = new MapType(VARCHAR, VARCHAR, TESTING_TYPE_MANAGER.getTypeOperators());
             List<GitColumnHandle> columns = List.of(
                     new GitColumnHandle("path_name", VARCHAR, 0),
                     new GitColumnHandle("attributes", mapType, 1));
@@ -267,7 +268,7 @@ public class TestGitTrees
             refUpdate.setNewObjectId(commitId);
             assertThat(refUpdate.update()).isEqualTo(RefUpdate.Result.NEW);
 
-            MapType mapType = new MapType(VARCHAR, VARCHAR, new TypeOperators());
+            MapType mapType = new MapType(VARCHAR, VARCHAR, TESTING_TYPE_MANAGER.getTypeOperators());
             List<GitColumnHandle> columns = List.of(
                     new GitColumnHandle("path_name", VARCHAR, 0),
                     new GitColumnHandle("attributes", mapType, 1));

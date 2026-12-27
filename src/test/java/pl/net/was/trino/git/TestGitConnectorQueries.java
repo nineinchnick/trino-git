@@ -57,26 +57,24 @@ final class TestGitConnectorQueries
     void testShowTables()
     {
         assertThat(query("SHOW TABLES"))
-                .skippingTypesCheck()
-                .matches("VALUES 'branches', 'commit_stats', 'commits', 'diff_stats', 'idents', 'objects', 'tags', 'trees'");
+                .matches("VALUES VARCHAR 'branches', VARCHAR 'commit_stats', VARCHAR 'commits', VARCHAR 'diff_stats', VARCHAR 'idents', VARCHAR 'objects', VARCHAR 'tags', VARCHAR 'trees'");
     }
 
     @Test
     void testInformationSchemaQueries()
     {
         assertThat(query("SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'default'"))
-                .skippingTypesCheck()
                 .matches(
                         """
                         VALUES
-                            ('branches', 'BASE TABLE'),
-                            ('commit_stats', 'BASE TABLE'),
-                            ('commits', 'BASE TABLE'),
-                            ('diff_stats', 'BASE TABLE'),
-                            ('idents', 'BASE TABLE'),
-                            ('objects', 'BASE TABLE'),
-                            ('tags', 'BASE TABLE'),
-                            ('trees', 'BASE TABLE')
+                            (VARCHAR 'branches', VARCHAR 'BASE TABLE'),
+                            (VARCHAR 'commit_stats', VARCHAR 'BASE TABLE'),
+                            (VARCHAR 'commits', VARCHAR 'BASE TABLE'),
+                            (VARCHAR 'diff_stats', VARCHAR 'BASE TABLE'),
+                            (VARCHAR 'idents', VARCHAR 'BASE TABLE'),
+                            (VARCHAR 'objects', VARCHAR 'BASE TABLE'),
+                            (VARCHAR 'tags', VARCHAR 'BASE TABLE'),
+                            (VARCHAR 'trees', VARCHAR 'BASE TABLE')
                         """);
         assertThat(query("SELECT table_name FROM information_schema.tables WHERE table_schema = 'nonexistent'"))
                 .returnsEmptyResult();
@@ -92,8 +90,7 @@ final class TestGitConnectorQueries
     void testColumnComments()
     {
         assertThat(query("SELECT comment FROM information_schema.columns WHERE table_name = 'commits' AND column_name = 'message'"))
-                .skippingTypesCheck()
-                .matches("VALUES 'Full commit message'");
+                .matches("VALUES VARCHAR 'Full commit message'");
         assertThat(query("SELECT count(*) FROM information_schema.columns WHERE table_schema = 'default' AND comment IS NULL"))
                 .matches("VALUES BIGINT '0'");
     }
@@ -150,11 +147,9 @@ final class TestGitConnectorQueries
         assertThat(query("SELECT count(*) FROM git_y2038.default.commit_stats WHERE commit_time >= TIMESTAMP '2039-01-01 00:00:00 UTC'"))
                 .matches("VALUES BIGINT '1'");
         assertThat(query("SELECT path_name FROM git_y2038.default.trees WHERE path_name >= 'dir/' AND path_name <= 'dir0'"))
-                .skippingTypesCheck()
-                .matches("VALUES 'dir/a.txt', 'dir0'");
+                .matches("VALUES VARCHAR 'dir/a.txt', VARCHAR 'dir0'");
         assertThat(query("SELECT path_name FROM git_y2038.default.trees WHERE path_name >= 'dir/' AND path_name < 'dir0z'"))
-                .skippingTypesCheck()
-                .matches("VALUES 'dir/a.txt', 'dir0', 'dir0a'");
+                .matches("VALUES VARCHAR 'dir/a.txt', VARCHAR 'dir0', VARCHAR 'dir0a'");
     }
 
     @Test
@@ -169,8 +164,7 @@ final class TestGitConnectorQueries
         }
         // renames are still detected
         assertThat(query("SELECT change_type FROM diff_stats WHERE path_name = '%s'".formatted(RENAMED_NEW)))
-                .skippingTypesCheck()
-                .matches("VALUES 'renamed'");
+                .matches("VALUES VARCHAR 'renamed'");
         assertQueryStats(
                 getSession(),
                 "SELECT * FROM trees WHERE path_name = '%s'".formatted(GUIDE),
@@ -178,8 +172,7 @@ final class TestGitConnectorQueries
                 _ -> {});
         // nullable path_name filters on diff_stats must preserve deleted files (path_name IS NULL)
         assertThat(query("SELECT old_path_name FROM diff_stats WHERE path_name IS NULL"))
-                .skippingTypesCheck()
-                .matches("VALUES '%s'".formatted(DELETED));
+                .matches("VALUES VARCHAR '%s'".formatted(DELETED));
         assertThat(query("SELECT count(*) FROM diff_stats WHERE path_name IS NULL OR path_name = '%s'".formatted(README)))
                 .matches("SELECT count(*) FROM diff_stats WHERE coalesce(path_name, '') IN ('', '%s')".formatted(README));
     }
@@ -280,8 +273,7 @@ final class TestGitConnectorQueries
     {
         String blobId = blobId(repository.getInitialCommit(), README);
         assertThat(query("SELECT object_id FROM objects WHERE object_id = '%s'".formatted(blobId)))
-                .skippingTypesCheck()
-                .matches("VALUES '%s'".formatted(blobId));
+                .matches("VALUES VARCHAR '%s'".formatted(blobId));
         // ids of missing objects and of commits don't match any blob
         assertThat(query("SELECT count(*) FROM objects WHERE object_id IN ('0123456789012345678901234567890123456789', '%s')".formatted(id(repository.getInitialCommit()))))
                 .matches("VALUES BIGINT '0'");
@@ -296,18 +288,17 @@ final class TestGitConnectorQueries
     void testCommits()
     {
         assertThat(query("SELECT object_id, author_name, author_email, committer_name, committer_email, message, tree_id, commit_time FROM commits"))
-                .skippingTypesCheck()
                 .matches(
                         """
                         VALUES
-                            ('%s', 'Alice', 'alice@example.com', 'Bob Builder', 'bob@example.com', 'Initial commit', '%s', TIMESTAMP '2024-01-01 15:30:00 +05:30'),
-                            ('%s', 'Alice Example', 'alice@example.com', 'Bob Builder', 'bob@example.com', 'Describe the repository', '%s', TIMESTAMP '2024-01-01 16:30:00 +05:30'),
-                            ('%s', 'Carol', 'carol@example.com', 'Bob Builder', 'bob@example.com', 'Add a feature', '%s', TIMESTAMP '2024-01-01 17:30:00 +05:30'),
-                            ('%s', 'alice', 'alice@example.com', 'Bob Builder', 'bob@example.com', 'Rename a file and add a binary file', '%s', TIMESTAMP '2024-01-01 18:30:00 +05:30'),
-                            ('%s', 'Alice', 'alice@example.com', 'Bob Builder', 'bob@example.com', 'Delete a file', '%s', TIMESTAMP '2024-01-01 19:30:00 +05:30'),
-                            ('%s', 'Alice', 'alice@example.com', 'Bob Builder', 'bob@example.com', 'Merge branch ''feature''', '%s', TIMESTAMP '2024-01-01 20:30:00 +05:30'),
-                            ('%s', 'Alice', 'alice@example.com', 'Bob Builder', 'bob@example.com', 'Empty commit', '%s', TIMESTAMP '2024-01-01 22:30:00 +05:30'),
-                            ('%s', 'Carol', 'carol@example.com', 'Bob Builder', 'bob@example.com', 'Start an orphan branch with an empty tree', '%s', TIMESTAMP '2024-01-01 23:30:00 +05:30')
+                            (VARCHAR '%s', VARCHAR 'Alice', VARCHAR 'alice@example.com', VARCHAR 'Bob Builder', VARCHAR 'bob@example.com', VARCHAR 'Initial commit', VARCHAR '%s', TIMESTAMP '2024-01-01 15:30:00 +05:30'),
+                            (VARCHAR '%s', VARCHAR 'Alice Example', VARCHAR 'alice@example.com', VARCHAR 'Bob Builder', VARCHAR 'bob@example.com', VARCHAR 'Describe the repository', VARCHAR '%s', TIMESTAMP '2024-01-01 16:30:00 +05:30'),
+                            (VARCHAR '%s', VARCHAR 'Carol', VARCHAR 'carol@example.com', VARCHAR 'Bob Builder', VARCHAR 'bob@example.com', VARCHAR 'Add a feature', VARCHAR '%s', TIMESTAMP '2024-01-01 17:30:00 +05:30'),
+                            (VARCHAR '%s', VARCHAR 'alice', VARCHAR 'alice@example.com', VARCHAR 'Bob Builder', VARCHAR 'bob@example.com', VARCHAR 'Rename a file and add a binary file', VARCHAR '%s', TIMESTAMP '2024-01-01 18:30:00 +05:30'),
+                            (VARCHAR '%s', VARCHAR 'Alice', VARCHAR 'alice@example.com', VARCHAR 'Bob Builder', VARCHAR 'bob@example.com', VARCHAR 'Delete a file', VARCHAR '%s', TIMESTAMP '2024-01-01 19:30:00 +05:30'),
+                            (VARCHAR '%s', VARCHAR 'Alice', VARCHAR 'alice@example.com', VARCHAR 'Bob Builder', VARCHAR 'bob@example.com', VARCHAR 'Merge branch ''feature''', VARCHAR '%s', TIMESTAMP '2024-01-01 20:30:00 +05:30'),
+                            (VARCHAR '%s', VARCHAR 'Alice', VARCHAR 'alice@example.com', VARCHAR 'Bob Builder', VARCHAR 'bob@example.com', VARCHAR 'Empty commit', VARCHAR '%s', TIMESTAMP '2024-01-01 22:30:00 +05:30'),
+                            (VARCHAR '%s', VARCHAR 'Carol', VARCHAR 'carol@example.com', VARCHAR 'Bob Builder', VARCHAR 'bob@example.com', VARCHAR 'Start an orphan branch with an empty tree', VARCHAR '%s', TIMESTAMP '2024-01-01 23:30:00 +05:30')
                         """.formatted(
                                 id(repository.getInitialCommit()),
                                 treeId(repository.getInitialCommit()),
@@ -331,8 +322,7 @@ final class TestGitConnectorQueries
     void testCommitsFilterByObjectId()
     {
         assertThat(query("SELECT object_id, message FROM commits WHERE object_id = '%s'".formatted(id(repository.getMergeCommit()))))
-                .skippingTypesCheck()
-                .matches("VALUES ('%s', 'Merge branch ''feature''')".formatted(id(repository.getMergeCommit())));
+                .matches("VALUES (VARCHAR '%s', VARCHAR 'Merge branch ''feature''')".formatted(id(repository.getMergeCommit())));
     }
 
     @Test
@@ -342,13 +332,12 @@ final class TestGitConnectorQueries
                 id(repository.getInitialCommit()),
                 id(repository.getUpdateCommit()),
                 id(repository.getMergeCommit()))))
-                .skippingTypesCheck()
                 .matches(
                         """
                         VALUES
-                            ('%s', CAST(ARRAY[] AS array(varchar))),
-                            ('%s', ARRAY['%s']),
-                            ('%s', ARRAY['%s', '%s'])
+                            (VARCHAR '%s', CAST(ARRAY[] AS array(varchar))),
+                            (VARCHAR '%s', ARRAY[VARCHAR '%s']),
+                            (VARCHAR '%s', ARRAY[VARCHAR '%s', VARCHAR '%s'])
                         """.formatted(
                                 id(repository.getInitialCommit()),
                                 id(repository.getUpdateCommit()),
@@ -382,21 +371,19 @@ final class TestGitConnectorQueries
                 WHERE object_id IN ('%s', '%s')
                 AND object_id IN (SELECT object_id FROM commits WHERE message = 'Empty commit')
                 """.formatted(id(repository.getInitialCommit()), id(repository.getEmptyCommit()))))
-                .skippingTypesCheck()
-                .matches("VALUES '%s'".formatted(id(repository.getEmptyCommit())));
+                .matches("VALUES VARCHAR '%s'".formatted(id(repository.getEmptyCommit())));
     }
 
     @Test
     void testBranches()
     {
         assertThat(query("SELECT name, object_id, is_merged FROM branches"))
-                .skippingTypesCheck()
                 .matches(
                         """
                         VALUES
-                            ('refs/heads/main', '%s', true),
-                            ('refs/heads/feature', '%s', true),
-                            ('refs/heads/gh-pages', '%s', false)
+                            (VARCHAR 'refs/heads/main', VARCHAR '%s', true),
+                            (VARCHAR 'refs/heads/feature', VARCHAR '%s', true),
+                            (VARCHAR 'refs/heads/gh-pages', VARCHAR '%s', false)
                         """.formatted(
                                 id(repository.getEmptyCommit()),
                                 id(repository.getFeatureCommit()),
@@ -414,14 +401,14 @@ final class TestGitConnectorQueries
                     "git.cache-directory", cacheDirectory.toString(),
                     "git.fetch-interval", "1h"));
             String mainBranch = "SELECT object_id FROM git_refreshed.default.branches WHERE name = 'refs/heads/main'";
-            RevCommit oldCommit = repository.getEmptyCommit();
-            assertThat(query(mainBranch)).skippingTypesCheck().matches("VALUES '%s'".formatted(id(oldCommit)));
+            RevCommit oldCommit = upstream.getEmptyCommit();
+            assertThat(query(mainBranch)).matches("VALUES VARCHAR '%s'".formatted(id(oldCommit)));
 
             RevCommit newCommit = upstream.addEmptyCommit("A commit pushed after the clone");
-            assertThat(query(mainBranch)).skippingTypesCheck().matches("VALUES '%s'".formatted(id(oldCommit)));
+            assertThat(query(mainBranch)).matches("VALUES VARCHAR '%s'".formatted(id(oldCommit)));
 
             assertUpdate("CALL git_refreshed.system.refresh()");
-            assertThat(query(mainBranch)).skippingTypesCheck().matches("VALUES '%s'".formatted(id(newCommit)));
+            assertThat(query(mainBranch)).matches("VALUES VARCHAR '%s'".formatted(id(newCommit)));
 
             assertUpdate("CALL git_refreshed.system.refresh('default')");
             assertQueryFails("CALL git_refreshed.system.refresh('unknown')", "Unknown schema: unknown");
@@ -447,8 +434,7 @@ final class TestGitConnectorQueries
             assertThat(query("SELECT count(*) FROM git_upstream.default.branches WHERE name LIKE '%/feature'"))
                     .matches("VALUES BIGINT '0'");
             assertThat(query("SELECT DISTINCT object_id FROM git_upstream.default.branches WHERE name LIKE '%/main'"))
-                    .skippingTypesCheck()
-                    .matches("VALUES '%s'".formatted(id(newCommit)));
+                    .matches("VALUES VARCHAR '%s'".formatted(id(newCommit)));
         }
     }
 
@@ -456,12 +442,11 @@ final class TestGitConnectorQueries
     void testTags()
     {
         assertThat(query("SELECT name, object_id, tag_time FROM tags"))
-                .skippingTypesCheck()
                 .matches(
                         """
                         VALUES
-                            ('refs/tags/v0.1', '%s', NULL),
-                            ('refs/tags/v1.0', '%s', TIMESTAMP '2024-01-01 21:30:00 +05:30')
+                            (VARCHAR 'refs/tags/v0.1', VARCHAR '%s', NULL),
+                            (VARCHAR 'refs/tags/v1.0', VARCHAR '%s', TIMESTAMP '2024-01-01 21:30:00 +05:30')
                         """.formatted(id(repository.getInitialCommit()), repository.getAnnotatedTagId().name()));
     }
 
@@ -469,12 +454,11 @@ final class TestGitConnectorQueries
     void testTagsCommitId()
     {
         assertThat(query("SELECT name, commit_id FROM tags"))
-                .skippingTypesCheck()
                 .matches(
                         """
                         VALUES
-                            ('refs/tags/v0.1', '%s'),
-                            ('refs/tags/v1.0', '%s')
+                            (VARCHAR 'refs/tags/v0.1', VARCHAR '%s'),
+                            (VARCHAR 'refs/tags/v1.0', VARCHAR '%s')
                         """.formatted(id(repository.getInitialCommit()), id(repository.getMergeCommit())));
     }
 
@@ -484,16 +468,15 @@ final class TestGitConnectorQueries
     {
         RevCommit commit = repository.getEmptyCommit();
         assertThat(query("SELECT commit_id, file_mode, mode, object_id, file_name, path_name, depth FROM trees WHERE commit_id = '%s'".formatted(id(commit))))
-                .skippingTypesCheck()
                 .matches(
                         """
                         VALUES
-                            ('%1$s', 'file', '100644', '%2$s', 'README.md', 'README.md', 0),
-                            ('%1$s', 'directory', '040000', '%7$s', 'docs', 'docs', 0),
-                            ('%1$s', 'file', '100644', '%3$s', 'guide.md', 'docs/guide.md', 1),
-                            ('%1$s', 'file', '100644', '%4$s', 'feature.txt', 'feature.txt', 0),
-                            ('%1$s', 'file', '100644', '%5$s', 'image.bin', 'image.bin', 0),
-                            ('%1$s', 'file', '100644', '%6$s', 'new-name.txt', 'new-name.txt', 0)
+                            (VARCHAR '%1$s', VARCHAR 'file', VARCHAR '100644', VARCHAR '%2$s', VARCHAR 'README.md', VARCHAR 'README.md', 0),
+                            (VARCHAR '%1$s', VARCHAR 'directory', VARCHAR '040000', VARCHAR '%7$s', VARCHAR 'docs', VARCHAR 'docs', 0),
+                            (VARCHAR '%1$s', VARCHAR 'file', VARCHAR '100644', VARCHAR '%3$s', VARCHAR 'guide.md', VARCHAR 'docs/guide.md', 1),
+                            (VARCHAR '%1$s', VARCHAR 'file', VARCHAR '100644', VARCHAR '%4$s', VARCHAR 'feature.txt', VARCHAR 'feature.txt', 0),
+                            (VARCHAR '%1$s', VARCHAR 'file', VARCHAR '100644', VARCHAR '%5$s', VARCHAR 'image.bin', VARCHAR 'image.bin', 0),
+                            (VARCHAR '%1$s', VARCHAR 'file', VARCHAR '100644', VARCHAR '%6$s', VARCHAR 'new-name.txt', VARCHAR 'new-name.txt', 0)
                         """.formatted(
                                 id(commit),
                                 blobId(commit, README),
@@ -508,17 +491,16 @@ final class TestGitConnectorQueries
     void testTreesForAllCommits()
     {
         assertThat(query("SELECT commit_id, count(*) FROM trees GROUP BY commit_id"))
-                .skippingTypesCheck()
                 .matches(
                         """
                         VALUES
-                            ('%s', BIGINT '5'),
-                            ('%s', BIGINT '5'),
-                            ('%s', BIGINT '6'),
-                            ('%s', BIGINT '6'),
-                            ('%s', BIGINT '5'),
-                            ('%s', BIGINT '6'),
-                            ('%s', BIGINT '6')
+                            (VARCHAR '%s', BIGINT '5'),
+                            (VARCHAR '%s', BIGINT '5'),
+                            (VARCHAR '%s', BIGINT '6'),
+                            (VARCHAR '%s', BIGINT '6'),
+                            (VARCHAR '%s', BIGINT '5'),
+                            (VARCHAR '%s', BIGINT '6'),
+                            (VARCHAR '%s', BIGINT '6')
                         """.formatted(
                                 id(repository.getInitialCommit()),
                                 id(repository.getUpdateCommit()),
@@ -537,8 +519,7 @@ final class TestGitConnectorQueries
                 id(repository.getInitialCommit()),
                 id(repository.getEmptyCommit()),
                 blobId(repository.getInitialCommit(), README))))
-                .skippingTypesCheck()
-                .matches("VALUES ('%s', 'README.md')".formatted(id(repository.getInitialCommit())));
+                .matches("VALUES (VARCHAR '%s', VARCHAR 'README.md')".formatted(id(repository.getInitialCommit())));
     }
 
     @Test
@@ -546,8 +527,7 @@ final class TestGitConnectorQueries
             throws IOException
     {
         assertThat(query("SELECT commit_id FROM trees WHERE object_id = '%s'".formatted(blobId(repository.getInitialCommit(), README))))
-                .skippingTypesCheck()
-                .matches("VALUES '%s'".formatted(id(repository.getInitialCommit())));
+                .matches("VALUES VARCHAR '%s'".formatted(id(repository.getInitialCommit())));
     }
 
     @Test
@@ -555,8 +535,7 @@ final class TestGitConnectorQueries
             throws IOException
     {
         assertThat(query("SELECT object_id FROM objects"))
-                .skippingTypesCheck()
-                .matches("VALUES '%s', '%s', '%s', '%s', '%s', '%s', '%s'".formatted(
+                .matches("VALUES VARCHAR '%s', VARCHAR '%s', VARCHAR '%s', VARCHAR '%s', VARCHAR '%s', VARCHAR '%s', VARCHAR '%s'".formatted(
                         blobId(repository.getInitialCommit(), README),
                         blobId(repository.getUpdateCommit(), README),
                         blobId(repository.getInitialCommit(), GUIDE),
@@ -573,8 +552,7 @@ final class TestGitConnectorQueries
     {
         assertThat(query("SELECT commit_id, old_commit_id, path_name, old_path_name, change_type, added_lines, deleted_lines FROM diff_stats WHERE commit_id = '%s'".formatted(
                 id(repository.getUpdateCommit()))))
-                .skippingTypesCheck()
-                .matches("VALUES ('%s', '%s', 'README.md', 'README.md', 'modified', 3, 0)".formatted(
+                .matches("VALUES (VARCHAR '%s', VARCHAR '%s', VARCHAR 'README.md', VARCHAR 'README.md', VARCHAR 'modified', 3, 0)".formatted(
                         id(repository.getUpdateCommit()),
                         id(repository.getInitialCommit())));
     }
@@ -585,8 +563,7 @@ final class TestGitConnectorQueries
     {
         assertThat(query("SELECT d.path_name, o.object_id FROM diff_stats d JOIN objects o ON d.object_id = o.object_id WHERE d.commit_id = '%s'".formatted(
                 id(repository.getUpdateCommit()))))
-                .skippingTypesCheck()
-                .matches("VALUES ('README.md', '%s')".formatted(blobId(repository.getUpdateCommit(), README)));
+                .matches("VALUES (VARCHAR 'README.md', VARCHAR '%s')".formatted(blobId(repository.getUpdateCommit(), README)));
     }
 
     @Test
@@ -594,14 +571,13 @@ final class TestGitConnectorQueries
     {
         assertThat(query("SELECT old_commit_id, path_name, change_type, added_lines, deleted_lines FROM diff_stats WHERE commit_id = '%s'".formatted(
                 id(repository.getInitialCommit()))))
-                .skippingTypesCheck()
                 .matches(
                         """
                         VALUES
-                            (NULL, 'README.md', 'added', 1, 0),
-                            (NULL, 'docs/guide.md', 'added', 3, 0),
-                            (NULL, 'old-name.txt', 'added', 3, 0),
-                            (NULL, 'to-delete.txt', 'added', 1, 0)
+                            (CAST(NULL AS varchar), VARCHAR 'README.md', VARCHAR 'added', 1, 0),
+                            (CAST(NULL AS varchar), VARCHAR 'docs/guide.md', VARCHAR 'added', 3, 0),
+                            (CAST(NULL AS varchar), VARCHAR 'old-name.txt', VARCHAR 'added', 3, 0),
+                            (CAST(NULL AS varchar), VARCHAR 'to-delete.txt', VARCHAR 'added', 1, 0)
                         """);
     }
 
@@ -610,8 +586,7 @@ final class TestGitConnectorQueries
     {
         assertThat(query("SELECT old_commit_id, path_name, change_type, added_lines, deleted_lines FROM diff_stats WHERE commit_id = '%s'".formatted(
                 id(repository.getMergeCommit()))))
-                .skippingTypesCheck()
-                .matches("VALUES ('%s', 'feature.txt', 'added', 1, 0)".formatted(id(repository.getDeleteCommit())));
+                .matches("VALUES (VARCHAR '%s', VARCHAR 'feature.txt', VARCHAR 'added', 1, 0)".formatted(id(repository.getDeleteCommit())));
     }
 
     @Test
@@ -619,12 +594,11 @@ final class TestGitConnectorQueries
     {
         assertThat(query("SELECT old_commit_id, path_name, change_type FROM diff_stats WHERE commit_id = '%s'".formatted(
                 id(repository.getRenameCommit()))))
-                .skippingTypesCheck()
                 .matches(
                         """
                         VALUES
-                            ('%1$s', 'new-name.txt', 'renamed'),
-                            ('%1$s', 'image.bin', 'added')
+                            (VARCHAR '%1$s', VARCHAR 'new-name.txt', VARCHAR 'renamed'),
+                            (VARCHAR '%1$s', VARCHAR 'image.bin', VARCHAR 'added')
                         """.formatted(id(repository.getUpdateCommit())));
     }
 
@@ -634,16 +608,14 @@ final class TestGitConnectorQueries
     {
         assertThat(query("SELECT object_id, path_name, old_path_name, change_type FROM diff_stats WHERE commit_id = '%s'".formatted(
                 id(repository.getFeatureCommit()))))
-                .skippingTypesCheck()
-                .matches("VALUES ('%s', 'feature.txt', NULL, 'added')".formatted(blobId(repository.getFeatureCommit(), FEATURE_FILE)));
+                .matches("VALUES (VARCHAR '%s', VARCHAR 'feature.txt', CAST(NULL AS varchar), VARCHAR 'added')".formatted(blobId(repository.getFeatureCommit(), FEATURE_FILE)));
     }
 
     @Test
     void testDiffStatsBinaryFile()
     {
         assertThat(query("SELECT change_type, added_lines, deleted_lines FROM diff_stats WHERE path_name = 'image.bin'"))
-                .skippingTypesCheck()
-                .matches("VALUES ('added', CAST(NULL AS integer), CAST(NULL AS integer))");
+                .matches("VALUES (VARCHAR 'added', CAST(NULL AS integer), CAST(NULL AS integer))");
     }
 
     @Test
@@ -652,21 +624,19 @@ final class TestGitConnectorQueries
     {
         assertThat(query("SELECT object_id, old_object_id, path_name, old_path_name, change_type FROM diff_stats WHERE commit_id = '%s'".formatted(
                 id(repository.getDeleteCommit()))))
-                .skippingTypesCheck()
-                .matches("VALUES (NULL, '%s', NULL, 'to-delete.txt', 'deleted')".formatted(blobId(repository.getInitialCommit(), DELETED)));
+                .matches("VALUES (CAST(NULL AS varchar), VARCHAR '%s', CAST(NULL AS varchar), VARCHAR 'to-delete.txt', VARCHAR 'deleted')".formatted(blobId(repository.getInitialCommit(), DELETED)));
     }
 
     @Test
     void testIdents()
     {
         assertThat(query("SELECT email, name, extra_emails, extra_names FROM idents"))
-                .skippingTypesCheck()
                 .matches(
                         """
                         VALUES
-                            ('alice@example.com', 'Alice', CAST(ARRAY[] AS array(varchar)), ARRAY['Alice Example', 'alice']),
-                            ('bob@example.com', 'Bob Builder', CAST(ARRAY[] AS array(varchar)), CAST(ARRAY[] AS array(varchar))),
-                            ('carol@example.com', 'Carol', CAST(ARRAY[] AS array(varchar)), CAST(ARRAY[] AS array(varchar)))
+                            (VARCHAR 'alice@example.com', VARCHAR 'Alice', CAST(ARRAY[] AS array(varchar)), ARRAY[VARCHAR 'Alice Example', VARCHAR 'alice']),
+                            (VARCHAR 'bob@example.com', VARCHAR 'Bob Builder', CAST(ARRAY[] AS array(varchar)), CAST(ARRAY[] AS array(varchar))),
+                            (VARCHAR 'carol@example.com', VARCHAR 'Carol', CAST(ARRAY[] AS array(varchar)), CAST(ARRAY[] AS array(varchar)))
                         """);
     }
 
@@ -674,11 +644,9 @@ final class TestGitConnectorQueries
     void testCommitStatsSimilarityOfRenamesOnly()
     {
         assertThat(query("SELECT similarity_score, array_sort(change_types) FROM commit_stats WHERE object_id = '%s'".formatted(id(repository.getRenameCommit()))))
-                .skippingTypesCheck()
-                .matches("VALUES (DOUBLE '100', ARRAY['added', 'renamed'])");
+                .matches("VALUES (DOUBLE '100', ARRAY[VARCHAR 'added', VARCHAR 'renamed'])");
         assertThat(query("SELECT similarity_score, change_types FROM commit_stats WHERE object_id = '%s'".formatted(id(repository.getUpdateCommit()))))
-                .skippingTypesCheck()
-                .matches("VALUES (CAST(NULL AS double), ARRAY['modified'])");
+                .matches("VALUES (CAST(NULL AS double), ARRAY[VARCHAR 'modified'])");
     }
 
     @Test

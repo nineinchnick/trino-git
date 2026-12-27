@@ -64,7 +64,7 @@ public class TestGitPageSource
     public void setUp(@TempDir Path tempDir)
             throws Exception
     {
-        URI uri = TestGitClient.setupRepo(URI.create("page-source-test.invalid"));
+        URI uri = TestGitClient.setupRepo(tempDir.resolve("source"));
         GitConfig config = new GitConfig()
                 .setUrl(uri)
                 .setCacheDirectory(tempDir.resolve("cache").toFile());

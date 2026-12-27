@@ -15,11 +15,9 @@ package pl.net.was.trino.git;
 
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.api.errors.GitAPIException;
-import org.eclipse.jgit.errors.ConfigInvalidException;
 import org.eclipse.jgit.lib.PersonIdent;
 import org.eclipse.jgit.lib.Repository;
 import org.eclipse.jgit.storage.file.FileRepositoryBuilder;
-import org.eclipse.jgit.util.SystemReader;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -28,13 +26,13 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
 import java.time.Instant;
+import java.util.List;
 import java.util.Set;
 
-import static com.google.common.io.MoreFiles.deleteRecursively;
-import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static java.time.ZoneOffset.UTC;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestGitClient
 {
@@ -43,64 +41,63 @@ public class TestGitClient
     {
         GitClient client = new GitClient(new GitConfig().setUrl(URI.create("https://example.com/repo.git")), TESTING_TYPE_MANAGER);
         assertThat(client.getSchemaNames()).isEqualTo(Set.of("default"));
+        assertThat(client.getTableNames("unknown")).isEmpty();
+        assertThat(client.getTable("unknown", "commits")).isNull();
+        GitTable commits = client.getTable("default", "commits");
+        assertThatThrownBy(() -> new GitTable("commits", commits.columns(), List.of()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("columnsMetadata must match columns");
     }
 
     /**
      * Creates a repository with known contents and returns its URL, to be cloned by the connector.
      */
-    public static URI setupRepo(URI uri)
+    public static URI setupRepo(Path localPath)
             throws IOException, GitAPIException
     {
-        // make sure the global Git config is not being used
-        try {
-            SystemReader.getInstance().getUserConfig().clear();
+        GitRepositoryManager.isolateFromHostGitConfig();
+
+        try (Repository repository = FileRepositoryBuilder.create(localPath.resolve(".git").toFile())) {
+            repository.create();
+
+            // create a new file
+            Path myFile = Files.createFile(repository.getWorkTree().toPath().resolve("testfile"));
+
+            PersonIdent author = new PersonIdent("test", "test@invalid.com", Instant.ofEpochSecond(1580897313L), UTC);
+            try (Git git = new Git(repository)) {
+                git.add().addFilepattern(".").call();
+                git.commit()
+                        .setMessage("Commit all changes including additions")
+                        .setAuthor(author)
+                        .setCommitter(author)
+                        .setSign(false)
+                        .call();
+
+                Files.writeString(myFile, "Hello, world!");
+                Files.setLastModifiedTime(myFile, FileTime.fromMillis(1580897600000L));
+
+                // Stage all changed files, omitting new files, and commit with one command
+                git.commit()
+                        .setAll(true)
+                        .setMessage("Commit changes to all files")
+                        .setAuthor(author)
+                        .setCommitter(author)
+                        .setSign(false)
+                        .call();
+
+                git.tag()
+                        .setName("tag_for_testing")
+                        .setTagger(author)
+                        .setSigned(false)
+                        .call();
+
+                git.tag()
+                        .setName("unannotated_tag_for_testing")
+                        .setAnnotated(false)
+                        .setSigned(false)
+                        .call();
+            }
         }
-        catch (ConfigInvalidException e) {
-            // ignore
-        }
-
-        // ensure the repo dir exists, remove and recreate if necessary
-        Path localPath = GitRepositoryManager.getLocalPath(Path.of(System.getProperty("java.io.tmpdir"), "trino-git-sources"), uri);
-        if (Files.exists(localPath)) {
-            deleteRecursively(localPath, ALLOW_INSECURE);
-        }
-
-        Repository repository = FileRepositoryBuilder.create(localPath.resolve(".git").toFile());
-        repository.create();
-
-        // create a new file
-        Path myFile = Files.createFile(repository.getWorkTree().toPath().resolve("testfile"));
-
-        PersonIdent author = new PersonIdent("test", "test@invalid.com", Instant.ofEpochSecond(1580897313L), UTC);
-        // commit the new file
-        Git git = new Git(repository);
-        git.add().addFilepattern(".").call();
-        git.commit()
-                .setMessage("Commit all changes including additions")
-                .setAuthor(author)
-                .setCommitter(author)
-                .call();
-
-        Files.writeString(myFile, "Hello, world!");
-        Files.setLastModifiedTime(myFile, FileTime.fromMillis(1580897600000L));
-
-        // Stage all changed files, omitting new files, and commit with one command
-        git.commit()
-                .setAll(true)
-                .setMessage("Commit changes to all files")
-                .setAuthor(author)
-                .setCommitter(author)
-                .call();
-
-        git.tag()
-                .setName("tag_for_testing")
-                .setTagger(author)
-                .call();
-
-        git.tag()
-                .setName("unannotated_tag_for_testing")
-                .setAnnotated(false)
-                .call();
 
         return localPath.toUri();
     }
