@@ -31,6 +31,7 @@ import org.eclipse.jgit.attributes.AttributesNode;
 import org.eclipse.jgit.attributes.AttributesNodeProvider;
 import org.eclipse.jgit.lib.FileMode;
 import org.eclipse.jgit.lib.ObjectId;
+import org.eclipse.jgit.lib.ObjectLoader;
 import org.eclipse.jgit.lib.ObjectReader;
 import org.eclipse.jgit.lib.ObjectStream;
 import org.eclipse.jgit.lib.Ref;
@@ -39,22 +40,32 @@ import org.eclipse.jgit.revwalk.RevCommit;
 import org.eclipse.jgit.revwalk.RevWalk;
 import org.eclipse.jgit.treewalk.CanonicalTreeParser;
 import org.eclipse.jgit.treewalk.TreeWalk;
+import org.eclipse.jgit.util.RawParseUtils;
 
 import java.io.IOException;
 import java.util.ArrayDeque;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.Deque;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.Set;
 import java.util.function.Supplier;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.airlift.slice.SizeOf.estimatedSizeOf;
+import static io.airlift.slice.SizeOf.instanceSize;
+import static io.airlift.slice.SizeOf.sizeOf;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static java.nio.charset.StandardCharsets.ISO_8859_1;
 import static org.eclipse.jgit.lib.Constants.DOT_GIT_ATTRIBUTES;
 import static org.eclipse.jgit.lib.Constants.OBJ_BLOB;
 import static pl.net.was.trino.git.ColumnValues.writeInt;
@@ -69,8 +80,14 @@ public class TreesTable
         implements GitTableReader<TreesTable.TreeEntry>
 {
     private static final int MAX_CACHED_TREES = 16_384;
+    private static final long MAX_TREE_CACHE_BYTES = 16L * 1024 * 1024;
     private static final int MAX_CACHED_ATTRIBUTES = 1_024;
+    private static final long MAX_ATTRIBUTES_CACHE_BYTES = 2L * 1024 * 1024;
     private static final int MAX_CACHED_HANDLERS = 256;
+    private static final long MAX_HANDLER_CACHE_BYTES = 512L * 1024;
+    private static final long HANDLER_ESTIMATED_BYTES = 2048L;
+    private static final long MAP_ENTRY_OVERHEAD_BYTES = 64L;
+    private static final byte[] EMPTY_BYTES = new byte[0];
     private static final Supplier<Map<String, String>> EMPTY_ATTRIBUTES = Map::of;
 
     private static final AttributesNodeProvider NO_HOST_ATTRIBUTES = new AttributesNodeProvider()
@@ -142,12 +159,18 @@ public class TreesTable
         private final TreeWalk attributesTreeWalk;
         private final OptionalInt maxDepth;
         private final Optional<List<String>> pathTargets;
-        private final Map<ObjectId, ParsedTree> treeCache = createLruCache(MAX_CACHED_TREES);
-        private final Map<ObjectId, AttributesNode> attributesNodeCache = createLruCache(MAX_CACHED_ATTRIBUTES);
-        private final Map<ObjectId, CachedAttributesHandler> rootHandlerCache = createLruCache(MAX_CACHED_HANDLERS);
+        private final ByteBoundedLruCache<ObjectId, ParsedTree> treeCache =
+                new ByteBoundedLruCache<>(MAX_CACHED_TREES, MAX_TREE_CACHE_BYTES);
+        private final ByteBoundedLruCache<ObjectId, AttributesNode> attributesNodeCache =
+                new ByteBoundedLruCache<>(MAX_CACHED_ATTRIBUTES, MAX_ATTRIBUTES_CACHE_BYTES);
+        private final ByteBoundedLruCache<ObjectId, CachedAttributesHandler> rootHandlerCache =
+                new ByteBoundedLruCache<>(MAX_CACHED_HANDLERS, MAX_HANDLER_CACHE_BYTES);
         private final Deque<TreeFrame> stack = new ArrayDeque<>();
         private final Iterator<RevCommit> commits;
         private CachedAttributesHandler defaultAttributesHandler;
+        private ObjectId activeRootAttributesId;
+        private CachedAttributesHandler activeRootHandler;
+        private long activeRootHandlerBytes;
         private RevCommit commit;
         private Slice commitId;
         private ObjectId commitTreeId;
@@ -193,11 +216,49 @@ public class TreesTable
         }
 
         @Override
+        public long getRetainedSizeInBytes()
+        {
+            long total = treeCache.retainedBytes()
+                    + attributesNodeCache.retainedBytes()
+                    + rootHandlerCache.retainedBytes()
+                    + activeRootHandlerBytes;
+            Set<ObjectId> countedTrees = null;
+            Set<AttributesNode> countedAttributes = null;
+            for (TreeFrame frame : stack) {
+                total += frame.frameBytes();
+                // charge any active tree or attributes node that was too large for or evicted from the LRU caches
+                if (!treeCache.containsKey(frame.treeId())) {
+                    if (countedTrees == null) {
+                        countedTrees = new HashSet<>();
+                    }
+                    if (countedTrees.add(frame.treeId())) {
+                        total += frame.tree().retainedBytes();
+                    }
+                }
+                for (AttributesLayer layer : frame.attributesLayers()) {
+                    AttributesNode node = layer.cachedNode();
+                    if (node != null && attributesNodeCache.peek(layer.blobId()) != node) {
+                        if (countedAttributes == null) {
+                            countedAttributes = Collections.newSetFromMap(new IdentityHashMap<>());
+                        }
+                        if (countedAttributes.add(node)) {
+                            total += layer.estimatedBytes();
+                        }
+                    }
+                }
+            }
+            return total;
+        }
+
+        @Override
         protected TreeEntry computeNext()
         {
             try {
                 while (true) {
                     if (stack.isEmpty()) {
+                        activeRootAttributesId = null;
+                        activeRootHandler = null;
+                        activeRootHandlerBytes = 0;
                         if (!commits.hasNext()) {
                             return endOfData();
                         }
@@ -209,7 +270,7 @@ public class TreesTable
                         List<AttributesLayer> rootLayers = rootTree.gitAttributesBlobId().isPresent()
                                 ? List.of(new AttributesLayer(0, rootTree.gitAttributesBlobId().orElseThrow()))
                                 : List.of();
-                        stack.push(new TreeFrame(rootTree, "", 0, rootLayers));
+                        stack.push(new TreeFrame(commitTreeId, rootTree, EMPTY_BYTES, 0, rootLayers));
                         continue;
                     }
 
@@ -220,20 +281,22 @@ public class TreesTable
                     }
 
                     ParsedTreeEntry entry = frame.next();
-                    String path = frame.pathPrefix().isEmpty() ? entry.name() : frame.pathPrefix() + entry.name();
+                    byte[] fullPathBytes = concatPath(frame.pathPrefixBytes(), entry.nameBytes());
+                    // decode the complete raw path with JGit's fallback semantics so mixed UTF-8/non-UTF-8 paths match TreeWalk
+                    String path = frame.pathPrefixBytes().length == 0 ? entry.name() : RawParseUtils.decode(fullPathBytes);
                     boolean isSubtree = entry.fileMode() == FileMode.TREE;
-                    if (!matchesTargets(path, isSubtree)) {
+                    if (!matchesTargets(path, fullPathBytes, isSubtree)) {
                         continue;
                     }
 
                     List<AttributesLayer> currentLayers = frame.attributesLayers();
                     if (isSubtree && (maxDepth.isEmpty() || frame.depth() < maxDepth.orElseThrow())) {
                         ParsedTree childTree = loadTree(entry.objectId());
-                        String childPrefix = path + "/";
+                        byte[] childPrefixBytes = appendSlash(fullPathBytes);
                         List<AttributesLayer> childLayers = childTree.gitAttributesBlobId().isPresent()
-                                ? appendLayer(currentLayers, new AttributesLayer(childPrefix.length(), childTree.gitAttributesBlobId().orElseThrow()))
+                                ? appendLayer(currentLayers, new AttributesLayer(frame.depth() + 1, childTree.gitAttributesBlobId().orElseThrow()))
                                 : currentLayers;
-                        stack.push(new TreeFrame(childTree, childPrefix, frame.depth() + 1, childLayers));
+                        stack.push(new TreeFrame(entry.objectId(), childTree, childPrefixBytes, frame.depth() + 1, childLayers));
                     }
 
                     Supplier<Map<String, String>> attributes;
@@ -273,19 +336,32 @@ public class TreesTable
             CanonicalTreeParser parser = new CanonicalTreeParser(null, objectReader, treeId);
             ImmutableList.Builder<ParsedTreeEntry> entries = ImmutableList.builder();
             Optional<ObjectId> gitAttributesBlobId = Optional.empty();
+            long retainedBytes = ParsedTree.BASE_SIZE;
             while (!parser.eof()) {
                 FileMode fileMode = parser.getEntryFileMode();
                 int rawMode = parser.getEntryRawMode();
                 ObjectId entryId = parser.getEntryObjectId();
-                String name = parser.getEntryPathString();
-                if (name.equals(DOT_GIT_ATTRIBUTES) && (rawMode & FileMode.TYPE_MASK) == FileMode.TYPE_FILE) {
+                byte[] nameBytes = Arrays.copyOfRange(parser.getEntryPathBuffer(), 0, parser.getEntryPathLength());
+                String name = RawParseUtils.decode(nameBytes);
+                // match JGit CanonicalTreeParser.findAttributes(), which reads regular, executable, and symlink .gitattributes blobs
+                if (name.equals(DOT_GIT_ATTRIBUTES)
+                        && (fileMode == FileMode.REGULAR_FILE || fileMode == FileMode.EXECUTABLE_FILE || fileMode == FileMode.SYMLINK)) {
                     gitAttributesBlobId = Optional.of(entryId);
                 }
-                entries.add(new ParsedTreeEntry(fileMode, rawMode, entryId, utf8Slice(entryId.getName()), name, utf8Slice(name)));
+                Slice objectIdSlice = utf8Slice(entryId.getName());
+                Slice nameSlice = utf8Slice(name);
+                entries.add(new ParsedTreeEntry(fileMode, rawMode, entryId, objectIdSlice, name, nameSlice, nameBytes));
+                retainedBytes += ParsedTreeEntry.BASE_SIZE
+                        + objectIdSlice.getRetainedSize()
+                        + nameSlice.getRetainedSize()
+                        + estimatedSizeOf(name)
+                        + sizeOf(nameBytes);
                 parser.next();
             }
-            ParsedTree parsed = new ParsedTree(entries.build(), gitAttributesBlobId);
-            treeCache.put(treeId, parsed);
+            ParsedTree parsed = new ParsedTree(entries.build(), gitAttributesBlobId, retainedBytes);
+            if (retainedBytes <= MAX_TREE_CACHE_BYTES) {
+                treeCache.put(treeId, parsed, retainedBytes);
+            }
             return parsed;
         }
 
@@ -306,7 +382,7 @@ public class TreesTable
                         case SET -> "true";
                         case UNSET -> "false";
                         case CUSTOM -> attribute.getValue();
-                        // unspecified attributes are not returned by getAll()
+                        // unspecified attributes are removed after all layers merge
                         case UNSPECIFIED -> throw new IllegalStateException("Unexpected unspecified attribute " + attribute.getKey());
                     });
                 }
@@ -331,32 +407,66 @@ public class TreesTable
             if (cached != null) {
                 return cached;
             }
-            CanonicalTreeParser rootParser = new CanonicalTreeParser(null, objectReader, rootTreeId);
-            CachedAttributesHandler handler = new CachedAttributesHandler(attributesTreeWalk, () -> rootParser);
-            rootHandlerCache.put(attrId, handler);
+            if (attrId.equals(activeRootAttributesId) && activeRootHandler != null) {
+                return activeRootHandler;
+            }
+            long estimatedBytes = Math.max(HANDLER_ESTIMATED_BYTES, objectReader.getObjectSize(attrId, OBJ_BLOB) * 2L);
+            // release the CanonicalTreeParser immediately after AttributesHandler reads root [attr] macros in its constructor
+            CanonicalTreeParser[] holder = {new CanonicalTreeParser(null, objectReader, rootTreeId)};
+            CachedAttributesHandler handler = new CachedAttributesHandler(attributesTreeWalk, () -> {
+                CanonicalTreeParser parser = holder[0];
+                holder[0] = null;
+                return parser;
+            });
+            if (estimatedBytes <= MAX_HANDLER_CACHE_BYTES) {
+                rootHandlerCache.put(attrId, handler, estimatedBytes);
+            }
+            else {
+                activeRootAttributesId = attrId;
+                activeRootHandler = handler;
+                activeRootHandlerBytes = estimatedBytes;
+            }
             return handler;
         }
 
-        private AttributesNode loadAttributesNode(ObjectId blobId)
+        private AttributesNode loadAttributesNode(AttributesLayer layer)
                 throws IOException
         {
+            AttributesNode active = layer.cachedNode();
+            if (active != null) {
+                return active;
+            }
+            ObjectId blobId = layer.blobId();
             AttributesNode cached = attributesNodeCache.get(blobId);
             if (cached != null) {
+                layer.setCachedNode(cached, attributesNodeCache.retainedBytesOf(blobId));
                 return cached;
             }
+            ObjectLoader loader = objectReader.open(blobId, OBJ_BLOB);
             AttributesNode node = new AttributesNode();
-            try (ObjectStream stream = objectReader.open(blobId, OBJ_BLOB).openStream()) {
+            try (ObjectStream stream = loader.openStream()) {
                 node.parse(stream);
             }
-            attributesNodeCache.put(blobId, node);
+            long estimatedBytes = estimateAttributesNodeBytes(node, loader.getSize());
+            if (estimatedBytes <= MAX_ATTRIBUTES_CACHE_BYTES) {
+                attributesNodeCache.put(blobId, node, estimatedBytes);
+            }
+            // retain on the active directory layer so oversized or evicted .gitattributes files are parsed once per directory and accounted in memory
+            layer.setCachedNode(node, estimatedBytes);
             return node;
         }
 
-        private boolean matchesTargets(String path, boolean isSubtree)
+        private static long estimateAttributesNodeBytes(AttributesNode node, long blobSize)
+        {
+            return Math.max(256L, Math.max(blobSize * 2L, node.getRules().size() * 128L));
+        }
+
+        private boolean matchesTargets(String path, byte[] fullPathBytes, boolean isSubtree)
         {
             if (pathTargets.isEmpty()) {
                 return true;
             }
+            String fallbackPath = null;
             for (String target : pathTargets.orElseThrow()) {
                 if (path.equals(target) || isPathDescendant(path, target)) {
                     return true;
@@ -364,8 +474,45 @@ public class TreesTable
                 if (isSubtree && isPathDescendant(target, path)) {
                     return true;
                 }
+                // a valid UTF-8 directory with non-ASCII bytes can decode as ISO-8859-1 when concatenated with an invalid-UTF-8 child
+                if (isSubtree && hasNonAscii(fullPathBytes)) {
+                    if (fallbackPath == null) {
+                        fallbackPath = new String(fullPathBytes, ISO_8859_1);
+                    }
+                    if (fallbackPath.equals(target) || isPathDescendant(fallbackPath, target) || isPathDescendant(target, fallbackPath)) {
+                        return true;
+                    }
+                }
             }
             return false;
+        }
+
+        private static boolean hasNonAscii(byte[] bytes)
+        {
+            for (byte value : bytes) {
+                if (value < 0) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static byte[] concatPath(byte[] prefix, byte[] name)
+        {
+            if (prefix.length == 0) {
+                return name;
+            }
+            byte[] combined = new byte[prefix.length + name.length];
+            System.arraycopy(prefix, 0, combined, 0, prefix.length);
+            System.arraycopy(name, 0, combined, prefix.length, name.length);
+            return combined;
+        }
+
+        private static byte[] appendSlash(byte[] path)
+        {
+            byte[] withSlash = Arrays.copyOf(path, path.length + 1);
+            withSlash[path.length] = '/';
+            return withSlash;
         }
 
         private static boolean isPathDescendant(String path, String ancestor)
@@ -383,18 +530,6 @@ public class TreesTable
                     .build();
         }
 
-        private static <K, V> Map<K, V> createLruCache(int maxEntries)
-        {
-            return new LinkedHashMap<>(Math.min(256, maxEntries), 0.75f, true)
-            {
-                @Override
-                protected boolean removeEldestEntry(Map.Entry<K, V> eldest)
-                {
-                    return size() > maxEntries;
-                }
-            };
-        }
-
         private static List<String> getValidPaths(List<String> paths)
         {
             // paths that are empty, or start or end with a slash, can't match any file
@@ -406,39 +541,235 @@ public class TreesTable
         @Override
         public void close()
         {
+            stack.clear();
+            activeRootAttributesId = null;
+            activeRootHandler = null;
+            activeRootHandlerBytes = 0;
+            treeCache.clear();
+            attributesNodeCache.clear();
+            rootHandlerCache.clear();
             attributesTreeWalk.close();
             objectReader.close();
             revWalk.close();
         }
     }
 
-    private record ParsedTree(List<ParsedTreeEntry> entries, Optional<ObjectId> gitAttributesBlobId) {}
+    private static final class ByteBoundedLruCache<K, V>
+    {
+        private final int maxEntries;
+        private final long maxBytes;
+        private final Map<K, WeightedValue<V>> entries;
+        private long retainedBytes;
 
-    private record ParsedTreeEntry(FileMode fileMode, int rawMode, ObjectId objectId, Slice objectIdSlice, String name, Slice nameSlice) {}
+        private ByteBoundedLruCache(int maxEntries, long maxBytes)
+        {
+            this.maxEntries = maxEntries;
+            this.maxBytes = maxBytes;
+            this.entries = new LinkedHashMap<>(Math.min(256, maxEntries), 0.75f, true);
+        }
 
-    private record AttributesLayer(int prefixLength, ObjectId blobId) {}
+        boolean containsKey(K key)
+        {
+            return entries.containsKey(key);
+        }
+
+        V peek(K key)
+        {
+            WeightedValue<V> value = entries.get(key);
+            return value != null ? value.value() : null;
+        }
+
+        long retainedBytesOf(K key)
+        {
+            WeightedValue<V> value = entries.get(key);
+            return value != null ? value.bytes() : 0L;
+        }
+
+        V get(K key)
+        {
+            WeightedValue<V> value = entries.get(key);
+            return value != null ? value.value() : null;
+        }
+
+        void put(K key, V value, long bytes)
+        {
+            long chargedBytes = bytes + MAP_ENTRY_OVERHEAD_BYTES;
+            WeightedValue<V> previous = entries.put(key, new WeightedValue<>(value, chargedBytes));
+            if (previous != null) {
+                retainedBytes -= previous.bytes();
+            }
+            retainedBytes += chargedBytes;
+            Iterator<Map.Entry<K, WeightedValue<V>>> iterator = entries.entrySet().iterator();
+            while ((entries.size() > maxEntries || retainedBytes > maxBytes) && iterator.hasNext()) {
+                Map.Entry<K, WeightedValue<V>> eldest = iterator.next();
+                retainedBytes -= eldest.getValue().bytes();
+                iterator.remove();
+            }
+        }
+
+        long retainedBytes()
+        {
+            return retainedBytes;
+        }
+
+        void clear()
+        {
+            entries.clear();
+            retainedBytes = 0;
+        }
+
+        private record WeightedValue<V>(V value, long bytes) {}
+    }
+
+    private record ParsedTree(List<ParsedTreeEntry> entries, Optional<ObjectId> gitAttributesBlobId, long retainedBytes)
+    {
+        private static final int BASE_SIZE = instanceSize(ParsedTree.class) + 64;
+    }
+
+    private static final class ParsedTreeEntry
+    {
+        // include ObjectId (32B) and ImmutableList slot overhead alongside the entry fields
+        private static final int BASE_SIZE = instanceSize(ParsedTreeEntry.class) + 48;
+
+        private final FileMode fileMode;
+        private final int rawMode;
+        private final ObjectId objectId;
+        private final Slice objectIdSlice;
+        private final String name;
+        private final Slice nameSlice;
+        private final byte[] nameBytes;
+
+        private ParsedTreeEntry(
+                FileMode fileMode,
+                int rawMode,
+                ObjectId objectId,
+                Slice objectIdSlice,
+                String name,
+                Slice nameSlice,
+                byte[] nameBytes)
+        {
+            this.fileMode = fileMode;
+            this.rawMode = rawMode;
+            this.objectId = objectId;
+            this.objectIdSlice = objectIdSlice;
+            this.name = name;
+            this.nameSlice = nameSlice;
+            this.nameBytes = nameBytes;
+        }
+
+        private FileMode fileMode()
+        {
+            return fileMode;
+        }
+
+        private int rawMode()
+        {
+            return rawMode;
+        }
+
+        private ObjectId objectId()
+        {
+            return objectId;
+        }
+
+        private Slice objectIdSlice()
+        {
+            return objectIdSlice;
+        }
+
+        private String name()
+        {
+            return name;
+        }
+
+        private Slice nameSlice()
+        {
+            return nameSlice;
+        }
+
+        private byte[] nameBytes()
+        {
+            return nameBytes;
+        }
+    }
+
+    private static final class AttributesLayer
+    {
+        private final int directoryDepth;
+        private final ObjectId blobId;
+        private AttributesNode cachedNode;
+        private long estimatedBytes;
+
+        private AttributesLayer(int directoryDepth, ObjectId blobId)
+        {
+            this.directoryDepth = directoryDepth;
+            this.blobId = blobId;
+        }
+
+        private int directoryDepth()
+        {
+            return directoryDepth;
+        }
+
+        private ObjectId blobId()
+        {
+            return blobId;
+        }
+
+        private AttributesNode cachedNode()
+        {
+            return cachedNode;
+        }
+
+        private long estimatedBytes()
+        {
+            return estimatedBytes;
+        }
+
+        private void setCachedNode(AttributesNode cachedNode, long estimatedBytes)
+        {
+            this.cachedNode = cachedNode;
+            this.estimatedBytes = estimatedBytes;
+        }
+    }
 
     @FunctionalInterface
     private interface AttributesLoader
     {
-        AttributesNode load(ObjectId blobId)
+        AttributesNode load(AttributesLayer layer)
                 throws IOException;
     }
 
     private static final class TreeFrame
     {
+        private static final int BASE_SIZE = instanceSize(TreeFrame.class);
+
+        private final ObjectId treeId;
         private final ParsedTree tree;
-        private final String pathPrefix;
+        private final byte[] pathPrefixBytes;
         private final int depth;
         private final List<AttributesLayer> attributesLayers;
+        private final long frameBytes;
         private int index;
 
-        private TreeFrame(ParsedTree tree, String pathPrefix, int depth, List<AttributesLayer> attributesLayers)
+        private TreeFrame(ObjectId treeId, ParsedTree tree, byte[] pathPrefixBytes, int depth, List<AttributesLayer> attributesLayers)
         {
+            this.treeId = treeId;
             this.tree = tree;
-            this.pathPrefix = pathPrefix;
+            this.pathPrefixBytes = pathPrefixBytes;
             this.depth = depth;
             this.attributesLayers = attributesLayers;
+            this.frameBytes = BASE_SIZE + sizeOf(pathPrefixBytes);
+        }
+
+        private ObjectId treeId()
+        {
+            return treeId;
+        }
+
+        private ParsedTree tree()
+        {
+            return tree;
         }
 
         private boolean hasNext()
@@ -451,9 +782,9 @@ public class TreesTable
             return tree.entries().get(index++);
         }
 
-        private String pathPrefix()
+        private byte[] pathPrefixBytes()
         {
-            return pathPrefix;
+            return pathPrefixBytes;
         }
 
         private int depth()
@@ -464,6 +795,11 @@ public class TreesTable
         private List<AttributesLayer> attributesLayers()
         {
             return attributesLayers;
+        }
+
+        private long frameBytes()
+        {
+            return frameBytes;
         }
     }
 
@@ -482,10 +818,32 @@ public class TreesTable
             Attributes attributes = new Attributes();
             for (int i = layers.size() - 1; i >= 0; i--) {
                 AttributesLayer layer = layers.get(i);
-                String relativePath = layer.prefixLength() == 0 ? fullPath : fullPath.substring(layer.prefixLength());
-                mergeAttributes(loader.load(layer.blobId()), relativePath, isDirectory, attributes);
+                String relativePath = relativePathForDepth(fullPath, layer.directoryDepth());
+                mergeAttributes(loader.load(layer), relativePath, isDirectory, attributes);
+            }
+            // match JGit AttributesHandler.getAttributes(): keep UNSPECIFIED during merging to override parent rules,
+            // then remove remaining UNSPECIFIED entries before returning
+            for (Attribute attribute : List.copyOf(attributes.getAll())) {
+                if (attribute.getState() == Attribute.State.UNSPECIFIED) {
+                    attributes.remove(attribute.getKey());
+                }
             }
             return attributes;
+        }
+
+        private static String relativePathForDepth(String fullPath, int directoryDepth)
+        {
+            if (directoryDepth == 0) {
+                return fullPath;
+            }
+            int slashIndex = -1;
+            for (int i = 0; i < directoryDepth; i++) {
+                slashIndex = fullPath.indexOf('/', slashIndex + 1);
+                if (slashIndex < 0) {
+                    return fullPath;
+                }
+            }
+            return fullPath.substring(slashIndex + 1);
         }
     }
 }

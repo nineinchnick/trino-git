@@ -25,6 +25,7 @@ import io.trino.spi.connector.ConnectorTableCredentials;
 import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.connector.DynamicFilter;
+import io.trino.spi.connector.EmptyPageSource;
 import io.trino.spi.connector.MemoryContext;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.lib.Ref;
@@ -58,6 +59,9 @@ public class GitPageSourceProvider
             DynamicFilter dynamicFilter,
             MemoryContext memoryContext)
     {
+        if (dynamicFilter.getCurrentPredicate().isNone()) {
+            return new EmptyPageSource();
+        }
         GitSplit gitSplit = (GitSplit) split;
         GitTableHandle gitTableHandle = (GitTableHandle) table;
 

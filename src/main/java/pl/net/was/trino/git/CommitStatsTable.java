@@ -115,7 +115,7 @@ public class CommitStatsTable
         private final RevWalk revWalk;
         private final ObjectReader reader;
         private final DiffFormatter formatter;
-        private final DiffLineCounter lineCounter = new DiffLineCounter();
+        private final DiffLineCounter lineCounter;
         private final Iterator<RevCommit> commits;
         private final ScanFilter filter;
         private RevCommit previous;
@@ -123,7 +123,10 @@ public class CommitStatsTable
         private CommitStatsIterator(Repository repository, List<Ref> refs, ScanFilter filter)
         {
             this.filter = filter;
+            this.lineCounter = new DiffLineCounter(repository.getConfig());
             revWalk = new RevWalk(repository);
+            // keep retainBody=false so parsing unselected parents for diff trees never retains their commit bodies
+            revWalk.setRetainBody(false);
             reader = repository.newObjectReader();
             formatter = new DiffFormatter(NullOutputStream.INSTANCE);
             try {
@@ -147,6 +150,12 @@ public class CommitStatsTable
             }
             while (commits.hasNext()) {
                 RevCommit commit = commits.next();
+                try {
+                    revWalk.parseBody(commit);
+                }
+                catch (IOException e) {
+                    throw new TrinoException(GIT_READ_ERROR, "Failed to read commit " + commit.getName(), e);
+                }
                 Supplier<PersonIdent> committer = Suppliers.memoize(commit::getCommitterIdent);
                 if (filter.hasCommitTimeBounds() && !filter.matchesCommitTime(committer.get().getWhenAsInstant().getEpochSecond())) {
                     commit.disposeBody();

@@ -19,6 +19,7 @@ import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.predicate.TupleDomain;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.api.MergeResult;
+import org.eclipse.jgit.diff.RawText;
 import org.eclipse.jgit.lib.PersonIdent;
 import org.eclipse.jgit.revwalk.RevCommit;
 import org.junit.jupiter.api.AfterAll;
@@ -32,6 +33,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -223,6 +225,79 @@ public class TestGitDiffStats
                     MemoryContext.NO_LIMIT);
             assertThat(readRows(modifyOnly, columns)).containsExactly(
                     List.of(changeCommit.getName(), "large.txt", "modified", 1L, 0L));
+        }
+    }
+
+    @Test
+    public void testLateBinaryMarkersLoneCrAndFileTypeTransition(@TempDir Path tempDir)
+            throws Exception
+    {
+        try (Git git = Git.init().setDirectory(tempDir.toFile()).setInitialBranch("main").call()) {
+            // NUL byte after the first 8 KB buffer
+            byte[] lateNul = new byte[9000];
+            Arrays.fill(lateNul, (byte) 'a');
+            lateNul[8999] = 0;
+            Files.write(tempDir.resolve("late_nul.bin"), lateNul);
+
+            // lone CR at EOF
+            Files.write(tempDir.resolve("eof_cr.bin"), new byte[] {'a', 'b', '\r'});
+
+            // CR at buffer boundary followed by LF (valid CRLF text) vs followed by 'x' (binary)
+            int bufSize = RawText.getBufferSize();
+            byte[] boundaryCrlf = new byte[bufSize + 1];
+            Arrays.fill(boundaryCrlf, (byte) 'a');
+            boundaryCrlf[bufSize - 1] = '\r';
+            boundaryCrlf[bufSize] = '\n';
+            Files.write(tempDir.resolve("boundary_crlf.txt"), boundaryCrlf);
+
+            byte[] boundaryLoneCr = new byte[bufSize + 1];
+            Arrays.fill(boundaryLoneCr, (byte) 'a');
+            boundaryLoneCr[bufSize - 1] = '\r';
+            boundaryLoneCr[bufSize] = 'x';
+            Files.write(tempDir.resolve("boundary_cr.bin"), boundaryLoneCr);
+
+            // file that will turn into a symlink with the same blob content
+            Files.writeString(tempDir.resolve("morph"), "target.txt");
+            git.add().addFilepattern(".").call();
+            RevCommit addCommit = git.commit().setMessage("add").setAuthor(ident(1)).setCommitter(ident(1)).setSign(false).call();
+
+            Files.delete(tempDir.resolve("morph"));
+            Files.createSymbolicLink(tempDir.resolve("morph"), Path.of("target.txt"));
+            git.add().addFilepattern("morph").call();
+            RevCommit morphCommit = git.commit().setMessage("morph").setAuthor(ident(2)).setCommitter(ident(2)).setSign(false).call();
+
+            List<GitColumnHandle> columns = List.of(
+                    new GitColumnHandle("commit_id", VARCHAR, 0),
+                    new GitColumnHandle("path_name", VARCHAR, 1),
+                    new GitColumnHandle("change_type", VARCHAR, 2),
+                    new GitColumnHandle("added_lines", INTEGER, 3),
+                    new GitColumnHandle("deleted_lines", INTEGER, 4));
+            ConnectorPageSource addSource = new DiffStatsTable().createPageSource(
+                    columns,
+                    git,
+                    git.getRepository().getRefDatabase().getRefs(),
+                    ScanFilter.builder().setIds(Optional.of(List.of(addCommit.getName()))).build(),
+                    emptyDynamicFilter(),
+                    MemoryContext.NO_LIMIT);
+            assertThat(readRows(addSource, columns)).containsExactlyInAnyOrder(
+                    rowWithNullLines(addCommit.getName(), "late_nul.bin", "added"),
+                    rowWithNullLines(addCommit.getName(), "eof_cr.bin", "added"),
+                    rowWithNullLines(addCommit.getName(), "boundary_cr.bin", "added"),
+                    List.of(addCommit.getName(), "boundary_crlf.txt", "added", 1L, 0L),
+                    List.of(addCommit.getName(), "morph", "added", 1L, 0L));
+
+            // regular file -> symlink is split into DELETE + ADD by RenameDetector, so change_type = 'modified' must return empty
+            ConnectorPageSource morphModified = new DiffStatsTable().createPageSource(
+                    columns,
+                    git,
+                    git.getRepository().getRefDatabase().getRefs(),
+                    ScanFilter.builder()
+                            .setIds(Optional.of(List.of(morphCommit.getName())))
+                            .setChangeTypes(Optional.of(Set.of("modified")))
+                            .build(),
+                    emptyDynamicFilter(),
+                    MemoryContext.NO_LIMIT);
+            assertThat(readRows(morphModified, columns)).isEmpty();
         }
     }
 

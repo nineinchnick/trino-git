@@ -14,16 +14,16 @@
 package pl.net.was.trino.git;
 
 import org.eclipse.jgit.diff.DiffAlgorithm;
+import org.eclipse.jgit.diff.DiffAlgorithm.SupportedAlgorithm;
 import org.eclipse.jgit.diff.DiffEntry;
 import org.eclipse.jgit.diff.DiffFormatter;
 import org.eclipse.jgit.diff.Edit;
 import org.eclipse.jgit.diff.EditList;
-import org.eclipse.jgit.diff.HistogramDiff;
 import org.eclipse.jgit.diff.RawText;
 import org.eclipse.jgit.diff.RawTextComparator;
 import org.eclipse.jgit.errors.BinaryBlobException;
-import org.eclipse.jgit.errors.LargeObjectException;
 import org.eclipse.jgit.lib.AbbreviatedObjectId;
+import org.eclipse.jgit.lib.Config;
 import org.eclipse.jgit.lib.FileMode;
 import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.ObjectLoader;
@@ -37,14 +37,26 @@ import java.io.IOException;
 import java.util.Optional;
 import java.util.OptionalInt;
 
+import static org.eclipse.jgit.lib.ConfigConstants.CONFIG_DIFF_SECTION;
+import static org.eclipse.jgit.lib.ConfigConstants.CONFIG_KEY_ALGORITHM;
 import static org.eclipse.jgit.lib.Constants.OBJ_BLOB;
 
 final class DiffLineCounter
 {
     private static final int BINARY_FILE_THRESHOLD = PackConfig.DEFAULT_BIG_FILE_THRESHOLD;
-    private static final DiffAlgorithm DIFF_ALGORITHM = new HistogramDiff();
 
+    private final DiffAlgorithm diffAlgorithm;
     private final byte[] buffer = new byte[RawText.getBufferSize()];
+
+    DiffLineCounter(Config repositoryConfig)
+    {
+        SupportedAlgorithm algorithm = repositoryConfig.getEnum(
+                CONFIG_DIFF_SECTION,
+                null,
+                CONFIG_KEY_ALGORITHM,
+                SupportedAlgorithm.HISTOGRAM);
+        this.diffAlgorithm = DiffAlgorithm.getAlgorithm(algorithm);
+    }
 
     Optional<DiffStatsTable.LineCounts> countLines(ObjectReader reader, DiffFormatter formatter, DiffEntry entry)
             throws IOException
@@ -113,37 +125,30 @@ final class DiffLineCounter
     private Optional<DiffStatsTable.LineCounts> diffBlobs(ObjectReader reader, ObjectId oldObjectId, ObjectId newObjectId)
             throws IOException
     {
+        ObjectLoader oldLoader = reader.open(oldObjectId, OBJ_BLOB);
+        if (oldLoader.getSize() > BINARY_FILE_THRESHOLD) {
+            return Optional.empty();
+        }
+        ObjectLoader newLoader = reader.open(newObjectId, OBJ_BLOB);
+        if (newLoader.getSize() > BINARY_FILE_THRESHOLD) {
+            return Optional.empty();
+        }
         RawText oldText;
         RawText newText;
         try {
-            oldText = RawText.load(reader.open(oldObjectId, OBJ_BLOB), BINARY_FILE_THRESHOLD);
-            newText = RawText.load(reader.open(newObjectId, OBJ_BLOB), BINARY_FILE_THRESHOLD);
+            oldText = RawText.load(oldLoader, BINARY_FILE_THRESHOLD);
+            newText = RawText.load(newLoader, BINARY_FILE_THRESHOLD);
         }
-        catch (BinaryBlobException | LargeObjectException _) {
+        catch (BinaryBlobException _) {
             return Optional.empty();
         }
-        return Optional.of(sumEdits(DIFF_ALGORITHM.diff(RawTextComparator.DEFAULT, oldText, newText)));
+        return Optional.of(sumEdits(diffAlgorithm.diff(RawTextComparator.DEFAULT, oldText, newText)));
     }
 
     private boolean isBinaryBlob(ObjectReader reader, ObjectId objectId)
             throws IOException
     {
-        ObjectLoader loader = reader.open(objectId, OBJ_BLOB);
-        long size = loader.getSize();
-        if (size > BINARY_FILE_THRESHOLD) {
-            return true;
-        }
-        if (size == 0) {
-            return false;
-        }
-        if (size <= buffer.length) {
-            byte[] bytes = loader.getCachedBytes(buffer.length);
-            return RawText.isBinary(bytes, bytes.length, true);
-        }
-        try (ObjectStream stream = loader.openStream()) {
-            int filled = readFully(stream, buffer);
-            return RawText.isBinary(buffer, filled, filled < buffer.length);
-        }
+        return countBlobLines(reader, objectId).isEmpty();
     }
 
     private OptionalInt countBlobLines(ObjectReader reader, ObjectId objectId)
@@ -159,65 +164,65 @@ final class DiffLineCounter
         }
         if (size <= buffer.length) {
             byte[] bytes = loader.getCachedBytes(buffer.length);
-            if (RawText.isBinary(bytes, bytes.length, true)) {
-                return OptionalInt.empty();
-            }
-            return OptionalInt.of(countLinesInBytes(bytes, bytes.length));
+            return scanBytes(bytes, bytes.length);
         }
+        // scan the entire stream for NUL bytes and lone CRs (including across chunk boundaries and at EOF),
+        // matching JGit RawText.load() + RawText.lineMapOrBinary()
         try (ObjectStream stream = loader.openStream()) {
-            int filled = readFully(stream, buffer);
-            if (RawText.isBinary(buffer, filled, filled < buffer.length)) {
-                return OptionalInt.empty();
-            }
-            int lines = countNewlines(buffer, filled);
-            byte lastByte = buffer[filled - 1];
+            int lines = 0;
+            byte prev = 0;
+            boolean sawAny = false;
             int read;
             while ((read = stream.read(buffer)) > 0) {
-                lines += countNewlines(buffer, read);
-                lastByte = buffer[read - 1];
+                sawAny = true;
+                for (int i = 0; i < read; i++) {
+                    byte current = buffer[i];
+                    if (current == 0 || (prev == '\r' && current != '\n')) {
+                        return OptionalInt.empty();
+                    }
+                    if (current == '\n') {
+                        lines++;
+                    }
+                    prev = current;
+                }
             }
-            if (lastByte != '\n') {
+            if (!sawAny) {
+                return OptionalInt.of(0);
+            }
+            if (prev == '\r') {
+                return OptionalInt.empty();
+            }
+            if (prev != '\n') {
                 lines++;
             }
             return OptionalInt.of(lines);
         }
     }
 
-    private static int readFully(ObjectStream stream, byte[] target)
-            throws IOException
-    {
-        int offset = 0;
-        while (offset < target.length) {
-            int read = stream.read(target, offset, target.length - offset);
-            if (read < 0) {
-                break;
-            }
-            offset += read;
-        }
-        return offset;
-    }
-
-    private static int countLinesInBytes(byte[] bytes, int length)
+    private static OptionalInt scanBytes(byte[] bytes, int length)
     {
         if (length == 0) {
-            return 0;
+            return OptionalInt.of(0);
         }
-        int lines = countNewlines(bytes, length);
-        if (bytes[length - 1] != '\n') {
+        int lines = 0;
+        byte prev = 0;
+        for (int i = 0; i < length; i++) {
+            byte current = bytes[i];
+            if (current == 0 || (prev == '\r' && current != '\n')) {
+                return OptionalInt.empty();
+            }
+            if (current == '\n') {
+                lines++;
+            }
+            prev = current;
+        }
+        if (prev == '\r') {
+            return OptionalInt.empty();
+        }
+        if (prev != '\n') {
             lines++;
         }
-        return lines;
-    }
-
-    private static int countNewlines(byte[] bytes, int length)
-    {
-        int count = 0;
-        for (int i = 0; i < length; i++) {
-            if (bytes[i] == '\n') {
-                count++;
-            }
-        }
-        return count;
+        return OptionalInt.of(lines);
     }
 
     private static DiffStatsTable.LineCounts sumEdits(EditList edits)

@@ -24,6 +24,11 @@ import static java.util.Objects.requireNonNull;
 public interface RowIterator<T>
         extends Iterator<T>, AutoCloseable
 {
+    default long getRetainedSizeInBytes()
+    {
+        return 0;
+    }
+
     @Override
     void close();
 
