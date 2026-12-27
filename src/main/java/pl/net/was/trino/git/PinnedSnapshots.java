@@ -16,6 +16,9 @@ package pl.net.was.trino.git;
 import com.google.inject.Inject;
 import io.trino.spi.TrinoException;
 
+import java.util.HashSet;
+import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -34,6 +37,8 @@ public class PinnedSnapshots
     private final GitRepositoryManager repositoryManager;
     private final RefreshGenerations refreshGenerations;
     private final ConcurrentMap<GitTransactionHandle, TransactionSnapshots> snapshots = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, GitTransactionHandle> queryTransactions = new ConcurrentHashMap<>();
+    private final Set<String> scalarFunctionQueries = ConcurrentHashMap.newKeySet();
 
     @Inject
     public PinnedSnapshots(GitRepositoryManager repositoryManager, RefreshGenerations refreshGenerations)
@@ -57,11 +62,56 @@ public class PinnedSnapshots
         return transactionSnapshots.getOrCompute(repositoryKey, () -> pin(schemaName));
     }
 
+    public void bindQuery(String queryId, GitTransactionHandle transaction)
+    {
+        TransactionSnapshots transactionSnapshots = snapshots.get(transaction);
+        if (transactionSnapshots == null) {
+            return;
+        }
+        transactionSnapshots.bindQuery(queryId, transaction, queryTransactions);
+    }
+
+    public void unbindQuery(String queryId, GitTransactionHandle transaction)
+    {
+        scalarFunctionQueries.remove(queryId);
+        TransactionSnapshots transactionSnapshots = snapshots.get(transaction);
+        if (transactionSnapshots != null) {
+            transactionSnapshots.unbindQuery(queryId, transaction, queryTransactions);
+        }
+        else {
+            queryTransactions.remove(queryId, transaction);
+        }
+    }
+
+    public void markUsesScalarFunctions(String queryId)
+    {
+        scalarFunctionQueries.add(queryId);
+    }
+
+    public boolean usesScalarFunctions(String queryId)
+    {
+        return scalarFunctionQueries.contains(queryId);
+    }
+
+    public Optional<Snapshot> findForQuery(String queryId, String schemaName)
+    {
+        GitTransactionHandle transaction = queryTransactions.get(queryId);
+        if (transaction == null) {
+            return Optional.empty();
+        }
+        TransactionSnapshots transactionSnapshots = snapshots.get(transaction);
+        if (transactionSnapshots == null || transactionSnapshots.isReleased()) {
+            return Optional.empty();
+        }
+        String repositoryKey = repositoryManager.getRepositoryKey(schemaName);
+        return Optional.of(transactionSnapshots.getOrCompute(repositoryKey, () -> pin(schemaName)));
+    }
+
     public void release(GitTransactionHandle transaction)
     {
         TransactionSnapshots removed = snapshots.remove(transaction);
         if (removed != null) {
-            removed.markReleased();
+            removed.release(transaction, queryTransactions, scalarFunctionQueries);
         }
     }
 
@@ -74,7 +124,42 @@ public class PinnedSnapshots
     private static final class TransactionSnapshots
     {
         private final ConcurrentMap<String, CompletableFuture<Snapshot>> byRepository = new ConcurrentHashMap<>();
+        private final Set<String> queryIds = new HashSet<>();
         private volatile boolean released;
+
+        synchronized void bindQuery(String queryId, GitTransactionHandle transaction, ConcurrentMap<String, GitTransactionHandle> registry)
+        {
+            if (released) {
+                return;
+            }
+            queryIds.add(queryId);
+            registry.put(queryId, transaction);
+        }
+
+        synchronized void unbindQuery(String queryId, GitTransactionHandle transaction, ConcurrentMap<String, GitTransactionHandle> registry)
+        {
+            queryIds.remove(queryId);
+            registry.remove(queryId, transaction);
+        }
+
+        synchronized void release(
+                GitTransactionHandle transaction,
+                ConcurrentMap<String, GitTransactionHandle> registry,
+                Set<String> scalarFunctionQueries)
+        {
+            released = true;
+            for (String queryId : queryIds) {
+                registry.remove(queryId, transaction);
+                scalarFunctionQueries.remove(queryId);
+            }
+            queryIds.clear();
+            byRepository.clear();
+        }
+
+        boolean isReleased()
+        {
+            return released;
+        }
 
         Snapshot getOrCompute(String repositoryKey, Supplier<Snapshot> loader)
         {
@@ -104,12 +189,6 @@ public class PinnedSnapshots
                 created.completeExceptionally(t);
                 throw t;
             }
-        }
-
-        void markReleased()
-        {
-            released = true;
-            byRepository.clear();
         }
 
         private static Snapshot join(CompletableFuture<Snapshot> future)

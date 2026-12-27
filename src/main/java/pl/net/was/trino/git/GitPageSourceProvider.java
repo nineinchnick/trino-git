@@ -27,6 +27,7 @@ import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.EmptyPageSource;
 import io.trino.spi.connector.MemoryContext;
+import io.trino.spi.connector.SourcePage;
 import io.trino.spi.predicate.TupleDomain;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.errors.MissingObjectException;
@@ -35,6 +36,8 @@ import org.eclipse.jgit.lib.Ref;
 import java.io.IOException;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
+import java.util.concurrent.CompletableFuture;
 
 import static com.google.common.base.Throwables.getCausalChain;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
@@ -47,12 +50,24 @@ public class GitPageSourceProvider
 {
     private final GitRepositoryManager repositoryManager;
     private final GitClient gitClient;
+    private final Optional<GitFunctionProvider> functionProvider;
 
     @Inject
-    public GitPageSourceProvider(GitRepositoryManager repositoryManager, GitClient gitClient)
+    public GitPageSourceProvider(GitRepositoryManager repositoryManager, GitClient gitClient, GitFunctionProvider functionProvider)
+    {
+        this(repositoryManager, gitClient, Optional.of(requireNonNull(functionProvider, "functionProvider is null")));
+    }
+
+    GitPageSourceProvider(GitRepositoryManager repositoryManager, GitClient gitClient)
+    {
+        this(repositoryManager, gitClient, Optional.empty());
+    }
+
+    private GitPageSourceProvider(GitRepositoryManager repositoryManager, GitClient gitClient, Optional<GitFunctionProvider> functionProvider)
     {
         this.repositoryManager = requireNonNull(repositoryManager, "repositoryManager is null");
         this.gitClient = requireNonNull(gitClient, "gitClient is null");
+        this.functionProvider = requireNonNull(functionProvider, "functionProvider is null");
     }
 
     @Override
@@ -71,7 +86,41 @@ public class GitPageSourceProvider
         }
         GitSplit gitSplit = (GitSplit) split;
         GitTableHandle gitTableHandle = (GitTableHandle) table;
+        String schemaName = gitSplit.table().getSchemaName();
+        boolean registeredSplitSnapshot = false;
+        if (functionProvider.isPresent() && gitSplit.snapshot().refs().isPresent()) {
+            functionProvider.orElseThrow().registerSplitSnapshot(session.getQueryId(), schemaName, gitSplit.snapshot());
+            registeredSplitSnapshot = true;
+        }
 
+        try {
+            ConnectorPageSource pageSource = createPageSourceInternal(
+                    gitSplit,
+                    gitTableHandle,
+                    columns,
+                    dynamicFilter,
+                    memoryContext);
+            if (registeredSplitSnapshot) {
+                GitFunctionProvider provider = functionProvider.orElseThrow();
+                return new SplitSnapshotPageSource(pageSource, () -> provider.unregisterSplitSnapshot(session.getQueryId(), schemaName));
+            }
+            return pageSource;
+        }
+        catch (Throwable t) {
+            if (registeredSplitSnapshot) {
+                functionProvider.orElseThrow().unregisterSplitSnapshot(session.getQueryId(), schemaName);
+            }
+            throw t;
+        }
+    }
+
+    private ConnectorPageSource createPageSourceInternal(
+            GitSplit gitSplit,
+            GitTableHandle gitTableHandle,
+            List<ColumnHandle> columns,
+            DynamicFilter dynamicFilter,
+            MemoryContext memoryContext)
+    {
         ImmutableList.Builder<GitColumnHandle> handles = ImmutableList.builderWithExpectedSize(columns.size());
         for (ColumnHandle handle : columns) {
             handles.add((GitColumnHandle) handle);
@@ -140,6 +189,71 @@ public class GitPageSourceProvider
         }
         catch (IOException e) {
             throw new TrinoException(GIT_READ_ERROR, "Failed to read refs", e);
+        }
+    }
+
+    private static final class SplitSnapshotPageSource
+            implements ConnectorPageSource
+    {
+        private final ConnectorPageSource delegate;
+        private final Runnable onClose;
+        private boolean unregistered;
+
+        private SplitSnapshotPageSource(ConnectorPageSource delegate, Runnable onClose)
+        {
+            this.delegate = delegate;
+            this.onClose = onClose;
+        }
+
+        @Override
+        public long getCompletedBytes()
+        {
+            return delegate.getCompletedBytes();
+        }
+
+        @Override
+        public OptionalLong getCompletedPositions()
+        {
+            return delegate.getCompletedPositions();
+        }
+
+        @Override
+        public long getReadTimeNanos()
+        {
+            return delegate.getReadTimeNanos();
+        }
+
+        @Override
+        public boolean isFinished()
+        {
+            return delegate.isFinished();
+        }
+
+        @Override
+        public SourcePage getNextSourcePage()
+        {
+            return delegate.getNextSourcePage();
+        }
+
+        @Override
+        public CompletableFuture<?> isBlocked()
+        {
+            return delegate.isBlocked();
+        }
+
+        @Override
+        public void close()
+                throws IOException
+        {
+            try {
+                delegate.close();
+            }
+            finally {
+                if (!unregistered) {
+                    unregistered = true;
+                    onClose.run();
+                }
+            }
         }
     }
 }

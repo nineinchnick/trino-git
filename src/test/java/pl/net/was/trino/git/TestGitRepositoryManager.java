@@ -38,6 +38,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
@@ -552,6 +553,44 @@ public class TestGitRepositoryManager
         }
         finally {
             server.stop(0);
+        }
+    }
+
+    @Test
+    public void testDiskReusedCloneFetchesMissingPinnedRefAlongsideExistingRequiredCommitId(@TempDir Path tempDir)
+            throws Exception
+    {
+        Path cacheDir = tempDir.resolve("cache-pinned-reuse");
+        try (TestingGitRepository upstream = new TestingGitRepository()) {
+            GitConfig config = new GitConfig()
+                    .setUrl(upstream.getUri())
+                    .setAllowedSchemes(Set.of("file"))
+                    .setFetchInterval(Duration.valueOf("1h"))
+                    .setCacheDirectory(cacheDir.toFile());
+
+            String oldCommitId = upstream.getInitialCommit().getName();
+            // warm disk clone with initial commits, then close manager to simulate worker restart
+            GitRepositoryManager first = new GitRepositoryManager(config);
+            try {
+                first.getRepository("default", Snapshot.latest(0));
+            }
+            finally {
+                first.close();
+            }
+
+            // advance upstream so a new pinned snapshot contains a ref tip absent from the disk clone
+            RevCommit newTip = upstream.addEmptyCommit("New tip after worker restart");
+            Snapshot newerSnapshot = Snapshot.pinned(1, Map.of("refs/heads/main", newTip.getName()), Map.of("HEAD", "refs/heads/main"));
+
+            // passing both oldCommitId (already local) and newerSnapshot (contains unseen ref tip) must fetch instead of failing validation
+            GitRepositoryManager restarted = new GitRepositoryManager(config);
+            try {
+                Git repo = restarted.getRepository("default", newerSnapshot, Optional.of(List.of(oldCommitId)));
+                assertThat(repo.getRepository().getObjectDatabase().has(newTip)).isTrue();
+            }
+            finally {
+                restarted.close();
+            }
         }
     }
 

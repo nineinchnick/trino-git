@@ -85,6 +85,7 @@ public class GitSplitManager
         GitTableHandle table = (GitTableHandle) connectorTableHandle;
         GitClient.Table gitTable = GitClient.Table.fromName(table.tableName());
         RepositorySpec spec = repositoryManager.getRepositorySpec(table.schemaName());
+        boolean includePinnedRefsInSplits = pinnedSnapshots.usesScalarFunctions(session.getQueryId());
         validatePartialCloneSupport(spec, new GitRepositoryManager.RepositoryCapabilities(spec.filter(), spec.cloneDepth().isPresent()), gitTable, List.of());
         Snapshot snapshot = pinnedSnapshots.get((GitTransactionHandle) transaction, table.schemaName());
         if (spec.mode() == RepositoryMode.LOCAL_DIRECT) {
@@ -92,9 +93,9 @@ public class GitSplitManager
             validatePartialCloneSupport(spec, GitRepositoryManager.inspectRepository(repository, spec), gitTable, List.of());
         }
         if (!usesDynamicFilter(gitTable, dynamicFilterColumns)) {
-            return getSplitSource(table, snapshot, DynamicFilterSnapshot.EMPTY);
+            return getSplitSource(table, snapshot, DynamicFilterSnapshot.EMPTY, includePinnedRefsInSplits);
         }
-        return new GitDynamicFilteringSplitSource(dynamicFilterSnapshot -> getSplitSource(table, snapshot, dynamicFilterSnapshot));
+        return new GitDynamicFilteringSplitSource(dynamicFilterSnapshot -> getSplitSource(table, snapshot, dynamicFilterSnapshot, includePinnedRefsInSplits));
     }
 
     private static final Set<String> FILES_BLOB_COLUMNS = Set.of("size", "is_binary", "contents", "text", "attributes");
@@ -189,7 +190,8 @@ public class GitSplitManager
     private ConnectorSplitSource getSplitSource(
             GitTableHandle table,
             Snapshot snapshot,
-            DynamicFilterSnapshot dynamicFilterSnapshot)
+            DynamicFilterSnapshot dynamicFilterSnapshot,
+            boolean includePinnedRefsInSplits)
     {
         GitClient.Table gitTable = GitClient.Table.fromName(table.tableName());
         if (gitTable.getIdColumn().isEmpty() && gitTable.getPathColumn().isEmpty()) {
@@ -208,6 +210,7 @@ public class GitSplitManager
                 .filter(pathColumn -> hasDomainForColumn(dynamicPredicate, pathColumn))
                 .flatMap(pathColumn -> getPaths(constraint, pathColumn))
                 .filter(combined -> !Optional.of(combined).equals(staticPaths));
+        Snapshot compactSplitSnapshot = includePinnedRefsInSplits ? snapshot : Snapshot.latest(snapshot.refreshGeneration());
         if (gitTable == GitClient.Table.OBJECTS && ids.isPresent()) {
             List<String> requestedIds = ids.orElseThrow();
             if (requestedIds.isEmpty()) {
@@ -218,8 +221,7 @@ public class GitSplitManager
             if (existingIds.isEmpty()) {
                 return new FixedSplitSource(List.of());
             }
-            Snapshot objectSplitSnapshot = Snapshot.latest(snapshot.refreshGeneration());
-            return new LazySplitSource(splits(table, objectSplitSnapshot, Optional.empty(), existingIds.iterator()), () -> {});
+            return new LazySplitSource(splits(table, compactSplitSnapshot, Optional.empty(), existingIds.iterator()), () -> {});
         }
         if (gitTable == GitClient.Table.FILES) {
             Repository repository = repositoryManager.getRepository(table.schemaName(), snapshot).getRepository();
@@ -227,14 +229,12 @@ public class GitSplitManager
             if (commitId.isEmpty()) {
                 return new FixedSplitSource(List.of());
             }
-            Snapshot singleCommitSnapshot = Snapshot.latest(snapshot.refreshGeneration());
-            return new FixedSplitSource(List.of(newSplit(table, Optional.of(List.of(commitId.orElseThrow())), dynamicPaths, singleCommitSnapshot)));
+            return new FixedSplitSource(List.of(newSplit(table, Optional.of(List.of(commitId.orElseThrow())), dynamicPaths, compactSplitSnapshot)));
         }
         if (!gitTable.isSplitByCommits()) {
             return new FixedSplitSource(List.of(newSplit(table, ids, dynamicPaths, snapshot)));
         }
-        // commit-chunked splits carry explicit commit ids, so omit the full refs map to avoid duplicating it across every split
-        Snapshot commitSplitSnapshot = Snapshot.latest(snapshot.refreshGeneration());
+        // commit-chunked splits carry explicit commit ids, so omit the full refs map unless the query also calls scalar functions
         if (ids.isPresent()) {
             List<String> requestedIds = ids.orElseThrow();
             if (requestedIds.isEmpty()) {
@@ -244,7 +244,7 @@ public class GitSplitManager
             try (RevWalk revWalk = new RevWalk(repository)) {
                 revWalk.setRetainBody(false);
                 List<String> reachableIds = filterReachableCommits(revWalk, snapshot.getRefs(repository), requestedIds);
-                return new LazySplitSource(splits(table, commitSplitSnapshot, dynamicPaths, reachableIds.iterator()), () -> {});
+                return new LazySplitSource(splits(table, compactSplitSnapshot, dynamicPaths, reachableIds.iterator()), () -> {});
             }
             catch (IOException e) {
                 throw new TrinoException(GIT_READ_ERROR, "Failed to read refs", e);
@@ -262,7 +262,7 @@ public class GitSplitManager
                     && !GitMetadata.getCommitTimeBounds(table.constraint()).isBounded()) {
                 allCommitIds = limitIterator(allCommitIds, table.limit().orElseThrow());
             }
-            return new LazySplitSource(splits(table, commitSplitSnapshot, dynamicPaths, allCommitIds), revWalk::close);
+            return new LazySplitSource(splits(table, compactSplitSnapshot, dynamicPaths, allCommitIds), revWalk::close);
         }
         catch (IOException e) {
             revWalk.close();

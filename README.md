@@ -424,6 +424,26 @@ Coordinator system table reporting live status and metadata for every configured
 | `status`             | `varchar`                     | Repository status: `ready`, `not_loaded`, or `error`                               |
 | `last_error`         | `varchar`                     | Last sanitized clone, fetch, or open error message, `NULL` if none                 |
 
+# Scalar Functions
+
+## Stateless Functions
+
+Registered globally by the plugin:
+
+* `git_subject(message)` - extracts the first paragraph of a commit message joined with spaces.
+* `git_parse_trailers(message)` - parses structured `array(row(key varchar, value varchar))` trailers from a commit message footer.
+* `git_short_id(object_id[, length])` - abbreviates a 40-character hex object ID to lowercase hex (`length` 4..40, default 7).
+* `git_valid_object_id(value)` - returns `true` when `value` is a 40-character hexadecimal Git object ID.
+
+## Catalog-Scoped Functions (`git.system`)
+
+Cache repository refs, bounded reachability and ancestry indexes, and scalar results in node-level weight-bounded caches (cleaned up per query on the coordinator and expired by TTL on workers). Literal calls are evaluated on the coordinator using the transaction's pinned snapshot (preserved across explicit multi-statement transactions). Per-row calls executed on workers alongside a co-located `git` table scan inherit the coordinator-pinned snapshot from the split; worker executions that cannot establish a pinned snapshot (for example, after a remote exchange to a worker without a split for that schema, or over rows from another connector) fail with `NOT_SUPPORTED` instead of reading unpinned refs. Authorization is controlled at the catalog function level (`EXECUTE` on `git.system.*`), so multi-repository catalogs with per-repository access boundaries should restrict `EXECUTE` or isolate sensitive repositories into separate catalogs.
+
+* `git.system.is_ancestor(schema, ancestor_ref, descendant_ref)` - returns `true` if `ancestor_ref` is an ancestor of (or equal to) `descendant_ref`.
+* `git.system.merge_base(schema, ref1, ref2)` - returns the best common ancestor commit ID, or `NULL` for unrelated histories.
+* `git.system.resolve_ref(schema, revstr)` - resolves refs, reachable full/abbreviated SHAs, `~N`/`^N`, `^{type}` (including `^{object}`), and `rev:path`, returning `NULL` if unresolved. On filtered partial clones, abbreviated SHAs, non-commit/non-tag full SHAs, and paths requiring omitted trees fail with `NOT_SUPPORTED`.
+* `git.system."describe"(schema, ref)` (alias `git.system.git_describe(schema, ref)`) - describes `ref` from the nearest reachable annotated tag by commit count (`<tag>` or `<tag>-<n>-g<sha>`), or `NULL` if no annotated tag is reachable. Note: quote `"describe"` or use `git_describe` because `DESCRIBE` is a Trino SQL keyword.
+
 # Procedures
 
 * `CALL git.system.refresh()` - makes every node fetch new commits the next time it reads a repository,
@@ -433,8 +453,8 @@ Coordinator system table reporting live status and metadata for every configured
 # Limitations
 
 * Every worker clones `remote_clone` and `partial_clone` repositories into `git.cache-directory`, and keeps them there (`local_direct` opens local repositories in place without cloning; symbolic links and linked worktree `.git` pointer files are rejected in `local_direct` mode).
-* Filtered `partial_clone` repositories (including `local_direct` repositories configured with a partial clone filter or promisor remote) do not fetch omitted objects on demand. Queries against `objects`, `diff_stats`, `commit_stats`, `diffs`, `submodules`, `notes`, `trees.attributes`, `files` blob/attribute projections (`size`, `is_binary`, `contents`, `text`, `attributes`), non-blob-filtered `trees`/`files`, and `.mailmap`-dependent `idents` fail with `NOT_SUPPORTED` instead of returning incomplete results.
-* Shallow clones (`git.clone-depth` or `local_direct` repositories with shallow commits) reject `diff_stats`, `commit_stats`, `diffs`, and `files FOR TIMESTAMP AS OF` timestamps predating the shallow boundary with `NOT_SUPPORTED`. On shallow boundary commits, `commits.parent_count` is `0`, `commits.is_merge` is `false`, and `branches.ahead_of_head`/`behind_head` return `NULL` when the walk reaches a shallow boundary.
+* Filtered `partial_clone` repositories (including `local_direct` repositories configured with a partial clone filter or promisor remote) do not fetch omitted objects on demand. Queries against `objects`, `diff_stats`, `commit_stats`, `diffs`, `submodules`, `notes`, `trees.attributes`, `files` blob/attribute projections (`size`, `is_binary`, `contents`, `text`, `attributes`), non-blob-filtered `trees`/`files`, `.mailmap`-dependent `idents`, and `git.system.resolve_ref` with abbreviated SHAs, non-commit/non-tag full SHAs, or omitted trees fail with `NOT_SUPPORTED` instead of returning incomplete results.
+* Shallow clones (`git.clone-depth` or `local_direct` repositories with shallow commits) reject `diff_stats`, `commit_stats`, `diffs`, `files FOR TIMESTAMP AS OF` timestamps predating the shallow boundary, and indeterminate `is_ancestor`/`merge_base`/`describe` walks with `NOT_SUPPORTED`. On shallow boundary commits, `commits.parent_count` is `0`, `commits.is_merge` is `false`, and `branches.ahead_of_head`/`behind_head` return `NULL` when the walk reaches a shallow boundary.
 * Catalog-level credentials apply to repositories that do not select a named profile (or `"none"`) in `git.repositories-file`, and HTTP credentials are always scoped to each repository's scheme, host, and port.
 * The connector provides lightweight table and column statistics so Trino can reorder joins such as `commits JOIN trees`.
 * Queries can return data up to `git.fetch-interval` old. All tables in one query read the same commits: the coordinator
