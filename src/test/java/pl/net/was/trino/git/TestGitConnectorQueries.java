@@ -120,6 +120,7 @@ final class TestGitConnectorQueries
         try (TestingGitRepository upstream = new TestingGitRepository()) {
             getQueryRunner().createCatalog("git_reachability", "git", ImmutableMap.of(
                     "git.url", upstream.getUri().toString(),
+                    "git.allowed-schemes", "file",
                     "git.cache-directory", cacheDirectory.toString(),
                     "git.fetch-interval", "1h"));
             String orphanId = id(upstream.getOrphanCommit());
@@ -272,6 +273,7 @@ final class TestGitConnectorQueries
         try (TestingGitRepository upstream = new TestingGitRepository()) {
             getQueryRunner().createCatalog("git_refreshed", "git", ImmutableMap.of(
                     "git.url", upstream.getUri().toString(),
+                    "git.allowed-schemes", "file",
                     "git.cache-directory", cacheDirectory.toString(),
                     "git.fetch-interval", "1h"));
             String mainBranch = "SELECT object_id FROM git_refreshed.default.branches WHERE name = 'refs/heads/main'";
@@ -296,6 +298,7 @@ final class TestGitConnectorQueries
         try (TestingGitRepository upstream = new TestingGitRepository()) {
             getQueryRunner().createCatalog("git_upstream", "git", ImmutableMap.of(
                     "git.url", upstream.getUri().toString(),
+                    "git.allowed-schemes", "file",
                     "git.cache-directory", cacheDirectory.toString(),
                     "git.fetch-interval", "0s"));
             assertThat(query("SELECT count(*) FROM git_upstream.default.branches WHERE name LIKE '%/feature'"))

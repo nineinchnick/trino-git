@@ -19,6 +19,9 @@ import io.airlift.units.Duration;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.lib.Repository;
 import org.eclipse.jgit.revwalk.RevCommit;
+import org.eclipse.jgit.transport.CredentialItem;
+import org.eclipse.jgit.transport.URIish;
+import org.eclipse.jgit.transport.UsernamePasswordCredentialsProvider;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -145,6 +148,43 @@ public class TestGitRepositoryManager
         Path cacheDirectory = tempDir.resolve("cache");
         GitRepositoryManager.getLocalPath(cacheDirectory, URI.create("https://example.com/repo.git"));
         assertThat(Files.getPosixFilePermissions(cacheDirectory)).isEqualTo(PosixFilePermissions.fromString("rwx------"));
+    }
+
+    @Test
+    public void testCacheDirectorySymlinkRejected(@TempDir Path tempDir)
+            throws IOException
+    {
+        Path target = Files.createDirectory(tempDir.resolve("target"), PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        Path symlink = Files.createSymbolicLink(tempDir.resolve("symlink-cache"), target);
+        GitRepositoryManager repositoryManager = new GitRepositoryManager(new GitConfig()
+                .setUrl(URI.create("file:///nonexistent/trino-git/repo"))
+                .setCacheDirectory(symlink.toFile()));
+        assertTrinoExceptionThrownBy(() -> repositoryManager.getRepository("default", Snapshot.latest(0)))
+                .hasErrorCode(GIT_OPEN_ERROR)
+                .hasMessageContaining("symbolic link");
+    }
+
+    @Test
+    public void testCredentialsScopedToTargetHost()
+            throws Exception
+    {
+        UsernamePasswordCredentialsProvider delegate = new UsernamePasswordCredentialsProvider("user", "secret");
+        GitRepositoryManager.HostScopedCredentialsProvider scoped = new GitRepositoryManager.HostScopedCredentialsProvider(
+                URI.create("https://git.example.com/org/repo.git"),
+                delegate);
+        CredentialItem.Username username = new CredentialItem.Username();
+        CredentialItem.Password password = new CredentialItem.Password();
+
+        assertThat(scoped.get(new URIish("https://git.example.com:443/org/repo.git"), username, password)).isTrue();
+        assertThat(username.getValue()).isEqualTo("user");
+        assertThat(new String(password.getValue())).isEqualTo("secret");
+
+        CredentialItem.Username otherUser = new CredentialItem.Username();
+        CredentialItem.Password otherPass = new CredentialItem.Password();
+        assertThat(scoped.get(new URIish("https://evil.example.org/org/repo.git"), otherUser, otherPass)).isFalse();
+        assertThat(otherUser.getValue()).isNull();
+        assertThat(otherPass.getValue()).isNull();
+        assertThat(scoped.get(new URIish("http://git.example.com/org/repo.git"), otherUser, otherPass)).isFalse();
     }
 
     @Test
