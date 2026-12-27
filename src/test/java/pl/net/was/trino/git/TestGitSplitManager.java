@@ -41,6 +41,7 @@ public class TestGitSplitManager
 {
     private TestingGitRepository repository;
     private GitRepositoryManager repositoryManager;
+    private PinnedSnapshots pinnedSnapshots;
     private GitSplitManager splitManager;
 
     @BeforeAll
@@ -52,7 +53,8 @@ public class TestGitSplitManager
                 .setUrl(repository.getUri())
                 .setCommitsPerSplit(3);
         repositoryManager = new GitRepositoryManager(config);
-        splitManager = new GitSplitManager(new PinnedSnapshots(repositoryManager, new RefreshGenerations()), repositoryManager, config);
+        pinnedSnapshots = new PinnedSnapshots(repositoryManager, new RefreshGenerations(config));
+        splitManager = new GitSplitManager(pinnedSnapshots, repositoryManager, config);
     }
 
     @AfterAll
@@ -120,10 +122,13 @@ public class TestGitSplitManager
         GitConfig config = new GitConfig()
                 .setUrl(repository.getUri())
                 .setSplitAffinity(false);
-        GitSplitManager noAffinityManager = new GitSplitManager(new PinnedSnapshots(repositoryManager, new RefreshGenerations()), repositoryManager, config);
+        PinnedSnapshots noAffinitySnapshots = new PinnedSnapshots(repositoryManager, new RefreshGenerations(config));
+        GitSplitManager noAffinityManager = new GitSplitManager(noAffinitySnapshots, repositoryManager, config);
+        GitTransactionHandle transaction = new GitTransactionHandle(randomUUID());
+        noAffinitySnapshots.begin(transaction);
         List<GitSplit> splits = new ArrayList<>();
         try (ConnectorSplitSource splitSource = noAffinityManager.getSplits(
-                new GitTransactionHandle(randomUUID()),
+                transaction,
                 SESSION,
                 new GitTableHandle("default", "branches", TupleDomain.all()),
                 Set.of(),
@@ -134,19 +139,27 @@ public class TestGitSplitManager
                 }
             }
         }
+        finally {
+            noAffinitySnapshots.release(transaction);
+        }
         assertThat(splits).hasSize(1);
         assertThat(splits.getFirst().getAffinityKey()).isEmpty();
     }
 
     private List<GitSplit> getSplits(GitTableHandle table)
     {
+        GitTransactionHandle transaction = new GitTransactionHandle(randomUUID());
+        pinnedSnapshots.begin(transaction);
         List<GitSplit> splits = new ArrayList<>();
-        try (ConnectorSplitSource splitSource = splitManager.getSplits(new GitTransactionHandle(randomUUID()), SESSION, table, Set.of(), Constraint.alwaysTrue())) {
+        try (ConnectorSplitSource splitSource = splitManager.getSplits(transaction, SESSION, table, Set.of(), Constraint.alwaysTrue())) {
             while (!splitSource.isFinished()) {
                 for (ConnectorSplit split : splitSource.getNextBatch(2, DynamicFilterSnapshot.EMPTY).join()) {
                     splits.add((GitSplit) split);
                 }
             }
+        }
+        finally {
+            pinnedSnapshots.release(transaction);
         }
         return splits;
     }

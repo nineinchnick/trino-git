@@ -13,21 +13,17 @@
  */
 package pl.net.was.trino.git;
 
-import com.google.common.collect.ImmutableMap;
 import com.google.inject.Inject;
 import io.trino.spi.TrinoException;
-import org.eclipse.jgit.lib.Ref;
-import org.eclipse.jgit.lib.Repository;
 
-import java.io.IOException;
-import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
-import java.util.function.Function;
+import java.util.function.Supplier;
 
+import static io.trino.spi.StandardErrorCode.TRANSACTION_ALREADY_ABORTED;
 import static java.util.Objects.requireNonNull;
-import static org.eclipse.jgit.lib.Constants.HEAD;
-import static pl.net.was.trino.git.GitErrorCode.GIT_READ_ERROR;
 
 /**
  * Pins the refs of every repository read in a transaction to the commits they pointed to when it was first read,
@@ -46,14 +42,19 @@ public class PinnedSnapshots
         this.refreshGenerations = requireNonNull(refreshGenerations, "refreshGenerations is null");
     }
 
+    public void begin(GitTransactionHandle transaction)
+    {
+        snapshots.put(transaction, new TransactionSnapshots());
+    }
+
     public Snapshot get(GitTransactionHandle transaction, String schemaName)
     {
-        TransactionSnapshots transactionSnapshots = snapshots.computeIfAbsent(transaction, _ -> new TransactionSnapshots());
-        Snapshot snapshot = transactionSnapshots.getOrCompute(schemaName, this::pin);
-        if (transactionSnapshots.isReleased()) {
-            snapshots.remove(transaction, transactionSnapshots);
+        TransactionSnapshots transactionSnapshots = snapshots.get(transaction);
+        if (transactionSnapshots == null) {
+            throw new TrinoException(TRANSACTION_ALREADY_ABORTED, "Transaction is not active: " + transaction);
         }
-        return snapshot;
+        String repositoryKey = repositoryManager.getRepositoryKey(schemaName);
+        return transactionSnapshots.getOrCompute(repositoryKey, () -> pin(schemaName));
     }
 
     public void release(GitTransactionHandle transaction)
@@ -64,58 +65,67 @@ public class PinnedSnapshots
         }
     }
 
+    private Snapshot pin(String schemaName)
+    {
+        long refreshGeneration = refreshGenerations.get(schemaName);
+        return repositoryManager.pinSnapshot(schemaName, refreshGeneration);
+    }
+
     private static final class TransactionSnapshots
     {
-        private final ConcurrentMap<String, Snapshot> bySchema = new ConcurrentHashMap<>();
+        private final ConcurrentMap<String, CompletableFuture<Snapshot>> byRepository = new ConcurrentHashMap<>();
         private volatile boolean released;
 
-        Snapshot getOrCompute(String schemaName, Function<String, Snapshot> loader)
+        Snapshot getOrCompute(String repositoryKey, Supplier<Snapshot> loader)
         {
-            Snapshot existing = bySchema.get(schemaName);
-            if (existing != null) {
-                return existing;
-            }
-            // avoid performing blocking network I/O inside ConcurrentHashMap.computeIfAbsent bucket locks
-            Snapshot computed = loader.apply(schemaName);
             if (released) {
+                throw new TrinoException(TRANSACTION_ALREADY_ABORTED, "Transaction has already ended");
+            }
+            CompletableFuture<Snapshot> existing = byRepository.get(repositoryKey);
+            if (existing != null) {
+                return join(existing);
+            }
+            CompletableFuture<Snapshot> created = new CompletableFuture<>();
+            existing = byRepository.putIfAbsent(repositoryKey, created);
+            if (existing != null) {
+                return join(existing);
+            }
+            try {
+                // perform blocking repository I/O outside map bucket locks while deduplicating concurrent callers
+                Snapshot computed = loader.get();
+                created.complete(computed);
+                if (released) {
+                    byRepository.remove(repositoryKey, created);
+                }
                 return computed;
             }
-            Snapshot previous = bySchema.putIfAbsent(schemaName, computed);
-            return previous != null ? previous : computed;
+            catch (Throwable t) {
+                byRepository.remove(repositoryKey, created);
+                created.completeExceptionally(t);
+                throw t;
+            }
         }
 
         void markReleased()
         {
             released = true;
-            bySchema.clear();
+            byRepository.clear();
         }
 
-        boolean isReleased()
+        private static Snapshot join(CompletableFuture<Snapshot> future)
         {
-            return released;
-        }
-    }
-
-    private Snapshot pin(String schemaName)
-    {
-        long refreshGeneration = refreshGenerations.get(schemaName);
-        Repository repository = repositoryManager.getRepository(schemaName, Snapshot.latest(refreshGeneration)).getRepository();
-        ImmutableMap.Builder<String, String> refs = ImmutableMap.builder();
-        Optional<String> headTarget = Optional.empty();
-        try {
-            for (Ref ref : repository.getRefDatabase().getRefs()) {
-                if (ref.getName().equals(HEAD) && ref.isSymbolic()) {
-                    headTarget = Optional.of(ref.getTarget().getName());
+            try {
+                return future.join();
+            }
+            catch (CompletionException e) {
+                if (e.getCause() instanceof RuntimeException runtimeException) {
+                    throw runtimeException;
                 }
-                // symbolic refs to unborn branches, like HEAD in an empty repository, don't point to any object
-                if (ref.getObjectId() != null) {
-                    refs.put(ref.getName(), ref.getObjectId().getName());
+                if (e.getCause() instanceof Error error) {
+                    throw error;
                 }
+                throw e;
             }
         }
-        catch (IOException e) {
-            throw new TrinoException(GIT_READ_ERROR, "Failed to read refs", e);
-        }
-        return new Snapshot(refreshGeneration, Optional.of(refs.buildOrThrow()), headTarget);
     }
 }

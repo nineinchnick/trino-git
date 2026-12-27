@@ -76,7 +76,7 @@ public class GitConfig
     private int commitsPerSplit = 1000;
     private boolean splitAffinity = true;
     private DataSize packCacheSize = DataSize.of(64, MEGABYTE);
-    private DataSize deltaBaseCacheSize = DataSize.of(64, MEGABYTE);
+    private DataSize deltaBaseCacheSize = DataSize.of(10, MEGABYTE);
     private DataSize packWindowSize = DataSize.of(64, KILOBYTE);
 
     public URI getUrl()
@@ -291,7 +291,7 @@ public class GitConfig
     }
 
     @Config("git.commits-per-split")
-    @ConfigDescription("Maximum number of commits read by one split of the commits, trees and diff_stats tables")
+    @ConfigDescription("Maximum number of commits or selected objects read by one split")
     public GitConfig setCommitsPerSplit(int commitsPerSplit)
     {
         this.commitsPerSplit = commitsPerSplit;
@@ -304,7 +304,7 @@ public class GitConfig
     }
 
     @Config("git.split-affinity")
-    @ConfigDescription("Pin splits of a repository to a single worker to reuse its local clone")
+    @ConfigDescription("Hint the scheduler to prefer the same worker for splits of a repository to reuse its local clone")
     public GitConfig setSplitAffinity(boolean splitAffinity)
     {
         this.splitAffinity = splitAffinity;
@@ -319,7 +319,7 @@ public class GitConfig
     }
 
     @Config("git.pack-cache-size")
-    @ConfigDescription("Total size of the JGit pack window cache")
+    @ConfigDescription("Total JVM-wide size of the JGit pack window cache")
     public GitConfig setPackCacheSize(DataSize packCacheSize)
     {
         this.packCacheSize = packCacheSize;
@@ -335,7 +335,7 @@ public class GitConfig
     }
 
     @Config("git.delta-base-cache-size")
-    @ConfigDescription("Maximum size of the JGit delta base cache")
+    @ConfigDescription("Maximum size of each JGit WindowCursor delta base cache")
     public GitConfig setDeltaBaseCacheSize(DataSize deltaBaseCacheSize)
     {
         this.deltaBaseCacheSize = deltaBaseCacheSize;

@@ -26,10 +26,12 @@ import org.eclipse.jgit.revwalk.RevObject;
 import org.eclipse.jgit.revwalk.RevWalk;
 
 import java.io.IOException;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 import static pl.net.was.trino.git.GitErrorCode.GIT_READ_ERROR;
 
@@ -74,23 +76,51 @@ final class CommitWalks
         if (commitIds.isEmpty()) {
             return List.of();
         }
+        Set<ObjectId> remaining = new HashSet<>();
+        for (String id : commitIds) {
+            RevCommit commit = parseExactCommit(revWalk, id);
+            if (commit != null) {
+                remaining.add(commit.copy());
+            }
+        }
+        if (remaining.isEmpty()) {
+            return List.of();
+        }
         List<RevCommit> tips = peelCommitRefs(revWalk, refs);
         if (tips.isEmpty()) {
             return List.of();
         }
-        ImmutableList.Builder<String> reachable = ImmutableList.builder();
-        for (String id : commitIds) {
-            RevCommit commit = parseExactCommit(revWalk, id);
-            if (commit == null) {
-                continue;
+        revWalk.reset();
+        Set<ObjectId> found = new HashSet<>(remaining.size());
+        try {
+            for (RevCommit tip : tips) {
+                revWalk.markStart(tip);
             }
+            RevCommit current;
+            while (!remaining.isEmpty() && (current = revWalk.next()) != null) {
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new TrinoException(GIT_READ_ERROR, "Interrupted while checking commit reachability");
+                }
+                if (remaining.remove(current)) {
+                    found.add(current.copy());
+                }
+            }
+        }
+        catch (IOException e) {
+            throw new TrinoException(GIT_READ_ERROR, "Failed to read commits", e);
+        }
+        if (found.isEmpty()) {
+            return List.of();
+        }
+        ImmutableList.Builder<String> reachable = ImmutableList.builderWithExpectedSize(found.size());
+        for (String id : commitIds) {
             try {
-                if (revWalk.isMergedIntoAnyCommit(commit, tips)) {
+                if (found.contains(ObjectId.fromString(id))) {
                     reachable.add(id);
                 }
             }
-            catch (IOException e) {
-                throw new TrinoException(GIT_READ_ERROR, "Failed to read commit " + id, e);
+            catch (InvalidObjectIdException _) {
+                // invalid ids were never added to found
             }
         }
         return reachable.build();

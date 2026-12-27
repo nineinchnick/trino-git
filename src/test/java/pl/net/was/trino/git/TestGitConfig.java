@@ -56,7 +56,7 @@ public class TestGitConfig
                 .setCommitsPerSplit(1000)
                 .setSplitAffinity(true)
                 .setPackCacheSize(DataSize.of(64, MEGABYTE))
-                .setDeltaBaseCacheSize(DataSize.of(64, MEGABYTE))
+                .setDeltaBaseCacheSize(DataSize.of(10, MEGABYTE))
                 .setPackWindowSize(DataSize.of(64, KILOBYTE)));
     }
 

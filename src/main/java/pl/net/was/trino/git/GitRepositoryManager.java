@@ -16,6 +16,7 @@ package pl.net.was.trino.git;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.hash.Hashing;
 import com.google.common.io.InsecureRecursiveDeleteException;
+import com.google.common.util.concurrent.Striped;
 import com.google.inject.Inject;
 import io.trino.spi.TrinoException;
 import jakarta.annotation.PreDestroy;
@@ -63,7 +64,9 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReadWriteLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Throwables.getCausalChain;
@@ -87,6 +90,7 @@ import static pl.net.was.trino.git.GitErrorCode.GIT_AUTHENTICATION_ERROR;
 import static pl.net.was.trino.git.GitErrorCode.GIT_CLONE_ERROR;
 import static pl.net.was.trino.git.GitErrorCode.GIT_FETCH_ERROR;
 import static pl.net.was.trino.git.GitErrorCode.GIT_OPEN_ERROR;
+import static pl.net.was.trino.git.GitErrorCode.GIT_READ_ERROR;
 import static pl.net.was.trino.git.GitErrorCode.GIT_REPOSITORY_NOT_FOUND;
 
 public class GitRepositoryManager
@@ -98,10 +102,11 @@ public class GitRepositoryManager
             RefUpdate.Result.IO_FAILURE,
             RefUpdate.Result.REJECTED_MISSING_OBJECT,
             RefUpdate.Result.REJECTED_OTHER_REASON);
-    private static final ConcurrentMap<Path, ReentrantLock> LOCKS = new ConcurrentHashMap<>();
+    private static final Striped<Lock> LOCKS = Striped.lock(64);
     private static final Object WINDOW_CACHE_LOCK = new Object();
     private static volatile WindowCacheSettings installedWindowCache;
     private static final String REMOTE = "origin";
+    private static final String MISSING_REMOTE_HEAD_ERROR = "Remote does not have HEAD available for fetch";
     // messages of TransportException from JGitText, which is not a public API
     private static final List<String> AUTHENTICATION_ERRORS = List.of(
             "not authorized",
@@ -112,6 +117,11 @@ public class GitRepositoryManager
     private static final List<RefSpec> REF_SPECS = List.of(
             new RefSpec("+refs/heads/*:refs/heads/*"),
             new RefSpec("+refs/tags/*:refs/tags/*"));
+    // explicitly requesting HEAD ensures protocol v2 advertises HEAD updates and fetches detached HEAD commits
+    private static final List<RefSpec> REF_SPECS_WITH_HEAD = List.of(
+            new RefSpec("+refs/heads/*:refs/heads/*"),
+            new RefSpec("+refs/tags/*:refs/tags/*"),
+            new RefSpec("HEAD"));
 
     private final Map<String, URI> repositories;
     private final Optional<UsernamePasswordCredentialsProvider> credentialsProvider;
@@ -119,6 +129,8 @@ public class GitRepositoryManager
     private final long fetchIntervalNanos;
     private final int timeoutSeconds;
     private final ConcurrentMap<Path, OpenRepository> openRepositories = new ConcurrentHashMap<>();
+    private final ReadWriteLock lifecycleLock = new ReentrantReadWriteLock();
+    private volatile boolean closed;
 
     @Inject
     public GitRepositoryManager(GitConfig config)
@@ -136,9 +148,81 @@ public class GitRepositoryManager
     @PreDestroy
     public void close()
     {
-        openRepositories.values().forEach(openRepository -> openRepository.repository().close());
-        openRepositories.clear();
-        credentialsProvider.ifPresent(UsernamePasswordCredentialsProvider::clear);
+        lifecycleLock.writeLock().lock();
+        try {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            openRepositories.values().forEach(openRepository -> openRepository.repository().close());
+            openRepositories.clear();
+            credentialsProvider.ifPresent(UsernamePasswordCredentialsProvider::clear);
+        }
+        finally {
+            lifecycleLock.writeLock().unlock();
+        }
+    }
+
+    public static String repositoryKey(URI url)
+    {
+        return Hashing.sha256().hashString(url.toString(), UTF_8).toString();
+    }
+
+    public String getRepositoryKey(String schemaName)
+    {
+        URI url = repositories.get(schemaName);
+        checkArgument(url != null, "Unknown repository: %s", schemaName);
+        return repositoryKey(url);
+    }
+
+    public long getRepositoryRevision(String schemaName)
+    {
+        URI url = repositories.get(schemaName);
+        checkArgument(url != null, "Unknown repository: %s", schemaName);
+        Path localPath = cacheDirectory.resolve(repositoryKey(url));
+        OpenRepository cached = openRepositories.get(localPath);
+        return cached != null ? cached.fetchedNanos() : 0L;
+    }
+
+    public boolean isFreshForLatest(String schemaName, long refreshGeneration)
+    {
+        URI url = repositories.get(schemaName);
+        checkArgument(url != null, "Unknown repository: %s", schemaName);
+        Path localPath = cacheDirectory.resolve(repositoryKey(url));
+        OpenRepository cached = openRepositories.get(localPath);
+        return cached != null && cached.isFresh(fetchIntervalNanos, Snapshot.latest(refreshGeneration), Optional.empty());
+    }
+
+    /**
+     * Ensures the repository is up to date for the given refresh generation and captures its refs atomically under
+     * the repository lock so a concurrent fetch cannot interleave with snapshot capture.
+     */
+    public Snapshot pinSnapshot(String schemaName, long refreshGeneration)
+    {
+        lifecycleLock.readLock().lock();
+        try {
+            checkNotClosed();
+            URI url = repositories.get(schemaName);
+            checkArgument(url != null, "Unknown repository: %s", schemaName);
+            Snapshot target = Snapshot.latest(refreshGeneration);
+            Path localPath = resolveLocalPath(url);
+            Lock lock = LOCKS.get(localPath);
+            lockInterruptibly(lock);
+            try (FileChannel channel = openLockFile(localPath.resolveSibling(localPath.getFileName() + ".lock"));
+                    FileLock _ = channel.lock()) {
+                OpenRepository openRepository = ensureOpenAndFresh(localPath, url, target, Optional.empty());
+                return captureSnapshot(openRepository.repository(), refreshGeneration);
+            }
+            catch (IOException e) {
+                throw new TrinoException(GIT_OPEN_ERROR, "Failed to lock the repository", e);
+            }
+            finally {
+                lock.unlock();
+            }
+        }
+        finally {
+            lifecycleLock.readLock().unlock();
+        }
     }
 
     /**
@@ -153,21 +237,103 @@ public class GitRepositoryManager
 
     public Git getRepository(String schemaName, Snapshot snapshot, Optional<List<String>> requiredObjectIds)
     {
-        URI url = repositories.get(schemaName);
-        checkArgument(url != null, "Unknown repository: %s", schemaName);
-        Path localPath = cacheDirectory.resolve(Hashing.sha256().hashString(url.toString(), UTF_8).toString());
-        OpenRepository cached = openRepositories.get(localPath);
-        if (cached != null && cached.isFresh(fetchIntervalNanos, snapshot, requiredObjectIds)) {
-            return Git.wrap(cached.repository());
-        }
+        lifecycleLock.readLock().lock();
         try {
-            localPath = getLocalPath(cacheDirectory, url).toAbsolutePath().normalize();
+            checkNotClosed();
+            URI url = repositories.get(schemaName);
+            checkArgument(url != null, "Unknown repository: %s", schemaName);
+            Path localPath = cacheDirectory.resolve(Hashing.sha256().hashString(url.toString(), UTF_8).toString());
+            OpenRepository cached = openRepositories.get(localPath);
+            if (cached != null && cached.isFresh(fetchIntervalNanos, snapshot, requiredObjectIds)) {
+                return Git.wrap(cached.repository());
+            }
+            localPath = resolveLocalPath(url);
+            // the file lock is held by the whole JVM, so threads must also be synchronized
+            Lock lock = LOCKS.get(localPath);
+            lockInterruptibly(lock);
+            try (FileChannel channel = openLockFile(localPath.resolveSibling(localPath.getFileName() + ".lock"));
+                    FileLock _ = channel.lock()) {
+                OpenRepository openRepository = ensureOpenAndFresh(localPath, url, snapshot, requiredObjectIds);
+                return Git.wrap(openRepository.repository());
+            }
+            catch (IOException e) {
+                throw new TrinoException(GIT_OPEN_ERROR, "Failed to lock the repository", e);
+            }
+            finally {
+                lock.unlock();
+            }
+        }
+        finally {
+            lifecycleLock.readLock().unlock();
+        }
+    }
+
+    private OpenRepository ensureOpenAndFresh(Path localPath, URI url, Snapshot snapshot, Optional<List<String>> requiredObjectIds)
+            throws IOException
+    {
+        OpenRepository openRepository = openRepositories.get(localPath);
+        if (openRepository != null) {
+            // another thread could have fetched it while this one was waiting for the lock
+            if (!openRepository.isFresh(fetchIntervalNanos, snapshot, requiredObjectIds)) {
+                fetchExisting(Git.wrap(openRepository.repository()), url);
+                long fetchedNanos = System.nanoTime();
+                long generation = Math.max(openRepository.refreshGeneration(), snapshot.refreshGeneration());
+                openRepository = new OpenRepository(openRepository.repository(), fetchedNanos, generation);
+            }
+        }
+        else {
+            openRepository = openOrClone(localPath, url, snapshot, requiredObjectIds);
+        }
+        openRepositories.put(localPath, openRepository);
+        if (snapshot.refs().isPresent() && !openRepository.hasPinnedCommits(snapshot)) {
+            throw new TrinoException(GIT_FETCH_ERROR, "Pinned commits for %s are not available after fetch".formatted(sanitizeUrl(url)));
+        }
+        if (requiredObjectIds.isPresent() && !openRepository.hasObjects(requiredObjectIds.orElseThrow())) {
+            throw new TrinoException(GIT_FETCH_ERROR, "Pinned commits for %s are not available after fetch".formatted(sanitizeUrl(url)));
+        }
+        return openRepository;
+    }
+
+    private static Snapshot captureSnapshot(Repository repository, long refreshGeneration)
+    {
+        ImmutableMap.Builder<String, String> refs = ImmutableMap.builder();
+        Optional<String> headTarget = Optional.empty();
+        try {
+            for (Ref ref : repository.getRefDatabase().getRefs()) {
+                if (ref.getName().equals(HEAD) && ref.isSymbolic()) {
+                    headTarget = Optional.of(ref.getTarget().getName());
+                }
+                // symbolic refs to unborn branches, like HEAD in an empty repository, don't point to any object
+                if (ref.getObjectId() != null) {
+                    refs.put(ref.getName(), ref.getObjectId().getName());
+                }
+            }
+        }
+        catch (IOException e) {
+            throw new TrinoException(GIT_READ_ERROR, "Failed to read refs", e);
+        }
+        return new Snapshot(refreshGeneration, Optional.of(refs.buildOrThrow()), headTarget);
+    }
+
+    private void checkNotClosed()
+    {
+        if (closed) {
+            throw new TrinoException(GIT_OPEN_ERROR, "Repository manager is closed");
+        }
+    }
+
+    private Path resolveLocalPath(URI url)
+    {
+        try {
+            return getLocalPath(cacheDirectory, url).toAbsolutePath().normalize();
         }
         catch (IOException e) {
             throw new TrinoException(GIT_OPEN_ERROR, "Failed to create the directory for the repository: " + e.getMessage(), e);
         }
-        // the file lock is held by the whole JVM, so threads must also be synchronized
-        ReentrantLock lock = LOCKS.computeIfAbsent(localPath, _ -> new ReentrantLock());
+    }
+
+    private static void lockInterruptibly(Lock lock)
+    {
         try {
             lock.lockInterruptibly();
         }
@@ -175,43 +341,22 @@ public class GitRepositoryManager
             Thread.currentThread().interrupt();
             throw new TrinoException(GIT_OPEN_ERROR, "Interrupted while waiting for repository lock", e);
         }
-        try (FileChannel channel = openLockFile(localPath.resolveSibling(localPath.getFileName() + ".lock"));
-                FileLock _ = channel.lock()) {
-            OpenRepository openRepository = openRepositories.get(localPath);
-            if (openRepository != null) {
-                // another thread could have fetched it while this one was waiting for the lock
-                if (!openRepository.isFresh(fetchIntervalNanos, snapshot, requiredObjectIds)) {
-                    fetchExisting(Git.wrap(openRepository.repository()), url);
-                    long fetchedNanos = System.nanoTime();
-                    long generation = Math.max(openRepository.refreshGeneration(), snapshot.refreshGeneration());
-                    openRepository = new OpenRepository(openRepository.repository(), fetchedNanos, generation);
-                }
-            }
-            else {
-                Repository repository = openOrClone(localPath, url).getRepository();
-                openRepository = new OpenRepository(repository, System.nanoTime(), snapshot.refreshGeneration());
-            }
-            openRepositories.put(localPath, openRepository);
-            if (snapshot.refs().isPresent() && !openRepository.hasPinnedCommits(snapshot)) {
-                throw new TrinoException(GIT_FETCH_ERROR, "Pinned commits for %s are not available after fetch".formatted(sanitizeUrl(url)));
-            }
-            return Git.wrap(openRepository.repository());
-        }
-        catch (IOException e) {
-            throw new TrinoException(GIT_OPEN_ERROR, "Failed to lock the repository", e);
-        }
-        finally {
-            lock.unlock();
-        }
     }
 
-    private Git openOrClone(Path localPath, URI url)
+    private OpenRepository openOrClone(Path localPath, URI url, Snapshot snapshot, Optional<List<String>> requiredObjectIds)
             throws IOException
     {
         if (Files.exists(localPath)) {
             Optional<Git> existing = openExisting(localPath, url);
             if (existing.isPresent()) {
                 Git repo = existing.orElseThrow();
+                OpenRepository candidate = new OpenRepository(repo.getRepository(), 0L, 0L);
+                boolean needsFetch = !(requiredObjectIds.isPresent() && candidate.hasObjects(requiredObjectIds.orElseThrow()))
+                        && !(requiredObjectIds.isEmpty() && snapshot.refs().isPresent() && candidate.hasPinnedCommits(snapshot));
+                if (!needsFetch) {
+                    // disk-only reuse satisfies pinned reads without falsely marking the cache fresh for latest-ref queries
+                    return candidate;
+                }
                 try {
                     fetchExisting(repo, url);
                 }
@@ -219,7 +364,7 @@ public class GitRepositoryManager
                     repo.getRepository().close();
                     throw e;
                 }
-                return repo;
+                return new OpenRepository(repo.getRepository(), System.nanoTime(), snapshot.refreshGeneration());
             }
             // a clone that was interrupted, or made from another URL
             deleteDirectory(localPath);
@@ -250,8 +395,9 @@ public class GitRepositoryManager
                 deleteDirectory(temporaryPath);
             }
         }
-        return openExisting(localPath, url)
+        Git cloned = openExisting(localPath, url)
                 .orElseThrow(() -> new TrinoException(GIT_OPEN_ERROR, "Failed to open the cloned repository"));
+        return new OpenRepository(cloned.getRepository(), System.nanoTime(), snapshot.refreshGeneration());
     }
 
     private static TrinoException repositoryError(URI url, GitErrorCode errorCode, String action, Exception e)
@@ -303,46 +449,51 @@ public class GitRepositoryManager
         catch (IOException _) {
             return Optional.empty();
         }
-        String configuredUrl = repository.getConfig().getString("remote", REMOTE, "url");
-        if (!matchesRemoteUrl(url, configuredUrl)) {
-            repository.close();
-            return Optional.empty();
-        }
-        StoredConfig config = repository.getConfig();
-        boolean configChanged = false;
-        if (config.getBoolean(CONFIG_FETCH_SECTION, null, CONFIG_KEY_AUTOGC, true)) {
-            config.setBoolean(CONFIG_FETCH_SECTION, null, CONFIG_KEY_AUTOGC, false);
-            configChanged = true;
-        }
-        if (!"false".equals(config.getString("http", null, "followRedirects"))) {
-            config.setString("http", null, "followRedirects", "false");
-            configChanged = true;
-        }
-        if (configChanged) {
-            try {
-                config.save();
-            }
-            catch (IOException _) {
+        try {
+            String configuredUrl = repository.getConfig().getString("remote", REMOTE, "url");
+            if (!matchesRemoteUrl(url, configuredUrl)) {
                 repository.close();
                 return Optional.empty();
             }
+            StoredConfig config = repository.getConfig();
+            boolean configChanged = false;
+            if (config.getBoolean(CONFIG_FETCH_SECTION, null, CONFIG_KEY_AUTOGC, true)) {
+                config.setBoolean(CONFIG_FETCH_SECTION, null, CONFIG_KEY_AUTOGC, false);
+                configChanged = true;
+            }
+            if (!"false".equals(config.getString("http", null, "followRedirects"))) {
+                config.setString("http", null, "followRedirects", "false");
+                configChanged = true;
+            }
+            if (configChanged) {
+                try {
+                    config.save();
+                }
+                catch (IOException e) {
+                    throw new TrinoException(GIT_OPEN_ERROR, "Failed to update cached repository config for %s".formatted(sanitizeUrl(url)), e);
+                }
+            }
+            return Optional.of(new Git(repository));
         }
-        return Optional.of(new Git(repository));
+        catch (Throwable t) {
+            repository.close();
+            throw t;
+        }
     }
 
     private void fetch(Git repo, URI url)
             throws GitAPIException
     {
-        FetchCommand fetch = repo.fetch()
-                .setTimeout(timeoutSeconds)
-                .setRemote(REMOTE)
-                .setRefSpecs(REF_SPECS)
-                .setTagOpt(TagOpt.NO_TAGS)
-                .setRemoveDeletedRefs(true)
-                .setCheckFetchedObjects(true);
-        credentialsProvider.map(provider -> new HostScopedCredentialsProvider(url, provider))
-                .ifPresent(fetch::setCredentialsProvider);
-        FetchResult result = fetch.call();
+        FetchResult result;
+        try {
+            result = runFetch(repo, url, REF_SPECS_WITH_HEAD);
+        }
+        catch (GitAPIException e) {
+            if (!isMissingRemoteHeadError(e)) {
+                throw e;
+            }
+            result = runFetch(repo, url, REF_SPECS);
+        }
         for (TrackingRefUpdate update : result.getTrackingRefUpdates()) {
             if (FAILED_REF_UPDATES.contains(update.getResult())) {
                 throw new TrinoException(GIT_FETCH_ERROR, "Failed to update %s: %s".formatted(update.getLocalName(), update.getResult()));
@@ -351,24 +502,62 @@ public class GitRepositoryManager
         updateHead(repo, result);
     }
 
+    private FetchResult runFetch(Git repo, URI url, List<RefSpec> refSpecs)
+            throws GitAPIException
+    {
+        FetchCommand fetch = repo.fetch()
+                .setTimeout(timeoutSeconds)
+                .setRemote(REMOTE)
+                .setRefSpecs(refSpecs)
+                .setTagOpt(TagOpt.NO_TAGS)
+                .setRemoveDeletedRefs(true)
+                .setCheckFetchedObjects(true);
+        credentialsProvider.map(provider -> new HostScopedCredentialsProvider(url, provider))
+                .ifPresent(fetch::setCredentialsProvider);
+        return fetch.call();
+    }
+
+    private static boolean isMissingRemoteHeadError(Throwable throwable)
+    {
+        return getCausalChain(throwable).stream()
+                .anyMatch(cause -> cause.getMessage() != null && cause.getMessage().contains(MISSING_REMOTE_HEAD_ERROR));
+    }
+
     private static void updateHead(Git repo, FetchResult result)
     {
         Ref remoteHead = result.getAdvertisedRef(HEAD);
-        if (remoteHead == null) {
-            return;
-        }
         try {
-            Ref localHead = repo.getRepository().exactRef(HEAD);
-            if (remoteHead.isSymbolic()) {
-                String target = remoteHead.getTarget().getName();
-                if (localHead != null && localHead.isSymbolic() && localHead.getTarget().getName().equals(target)) {
-                    return;
-                }
-                RefUpdate.Result update = repo.getRepository().updateRef(HEAD).link(target);
-                if (FAILED_REF_UPDATES.contains(update)) {
-                    throw new TrinoException(GIT_FETCH_ERROR, "Failed to update HEAD: " + update);
+            Repository repository = repo.getRepository();
+            Ref localHead = repository.exactRef(HEAD);
+            if (remoteHead == null) {
+                // remote has no HEAD (for example an unborn branch); clear any stale detached or live HEAD
+                if (localHead != null && localHead.getObjectId() != null) {
+                    String unbornTarget = "refs/heads/main";
+                    if (repository.exactRef(unbornTarget) != null) {
+                        unbornTarget = "refs/heads/unborn-" + randomUUID();
+                    }
+                    RefUpdate.Result update = repository.updateRef(HEAD).link(unbornTarget);
+                    if (FAILED_REF_UPDATES.contains(update)) {
+                        throw new TrinoException(GIT_FETCH_ERROR, "Failed to update HEAD: " + update);
+                    }
                 }
                 return;
+            }
+            if (remoteHead.isSymbolic()) {
+                String target = remoteHead.getTarget().getName();
+                boolean mirroredTarget = (target.startsWith("refs/heads/") || target.startsWith("refs/tags/"))
+                        && (remoteHead.getObjectId() == null || repository.exactRef(target) != null);
+                if (mirroredTarget) {
+                    if (localHead != null && localHead.isSymbolic() && localHead.getTarget().getName().equals(target)) {
+                        return;
+                    }
+                    RefUpdate.Result update = repository.updateRef(HEAD).link(target);
+                    if (FAILED_REF_UPDATES.contains(update)) {
+                        throw new TrinoException(GIT_FETCH_ERROR, "Failed to update HEAD: " + update);
+                    }
+                    return;
+                }
+                // remote HEAD points to a ref outside mirrored namespaces; fall through and pin its advertised object id
             }
             ObjectId remoteHeadId = remoteHead.getObjectId();
             if (remoteHeadId == null) {
@@ -377,7 +566,7 @@ public class GitRepositoryManager
             if (localHead != null && !localHead.isSymbolic() && remoteHeadId.equals(localHead.getObjectId())) {
                 return;
             }
-            RefUpdate refUpdate = repo.getRepository().updateRef(HEAD, true);
+            RefUpdate refUpdate = repository.updateRef(HEAD, true);
             refUpdate.setNewObjectId(remoteHeadId);
             RefUpdate.Result update = refUpdate.forceUpdate();
             if (FAILED_REF_UPDATES.contains(update)) {
@@ -620,7 +809,8 @@ public class GitRepositoryManager
                 // a pinned snapshot already specifies exact object ids; avoid redundant network fetches when they are local
                 return hasPinnedCommits(snapshot);
             }
-            return fetchIntervalNanos > 0
+            return fetchedNanos != 0L
+                    && fetchIntervalNanos > 0
                     && System.nanoTime() - fetchedNanos < fetchIntervalNanos
                     && refreshGeneration >= snapshot.refreshGeneration();
         }
