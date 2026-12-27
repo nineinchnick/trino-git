@@ -48,7 +48,7 @@ public class TestGitMultipleRepositories
     public void testSchemaPerRepository()
     {
         assertThat(query("SHOW SCHEMAS FROM git"))
-                .matches("VALUES VARCHAR 'default', VARCHAR 'information_schema', VARCHAR 'other'");
+                .matches("VALUES VARCHAR 'default', VARCHAR 'information_schema', VARCHAR 'other', VARCHAR 'system'");
         assertThat(query("SELECT count(*) FROM git.default.commits"))
                 .matches("VALUES BIGINT '8'");
         assertThat(query("SELECT count(*) FROM git.other.commits"))

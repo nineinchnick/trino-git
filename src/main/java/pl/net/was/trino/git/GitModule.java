@@ -16,6 +16,7 @@ package pl.net.was.trino.git;
 import com.google.inject.Binder;
 import com.google.inject.Module;
 import com.google.inject.Scopes;
+import io.trino.spi.connector.SystemTable;
 import io.trino.spi.procedure.Procedure;
 
 import static com.google.inject.multibindings.Multibinder.newSetBinder;
@@ -37,6 +38,7 @@ public class GitModule
         binder.bind(PinnedSnapshots.class).in(Scopes.SINGLETON);
         binder.bind(GitTableStatistics.class).in(Scopes.SINGLETON);
         newSetBinder(binder, Procedure.class).addBinding().toProvider(RefreshProcedure.class).in(Scopes.SINGLETON);
+        newSetBinder(binder, SystemTable.class).addBinding().to(RepositoriesSystemTable.class).in(Scopes.SINGLETON);
         configBinder(binder).bindConfig(GitConfig.class);
     }
 }

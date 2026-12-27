@@ -22,6 +22,7 @@ import io.trino.spi.connector.ConnectorPageSourceProvider;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.ConnectorSplitManager;
 import io.trino.spi.connector.ConnectorTransactionHandle;
+import io.trino.spi.connector.SystemTable;
 import io.trino.spi.procedure.Procedure;
 import io.trino.spi.transaction.IsolationLevel;
 
@@ -38,6 +39,7 @@ public class GitConnector
     private final GitSplitManager splitManager;
     private final GitPageSourceProvider pageSourceProvider;
     private final Set<Procedure> procedures;
+    private final Set<SystemTable> systemTables;
     private final PinnedSnapshots pinnedSnapshots;
 
     @Inject
@@ -47,6 +49,7 @@ public class GitConnector
             GitSplitManager splitManager,
             GitPageSourceProvider pageSourceProvider,
             Set<Procedure> procedures,
+            Set<SystemTable> systemTables,
             PinnedSnapshots pinnedSnapshots)
     {
         this.lifeCycleManager = requireNonNull(lifeCycleManager, "lifeCycleManager is null");
@@ -54,6 +57,7 @@ public class GitConnector
         this.splitManager = requireNonNull(splitManager, "splitManager is null");
         this.pageSourceProvider = requireNonNull(pageSourceProvider, "pageSourceProvider is null");
         this.procedures = ImmutableSet.copyOf(requireNonNull(procedures, "procedures is null"));
+        this.systemTables = ImmutableSet.copyOf(requireNonNull(systemTables, "systemTables is null"));
         this.pinnedSnapshots = requireNonNull(pinnedSnapshots, "pinnedSnapshots is null");
     }
 
@@ -99,6 +103,12 @@ public class GitConnector
     public Set<Procedure> getProcedures()
     {
         return procedures;
+    }
+
+    @Override
+    public Set<SystemTable> getSystemTables()
+    {
+        return systemTables;
     }
 
     @Override
