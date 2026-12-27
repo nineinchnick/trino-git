@@ -15,9 +15,15 @@ package pl.net.was.trino.git;
 
 import com.google.inject.Binder;
 import com.google.inject.Module;
+import com.google.inject.Provides;
 import com.google.inject.Scopes;
+import com.google.inject.Singleton;
 import io.trino.spi.connector.SystemTable;
+import io.trino.spi.function.table.ConnectorTableFunction;
 import io.trino.spi.procedure.Procedure;
+import io.trino.spi.type.TypeManager;
+
+import java.util.Set;
 
 import static com.google.inject.multibindings.Multibinder.newSetBinder;
 import static io.airlift.configuration.ConfigBinder.configBinder;
@@ -41,5 +47,12 @@ public class GitModule
         newSetBinder(binder, Procedure.class).addBinding().toProvider(RefreshProcedure.class).in(Scopes.SINGLETON);
         newSetBinder(binder, SystemTable.class).addBinding().to(RepositoriesSystemTable.class).in(Scopes.SINGLETON);
         configBinder(binder).bindConfig(GitConfig.class);
+    }
+
+    @Provides
+    @Singleton
+    public Set<ConnectorTableFunction> createTableFunctions(GitClient gitClient, TypeManager typeManager)
+    {
+        return GitTableFunctions.createTableFunctions(gitClient.getSchemaNames(), typeManager);
     }
 }

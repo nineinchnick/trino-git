@@ -34,6 +34,7 @@ public final class GitTableHandle
     private final TupleDomain<GitColumnHandle> constraint;
     private final OptionalLong limit;
     private final Optional<TableVersion> version;
+    private final Optional<GitTableFunctionSpec> tableFunction;
 
     @JsonCreator
     GitTableHandle(
@@ -41,38 +42,45 @@ public final class GitTableHandle
             @JsonProperty("tableName") String tableName,
             @JsonProperty("constraint") TupleDomain<GitColumnHandle> constraint,
             @JsonProperty("limit") OptionalLong limit,
-            @JsonProperty("version") Optional<TableVersion> version)
+            @JsonProperty("version") Optional<TableVersion> version,
+            @JsonProperty("tableFunction") Optional<GitTableFunctionSpec> tableFunction)
     {
         this.schemaName = requireNonNull(schemaName, "schemaName is null");
         this.tableName = requireNonNull(tableName, "tableName is null");
         this.constraint = requireNonNull(constraint, "constraint is null");
         this.limit = requireNonNull(limit, "limit is null");
         this.version = version == null ? Optional.empty() : version;
+        this.tableFunction = tableFunction == null ? Optional.empty() : tableFunction;
     }
 
     public GitTableHandle(String schemaName, String tableName, TupleDomain<GitColumnHandle> constraint)
     {
-        this(schemaName, tableName, constraint, OptionalLong.empty(), Optional.empty());
+        this(schemaName, tableName, constraint, OptionalLong.empty(), Optional.empty(), Optional.empty());
     }
 
     GitTableHandle(String schemaName, String tableName, TupleDomain<GitColumnHandle> constraint, OptionalLong limit)
     {
-        this(schemaName, tableName, constraint, limit, Optional.empty());
+        this(schemaName, tableName, constraint, limit, Optional.empty(), Optional.empty());
     }
 
     public GitTableHandle withConstraint(TupleDomain<GitColumnHandle> newConstraint)
     {
-        return new GitTableHandle(schemaName, tableName, newConstraint, limit, version);
+        return new GitTableHandle(schemaName, tableName, newConstraint, limit, version, tableFunction);
     }
 
     public GitTableHandle withLimit(OptionalLong newLimit)
     {
-        return new GitTableHandle(schemaName, tableName, constraint, newLimit, version);
+        return new GitTableHandle(schemaName, tableName, constraint, newLimit, version, tableFunction);
     }
 
     public GitTableHandle withVersion(Optional<TableVersion> newVersion)
     {
-        return new GitTableHandle(schemaName, tableName, constraint, limit, newVersion);
+        return new GitTableHandle(schemaName, tableName, constraint, limit, newVersion, tableFunction);
+    }
+
+    public GitTableHandle withTableFunction(Optional<GitTableFunctionSpec> newTableFunction)
+    {
+        return new GitTableHandle(schemaName, tableName, constraint, limit, version, newTableFunction);
     }
 
     @JsonProperty
@@ -105,6 +113,12 @@ public final class GitTableHandle
         return version;
     }
 
+    @JsonProperty
+    public Optional<GitTableFunctionSpec> tableFunction()
+    {
+        return tableFunction;
+    }
+
     public SchemaTableName toSchemaTableName()
     {
         return new SchemaTableName(schemaName, tableName);
@@ -123,13 +137,14 @@ public final class GitTableHandle
                 && tableName.equals(other.tableName)
                 && constraint.equals(other.constraint)
                 && limit.equals(other.limit)
-                && version.equals(other.version);
+                && version.equals(other.version)
+                && tableFunction.equals(other.tableFunction);
     }
 
     @Override
     public int hashCode()
     {
-        return Objects.hash(schemaName, tableName, constraint, limit, version);
+        return Objects.hash(schemaName, tableName, constraint, limit, version, tableFunction);
     }
 
     @Override
@@ -137,6 +152,9 @@ public final class GitTableHandle
     {
         StringBuilder builder = new StringBuilder();
         builder.append(schemaName).append(':').append(tableName);
+        if (tableFunction.isPresent()) {
+            builder.append('(').append(tableFunction.orElseThrow()).append(')');
+        }
         if (version.isPresent()) {
             builder.append('@').append(version.orElseThrow());
         }

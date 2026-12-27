@@ -34,12 +34,15 @@ import io.trino.spi.connector.LimitApplicationResult;
 import io.trino.spi.connector.RelationColumnsMetadata;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.SystemTable;
+import io.trino.spi.connector.TableFunctionApplicationResult;
 import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.FunctionDependencyDeclaration;
 import io.trino.spi.function.FunctionId;
 import io.trino.spi.function.FunctionMetadata;
 import io.trino.spi.function.FunctionProvider;
 import io.trino.spi.function.SchemaFunctionName;
+import io.trino.spi.function.table.ConnectorTableFunction;
+import io.trino.spi.function.table.ConnectorTableFunctionHandle;
 import io.trino.spi.procedure.Procedure;
 import io.trino.spi.statistics.TableStatistics;
 import io.trino.spi.transaction.IsolationLevel;
@@ -64,6 +67,7 @@ public class GitConnector
     private final GitPageSourceProvider pageSourceProvider;
     private final Set<Procedure> procedures;
     private final Set<SystemTable> systemTables;
+    private final Set<ConnectorTableFunction> tableFunctions;
     private final PinnedSnapshots pinnedSnapshots;
     private final GitFunctionProvider functionProvider;
 
@@ -75,6 +79,7 @@ public class GitConnector
             GitPageSourceProvider pageSourceProvider,
             Set<Procedure> procedures,
             Set<SystemTable> systemTables,
+            Set<ConnectorTableFunction> tableFunctions,
             PinnedSnapshots pinnedSnapshots,
             GitFunctionProvider functionProvider)
     {
@@ -84,6 +89,7 @@ public class GitConnector
         this.pageSourceProvider = requireNonNull(pageSourceProvider, "pageSourceProvider is null");
         this.procedures = ImmutableSet.copyOf(requireNonNull(procedures, "procedures is null"));
         this.systemTables = ImmutableSet.copyOf(requireNonNull(systemTables, "systemTables is null"));
+        this.tableFunctions = ImmutableSet.copyOf(requireNonNull(tableFunctions, "tableFunctions is null"));
         this.pinnedSnapshots = requireNonNull(pinnedSnapshots, "pinnedSnapshots is null");
         this.functionProvider = requireNonNull(functionProvider, "functionProvider is null");
     }
@@ -138,6 +144,12 @@ public class GitConnector
     public Set<SystemTable> getSystemTables()
     {
         return systemTables;
+    }
+
+    @Override
+    public Set<ConnectorTableFunction> getTableFunctions()
+    {
+        return tableFunctions;
     }
 
     @Override
@@ -221,6 +233,12 @@ public class GitConnector
         public GitTableHandle getTableHandle(ConnectorSession session, SchemaTableName tableName, Optional<ConnectorTableVersion> startVersion, Optional<ConnectorTableVersion> endVersion)
         {
             return delegate.getTableHandle(session, tableName, startVersion, endVersion);
+        }
+
+        @Override
+        public Optional<TableFunctionApplicationResult<ConnectorTableHandle>> applyTableFunction(ConnectorSession session, ConnectorTableFunctionHandle handle)
+        {
+            return delegate.applyTableFunction(session, handle);
         }
 
         @Override
