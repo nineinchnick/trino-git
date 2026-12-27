@@ -19,7 +19,6 @@ import jakarta.inject.Inject;
 import jakarta.inject.Provider;
 
 import java.lang.invoke.MethodHandle;
-import java.util.Set;
 
 import static io.trino.plugin.base.util.Procedures.checkProcedureArgument;
 import static io.trino.spi.type.VarcharType.VARCHAR;
@@ -43,13 +42,13 @@ public class RefreshProcedure
         }
     }
 
-    private final Set<String> schemaNames;
+    private final RepositoryRegistry registry;
     private final RefreshGenerations refreshGenerations;
 
     @Inject
-    public RefreshProcedure(GitConfig config, RefreshGenerations refreshGenerations)
+    public RefreshProcedure(RepositoryRegistry registry, RefreshGenerations refreshGenerations)
     {
-        this.schemaNames = config.getAllRepositories().keySet();
+        this.registry = requireNonNull(registry, "registry is null");
         this.refreshGenerations = requireNonNull(refreshGenerations, "refreshGenerations is null");
     }
 
@@ -66,10 +65,9 @@ public class RefreshProcedure
     public void refresh(String schemaName)
     {
         if (schemaName == null) {
-            schemaNames.forEach(refreshGenerations::refresh);
+            registry.getSchemaNames().forEach(refreshGenerations::refresh);
             return;
         }
-        checkProcedureArgument(schemaNames.contains(schemaName), "Unknown schema: %s", schemaName);
-        refreshGenerations.refresh(schemaName);
+        checkProcedureArgument(refreshGenerations.refresh(schemaName), "Unknown schema: %s", schemaName);
     }
 }

@@ -34,6 +34,7 @@ import org.eclipse.jgit.transport.RefSpec;
 
 import java.io.File;
 import java.net.URI;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -77,6 +78,16 @@ public class GitConfig
     private URI url;
     private Map<String, URI> repositories = ImmutableMap.of();
     private File repositoriesFile;
+    private File registryFile;
+    private boolean sharedManagedStorage;
+    private File branchAccessControlFile;
+    private GitSigningService.SigningFormat signingFormat = GitSigningService.SigningFormat.NONE;
+    private File signingKeyPath;
+    private String signingKeyPassphrase;
+    private boolean signCommits;
+    private boolean signTags;
+    private File allowedSignersFile;
+    private File revokedSignersFile;
     private Set<String> allowedSchemes = DEFAULT_ALLOWED_SCHEMES;
     private String username;
     private String password;
@@ -171,6 +182,138 @@ public class GitConfig
         return this;
     }
 
+    public File getRegistryFile()
+    {
+        return registryFile;
+    }
+
+    @Config("git.registry-file")
+    @ConfigDescription("Path to a JSON file persisting dynamically created schemas (defaults to <git.cache-directory>/catalogs/<catalog>/.trino-repositories.json)")
+    public GitConfig setRegistryFile(File registryFile)
+    {
+        this.registryFile = registryFile;
+        return this;
+    }
+
+    public boolean isSharedManagedStorage()
+    {
+        return sharedManagedStorage;
+    }
+
+    @Config("git.shared-managed-storage")
+    @ConfigDescription("Set true only when git.cache-directory is on shared storage accessible by all workers so managed bare repositories can be scheduled on remote workers")
+    public GitConfig setSharedManagedStorage(boolean sharedManagedStorage)
+    {
+        this.sharedManagedStorage = sharedManagedStorage;
+        return this;
+    }
+
+    public File getBranchAccessControlFile()
+    {
+        return branchAccessControlFile;
+    }
+
+    @Config("git.branch-access-control-file")
+    @ConfigDescription("Path to a JSON file defining per-branch write, force-push, and delete authorization rules")
+    public GitConfig setBranchAccessControlFile(File branchAccessControlFile)
+    {
+        this.branchAccessControlFile = branchAccessControlFile;
+        return this;
+    }
+
+    @NotNull
+    public GitSigningService.SigningFormat getSigningFormat()
+    {
+        return signingFormat;
+    }
+
+    @Config("git.signing-format")
+    @ConfigDescription("Commit and tag signing format: none or ssh")
+    public GitConfig setSigningFormat(GitSigningService.SigningFormat signingFormat)
+    {
+        this.signingFormat = signingFormat;
+        return this;
+    }
+
+    public File getSigningKeyPath()
+    {
+        return signingKeyPath;
+    }
+
+    @Config("git.signing-key-path")
+    @ConfigDescription("Path to the SSH private key file used to sign commits and tags when git.signing-format=ssh")
+    public GitConfig setSigningKeyPath(File signingKeyPath)
+    {
+        this.signingKeyPath = signingKeyPath;
+        return this;
+    }
+
+    public String getSigningKeyPassphrase()
+    {
+        return signingKeyPassphrase;
+    }
+
+    @Config("git.signing-key-passphrase")
+    @ConfigSecuritySensitive
+    @ConfigDescription("Optional passphrase for git.signing-key-path")
+    public GitConfig setSigningKeyPassphrase(String signingKeyPassphrase)
+    {
+        this.signingKeyPassphrase = signingKeyPassphrase;
+        return this;
+    }
+
+    public boolean isSignCommits()
+    {
+        return signCommits;
+    }
+
+    @Config("git.sign-commits")
+    @ConfigDescription("Sign commits created by the connector using git.signing-format and git.signing-key-path")
+    public GitConfig setSignCommits(boolean signCommits)
+    {
+        this.signCommits = signCommits;
+        return this;
+    }
+
+    public boolean isSignTags()
+    {
+        return signTags;
+    }
+
+    @Config("git.sign-tags")
+    @ConfigDescription("Sign annotated tags created by the connector using git.signing-format and git.signing-key-path")
+    public GitConfig setSignTags(boolean signTags)
+    {
+        this.signTags = signTags;
+        return this;
+    }
+
+    public File getAllowedSignersFile()
+    {
+        return allowedSignersFile;
+    }
+
+    @Config("git.allowed-signers-file")
+    @ConfigDescription("Path to an OpenSSH allowed_signers file for SSH commit and tag signature verification")
+    public GitConfig setAllowedSignersFile(File allowedSignersFile)
+    {
+        this.allowedSignersFile = allowedSignersFile;
+        return this;
+    }
+
+    public File getRevokedSignersFile()
+    {
+        return revokedSignersFile;
+    }
+
+    @Config("git.revoked-signers-file")
+    @ConfigDescription("Optional path to an OpenSSH KRL revocation file for SSH signature verification")
+    public GitConfig setRevokedSignersFile(File revokedSignersFile)
+    {
+        this.revokedSignersFile = revokedSignersFile;
+        return this;
+    }
+
     @NotNull
     public Set<String> getAllowedSchemes()
     {
@@ -212,6 +355,98 @@ public class GitConfig
         return result.specs();
     }
 
+    public Map<String, RepositoryCredentials> getCredentialProfiles()
+    {
+        SnapshotResult result = loadSnapshot();
+        if (result.error() != null) {
+            throw result.error();
+        }
+        return result.profiles();
+    }
+
+    public Map<String, List<String>> getCredentialProfileAllowedUrlPrefixes()
+    {
+        SnapshotResult result = loadSnapshot();
+        if (result.error() != null) {
+            throw result.error();
+        }
+        return result.profileAllowedUrlPrefixes();
+    }
+
+    public RepositoryCredentials getDefaultCredentials()
+    {
+        SnapshotResult result = loadSnapshot();
+        if (result.error() != null) {
+            throw result.error();
+        }
+        return result.defaultCredentials();
+    }
+
+    void validateDynamicSpec(RepositorySpec spec)
+    {
+        validateSchemaName(spec.schemaName());
+        URI specUrl = spec.url();
+        checkArgument(isValidAndWithoutCredentials(specUrl),
+                "Repository URL must be valid and must not contain embedded credentials: %s",
+                sanitizeUrl(specUrl));
+        checkArgument(specUrl.getRawQuery() == null && specUrl.getRawFragment() == null,
+                "Dynamic repository URL must not contain query parameters or fragments: %s",
+                sanitizeUrl(specUrl));
+        if (!spec.managed()) {
+            String scheme = specUrl.getScheme().toLowerCase(ENGLISH);
+            checkArgument(allowedSchemes != null && allowedSchemes.contains(scheme),
+                    "Repository URL scheme '%s' is not allowed by git.allowed-schemes (%s)",
+                    scheme,
+                    allowedSchemes);
+        }
+        if (spec.credentialProfileName().isPresent()
+                && !"none".equalsIgnoreCase(spec.credentialProfileName().orElseThrow())) {
+            String profileName = spec.credentialProfileName().orElseThrow();
+            List<String> allowedPrefixes = getCredentialProfileAllowedUrlPrefixes().getOrDefault(profileName, List.of());
+            checkArgument(!allowedPrefixes.isEmpty(),
+                    "Credential profile '%s' must define non-empty allowedUrlPrefixes in git.repositories-file before use by dynamic schemas",
+                    profileName);
+            String urlString = specUrl.toString();
+            boolean prefixMatched = allowedPrefixes.stream().anyMatch(urlString::startsWith);
+            checkArgument(
+                    prefixMatched,
+                    "Repository URL '%s' is not authorized for credential profile '%s'",
+                    sanitizeUrl(specUrl),
+                    profileName);
+        }
+        checkArgument(!(spec.credentials().password().isPresent()
+                        && "http".equalsIgnoreCase(specUrl.getScheme())
+                        && !isLoopback(specUrl.getHost())),
+                "Password credentials must not be used with plaintext http URLs");
+        switch (spec.mode()) {
+            case LOCAL_DIRECT -> checkArgument(
+                    "file".equalsIgnoreCase(specUrl.getScheme())
+                            && spec.cloneDepth().isEmpty()
+                            && spec.filter().isEmpty(),
+                    "local_direct repositories require a file:// URL and cannot specify clone_depth or filter");
+            case REMOTE_CLONE -> checkArgument(
+                    spec.cloneDepth().isEmpty() && spec.filter().isEmpty(),
+                    "remote_clone repositories cannot specify clone_depth or filter; use partial_clone mode instead");
+            case PARTIAL_CLONE -> {
+                checkArgument(
+                        spec.cloneDepth().isPresent() || spec.filter().isPresent(),
+                        "partial_clone repositories must set clone_depth or filter");
+                if (spec.filter().isPresent()) {
+                    checkArgument(
+                            isValidFilterSpec(spec.filter().orElseThrow()),
+                            "Invalid partial clone filter spec: %s",
+                            spec.filter().orElseThrow());
+                }
+            }
+        }
+        for (String refspec : spec.fetchRefspecs()) {
+            checkArgument(isValidRefSpec(refspec), "Invalid fetch refspec: %s", refspec);
+        }
+        for (String pattern : spec.protectedBranches()) {
+            checkArgument(isValidGlobPattern(pattern), "Invalid protected branch glob pattern: %s", pattern);
+        }
+    }
+
     @AssertTrue(message = "git.repositories-file must be readable and valid")
     public boolean isRepositoriesFileValid()
     {
@@ -227,6 +462,9 @@ public class GitConfig
     @AssertTrue(message = "git.url, git.repositories, or git.repositories-file must configure at least one repository")
     public boolean isAnyRepositoryConfigured()
     {
+        if (allowWrites) {
+            return true;
+        }
         Optional<Map<String, RepositorySpec>> specs = tryLoadSpecs();
         return specs.isEmpty() || !specs.orElseThrow().isEmpty();
     }
@@ -421,6 +659,56 @@ public class GitConfig
             return true;
         }
         return GitWriteGuard.isValidIdentityValue(authorEmailTemplate);
+    }
+
+    @AssertTrue(message = "git.branch-access-control-file must be readable and valid")
+    public boolean isBranchAccessControlFileValid()
+    {
+        if (branchAccessControlFile == null) {
+            return true;
+        }
+        try {
+            GitBranchAccessControl.loadRules(branchAccessControlFile.toPath());
+            return true;
+        }
+        catch (RuntimeException _) {
+            return false;
+        }
+    }
+
+    @AssertTrue(message = "git.sign-commits and git.sign-tags require git.signing-format=ssh and git.signing-key-path")
+    public boolean isSigningConfigurationValid()
+    {
+        if (!signCommits && !signTags) {
+            return true;
+        }
+        return signingFormat == GitSigningService.SigningFormat.SSH && signingKeyPath != null;
+    }
+
+    @AssertTrue(message = "git.signing-key-passphrase requires git.signing-key-path")
+    public boolean isSigningPassphraseValid()
+    {
+        return signingKeyPassphrase == null || signingKeyPassphrase.isEmpty() || signingKeyPath != null;
+    }
+
+    @AssertTrue(message = "git.allowed-signers-file must exist and be a readable regular file")
+    public boolean isAllowedSignersFileValid()
+    {
+        if (allowedSignersFile == null) {
+            return true;
+        }
+        Path path = allowedSignersFile.toPath();
+        return Files.isRegularFile(path) && Files.isReadable(path);
+    }
+
+    @AssertTrue(message = "git.revoked-signers-file must exist and be a readable regular file")
+    public boolean isRevokedSignersFileValid()
+    {
+        if (revokedSignersFile == null) {
+            return true;
+        }
+        Path path = revokedSignersFile.toPath();
+        return Files.isRegularFile(path) && Files.isReadable(path);
     }
 
     @AssertTrue(message = "git.pack-window-size must be a power of 2")
@@ -1035,6 +1323,8 @@ public class GitConfig
             try {
                 RepositoryCredentials defaultCredentials = buildCatalogCredentials();
                 Map<String, RepositorySpec> result = new LinkedHashMap<>();
+                Map<String, RepositoryCredentials> profiles = ImmutableMap.of();
+                Map<String, List<String>> profileAllowedPrefixes = ImmutableMap.of();
                 if (url != null) {
                     result.put(DEFAULT_SCHEMA, buildInlineSpec(DEFAULT_SCHEMA, url, defaultCredentials));
                 }
@@ -1042,18 +1332,28 @@ public class GitConfig
                     result.put(entry.getKey(), buildInlineSpec(entry.getKey(), entry.getValue(), defaultCredentials));
                 }
                 if (repositoriesFile != null) {
-                    Map<String, RepositorySpec> fileSpecs = RepositoriesConfigFile.load(repositoriesFile.toPath(), this, defaultCredentials);
-                    for (Map.Entry<String, RepositorySpec> entry : fileSpecs.entrySet()) {
+                    RepositoriesConfigFile.LoadedConfig loaded = RepositoriesConfigFile.loadWithProfiles(
+                            repositoriesFile.toPath(),
+                            this,
+                            defaultCredentials);
+                    profiles = loaded.profiles();
+                    profileAllowedPrefixes = loaded.profileAllowedUrlPrefixes();
+                    for (Map.Entry<String, RepositorySpec> entry : loaded.specs().entrySet()) {
                         checkArgument(!result.containsKey(entry.getKey()),
                                 "Duplicate schema '%s' defined in git.repositories-file and git.url/git.repositories",
                                 entry.getKey());
                         result.put(entry.getKey(), entry.getValue());
                     }
                 }
-                cachedSpecs = new SnapshotResult(ImmutableMap.copyOf(result), null);
+                cachedSpecs = new SnapshotResult(
+                        ImmutableMap.copyOf(result),
+                        ImmutableMap.copyOf(profiles),
+                        ImmutableMap.copyOf(profileAllowedPrefixes),
+                        defaultCredentials,
+                        null);
             }
             catch (RuntimeException e) {
-                cachedSpecs = new SnapshotResult(null, e);
+                cachedSpecs = new SnapshotResult(null, ImmutableMap.of(), ImmutableMap.of(), RepositoryCredentials.EMPTY, e);
             }
             return cachedSpecs;
         }
@@ -1234,5 +1534,10 @@ public class GitConfig
         return false;
     }
 
-    private record SnapshotResult(Map<String, RepositorySpec> specs, RuntimeException error) {}
+    private record SnapshotResult(
+            Map<String, RepositorySpec> specs,
+            Map<String, RepositoryCredentials> profiles,
+            Map<String, List<String>> profileAllowedUrlPrefixes,
+            RepositoryCredentials defaultCredentials,
+            RuntimeException error) {}
 }

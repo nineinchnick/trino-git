@@ -54,6 +54,10 @@ public final class RepositorySpec
     private final boolean writable;
     private final List<String> protectedBranches;
     private final RepositoryCredentials credentials;
+    private final Optional<String> credentialProfileName;
+    private final boolean managed;
+    private final Optional<String> defaultBranch;
+    private final String registrationId;
 
     private RepositorySpec(Builder builder)
     {
@@ -67,11 +71,15 @@ public final class RepositorySpec
         this.writable = builder.writable;
         this.protectedBranches = ImmutableList.copyOf(requireNonNull(builder.protectedBranches, "protectedBranches is null"));
         this.credentials = requireNonNull(builder.credentials, "credentials is null");
+        this.credentialProfileName = requireNonNull(builder.credentialProfileName, "credentialProfileName is null");
+        this.managed = builder.managed;
+        this.defaultBranch = requireNonNull(builder.defaultBranch, "defaultBranch is null");
 
         checkArgument(!fetchRefspecs.isEmpty(), "fetchRefspecs must not be empty");
         if (cloneDepth.isPresent()) {
             checkArgument(cloneDepth.orElseThrow() >= 1, "cloneDepth must be at least 1: %s", cloneDepth.orElseThrow());
         }
+        this.registrationId = builder.registrationId != null ? builder.registrationId : "static:" + repositoryKey();
     }
 
     public static Builder builder(String schemaName, URI url)
@@ -127,6 +135,39 @@ public final class RepositorySpec
     public RepositoryCredentials credentials()
     {
         return credentials;
+    }
+
+    public Optional<String> credentialProfileName()
+    {
+        return credentialProfileName;
+    }
+
+    public boolean managed()
+    {
+        return managed;
+    }
+
+    public Optional<String> defaultBranch()
+    {
+        return defaultBranch;
+    }
+
+    public String registrationId()
+    {
+        return registrationId;
+    }
+
+    public DynamicRepositorySpec toDynamicSplitSpec()
+    {
+        return DynamicRepositorySpec.builder(schemaName, url.toString(), mode)
+                .setRegistrationId(registrationId)
+                .setCredentialProfileName(credentialProfileName)
+                .setFetchRefspecs(fetchRefspecs)
+                .setFetchIntervalMillis(fetchInterval.toMillis())
+                .setCloneDepth(cloneDepth)
+                .setFilter(filter)
+                .setManaged(managed)
+                .build();
     }
 
     /**
@@ -200,6 +241,7 @@ public final class RepositorySpec
             return false;
         }
         return writable == that.writable
+                && managed == that.managed
                 && schemaName.equals(that.schemaName)
                 && url.equals(that.url)
                 && mode == that.mode
@@ -208,7 +250,10 @@ public final class RepositorySpec
                 && cloneDepth.equals(that.cloneDepth)
                 && filter.equals(that.filter)
                 && protectedBranches.equals(that.protectedBranches)
-                && credentials.equals(that.credentials);
+                && credentials.equals(that.credentials)
+                && credentialProfileName.equals(that.credentialProfileName)
+                && defaultBranch.equals(that.defaultBranch)
+                && registrationId.equals(that.registrationId);
     }
 
     @Override
@@ -224,7 +269,11 @@ public final class RepositorySpec
                 filter,
                 writable,
                 protectedBranches,
-                credentials);
+                credentials,
+                credentialProfileName,
+                managed,
+                defaultBranch,
+                registrationId);
     }
 
     @Override
@@ -253,6 +302,10 @@ public final class RepositorySpec
         private boolean writable;
         private List<String> protectedBranches = DEFAULT_PROTECTED_BRANCHES;
         private RepositoryCredentials credentials = RepositoryCredentials.EMPTY;
+        private Optional<String> credentialProfileName = Optional.empty();
+        private boolean managed;
+        private Optional<String> defaultBranch = Optional.empty();
+        private String registrationId;
 
         private Builder(String schemaName, URI url)
         {
@@ -305,6 +358,30 @@ public final class RepositorySpec
         public Builder setCredentials(RepositoryCredentials credentials)
         {
             this.credentials = requireNonNull(credentials, "credentials is null");
+            return this;
+        }
+
+        public Builder setCredentialProfileName(Optional<String> credentialProfileName)
+        {
+            this.credentialProfileName = requireNonNull(credentialProfileName, "credentialProfileName is null");
+            return this;
+        }
+
+        public Builder setManaged(boolean managed)
+        {
+            this.managed = managed;
+            return this;
+        }
+
+        public Builder setDefaultBranch(Optional<String> defaultBranch)
+        {
+            this.defaultBranch = requireNonNull(defaultBranch, "defaultBranch is null");
+            return this;
+        }
+
+        public Builder setRegistrationId(String registrationId)
+        {
+            this.registrationId = requireNonNull(registrationId, "registrationId is null");
             return this;
         }
 

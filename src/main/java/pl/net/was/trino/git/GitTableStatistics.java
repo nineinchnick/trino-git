@@ -13,6 +13,8 @@
  */
 package pl.net.was.trino.git;
 
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
 import com.google.inject.Inject;
 import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.statistics.ColumnStatistics;
@@ -27,6 +29,7 @@ import org.eclipse.jgit.revwalk.RevWalk;
 import org.eclipse.jgit.treewalk.TreeWalk;
 
 import java.io.IOException;
+import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -48,10 +51,14 @@ public class GitTableStatistics
     private static final int MAX_COUNTED_COMMITS = 50_000;
     private static final int MAX_COUNTED_TREE_ENTRIES = 100_000;
     private static final double ESTIMATED_FILES_PER_COMMIT = 4.0;
+    private static final int MAX_CACHED_STATS = 512;
 
     private final GitRepositoryManager repositoryManager;
     private final RefreshGenerations refreshGenerations;
-    private final ConcurrentMap<String, CachedStats> cache = new ConcurrentHashMap<>();
+    private final Cache<String, CachedStats> cache = CacheBuilder.newBuilder()
+            .maximumSize(MAX_CACHED_STATS)
+            .expireAfterAccess(Duration.ofMinutes(30))
+            .build();
     private final ConcurrentMap<StatsKey, CompletableFuture<RepoStats>> inFlight = new ConcurrentHashMap<>();
 
     @Inject
@@ -59,6 +66,11 @@ public class GitTableStatistics
     {
         this.repositoryManager = requireNonNull(repositoryManager, "repositoryManager is null");
         this.refreshGenerations = requireNonNull(refreshGenerations, "refreshGenerations is null");
+    }
+
+    public void evict(String repositoryKey)
+    {
+        cache.invalidate(requireNonNull(repositoryKey, "repositoryKey is null"));
     }
 
     public TableStatistics getTableStatistics(GitTableHandle handle, GitTable gitTable)
@@ -222,7 +234,7 @@ public class GitTableStatistics
         long generation = refreshGenerations.get(schemaName);
         String repositoryKey = repositoryManager.getRepositoryKey(schemaName);
         long revision = repositoryManager.getRepositoryRevision(schemaName);
-        CachedStats cached = cache.get(repositoryKey);
+        CachedStats cached = cache.getIfPresent(repositoryKey);
         if (cached != null
                 && revision != 0L
                 && cached.generation() == generation
@@ -240,17 +252,17 @@ public class GitTableStatistics
         if (existing != null) {
             return existing.join();
         }
-        try {
-            Repository repository = repositoryManager.getRepository(schemaName, Snapshot.latest(generation)).getRepository();
+        try (GitRepositoryManager.RepositoryLease lease = repositoryManager.openRepositoryLease(schemaName, Snapshot.latest(generation), Optional.empty())) {
+            Repository repository = lease.repository();
             long updatedRevision = repositoryManager.getRepositoryRevision(schemaName);
-            CachedStats refreshed = cache.get(repositoryKey);
+            CachedStats refreshed = cache.getIfPresent(repositoryKey);
             if (refreshed != null && updatedRevision != 0L && refreshed.generation() == generation && refreshed.revision() == updatedRevision) {
                 created.complete(refreshed.stats());
                 return refreshed.stats();
             }
             RepoStats computed = computeRepoStats(repository);
             CachedStats next = new CachedStats(generation, updatedRevision, computed);
-            cache.compute(repositoryKey, (_, current) ->
+            cache.asMap().compute(repositoryKey, (_, current) ->
                     current != null && (current.generation() > next.generation() || (current.generation() == next.generation() && current.revision() > next.revision()))
                             ? current
                             : next);

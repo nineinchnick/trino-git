@@ -40,6 +40,7 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.function.Function;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
@@ -76,16 +77,15 @@ public final class GitTableFunctions
 
     private GitTableFunctions() {}
 
-    static Set<ConnectorTableFunction> createTableFunctions(Set<String> schemaNames, TypeManager typeManager)
+    static Set<ConnectorTableFunction> createTableFunctions(Function<String, Optional<RepositorySpec>> specLookup, TypeManager typeManager)
     {
         ClassLoader classLoader = GitTableFunctions.class.getClassLoader();
-        Set<String> schemas = Set.copyOf(schemaNames);
         return ImmutableSet.<ConnectorTableFunction>builder()
-                .add(new ClassLoaderSafeConnectorTableFunction(new LogFunction(schemas, typeManager), classLoader))
-                .add(new ClassLoaderSafeConnectorTableFunction(new DiffFunction(schemas, typeManager), classLoader))
-                .add(new ClassLoaderSafeConnectorTableFunction(new BlameFunction(schemas, typeManager), classLoader))
-                .add(new ClassLoaderSafeConnectorTableFunction(new TreeFunction(schemas, typeManager), classLoader))
-                .add(new ClassLoaderSafeConnectorTableFunction(new GrepFunction(schemas, typeManager), classLoader))
+                .add(new ClassLoaderSafeConnectorTableFunction(new LogFunction(specLookup, typeManager), classLoader))
+                .add(new ClassLoaderSafeConnectorTableFunction(new DiffFunction(specLookup, typeManager), classLoader))
+                .add(new ClassLoaderSafeConnectorTableFunction(new BlameFunction(specLookup, typeManager), classLoader))
+                .add(new ClassLoaderSafeConnectorTableFunction(new TreeFunction(specLookup, typeManager), classLoader))
+                .add(new ClassLoaderSafeConnectorTableFunction(new GrepFunction(specLookup, typeManager), classLoader))
                 .build();
     }
 
@@ -114,13 +114,11 @@ public final class GitTableFunctions
                 .collect(toImmutableList()));
     }
 
-    private static String requireSchema(Map<String, Argument> arguments, Set<String> schemaNames)
+    private static RepositorySpec requireSchemaSpec(Map<String, Argument> arguments, Function<String, Optional<RepositorySpec>> specLookup)
     {
         String schema = requireNonEmptyString(arguments, "SCHEMA");
-        if (!schemaNames.contains(schema)) {
-            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Unknown repository schema: " + schema);
-        }
-        return schema;
+        return specLookup.apply(schema)
+                .orElseThrow(() -> new TrinoException(INVALID_FUNCTION_ARGUMENT, "Unknown repository schema: " + schema));
     }
 
     private static String requireNonEmptyString(Map<String, Argument> arguments, String name)
@@ -207,10 +205,11 @@ public final class GitTableFunctions
         }
     }
 
-    private static TableFunctionAnalysis buildAnalysis(String schema, GitTableFunctionSpec spec, TypeManager typeManager)
+    private static TableFunctionAnalysis buildAnalysis(RepositorySpec repoSpec, GitTableFunctionSpec spec, TypeManager typeManager)
     {
-        GitTableHandle tableHandle = new GitTableHandle(schema, spec.kind().syntheticTableName(), TupleDomain.all())
-                .withTableFunction(Optional.of(spec));
+        GitTableHandle tableHandle = new GitTableHandle(repoSpec.schemaName(), spec.kind().syntheticTableName(), TupleDomain.all())
+                .withTableFunction(Optional.of(spec))
+                .withRegistrationId(Optional.of(repoSpec.registrationId()));
         Descriptor returnedType = toDescriptor(getTable(spec.kind(), typeManager));
         return TableFunctionAnalysis.builder()
                 .returnedType(returnedType)
@@ -221,10 +220,10 @@ public final class GitTableFunctions
     private static final class LogFunction
             extends AbstractConnectorTableFunction
     {
-        private final Set<String> schemaNames;
+        private final Function<String, Optional<RepositorySpec>> specLookup;
         private final TypeManager typeManager;
 
-        private LogFunction(Set<String> schemaNames, TypeManager typeManager)
+        private LogFunction(Function<String, Optional<RepositorySpec>> specLookup, TypeManager typeManager)
         {
             super(SCHEMA_NAME,
                     "log",
@@ -237,7 +236,7 @@ public final class GitTableFunctions
                             ScalarArgumentSpecification.builder().name("MAX_COUNT").type(BIGINT).defaultValue(null).build()),
                     GENERIC_TABLE,
                     "Walks Git commit history between from_ref and to_ref");
-            this.schemaNames = schemaNames;
+            this.specLookup = specLookup;
             this.typeManager = typeManager;
         }
 
@@ -248,7 +247,8 @@ public final class GitTableFunctions
                 Map<String, Argument> arguments,
                 ConnectorAccessControl accessControl)
         {
-            String schema = requireSchema(arguments, schemaNames);
+            RepositorySpec repoSpec = requireSchemaSpec(arguments, specLookup);
+            String schema = repoSpec.schemaName();
             checkTableAccess(accessControl, schema, GitClient.Table.COMMITS, COMMIT_COLUMNS);
             Optional<String> fromRef = optionalString(arguments, "FROM_REF");
             if (fromRef.isPresent() && fromRef.orElseThrow().isBlank()) {
@@ -269,17 +269,17 @@ public final class GitTableFunctions
                     .setPath(path)
                     .setMaxCount(maxCount)
                     .build();
-            return buildAnalysis(schema, spec, typeManager);
+            return buildAnalysis(repoSpec, spec, typeManager);
         }
     }
 
     private static final class DiffFunction
             extends AbstractConnectorTableFunction
     {
-        private final Set<String> schemaNames;
+        private final Function<String, Optional<RepositorySpec>> specLookup;
         private final TypeManager typeManager;
 
-        private DiffFunction(Set<String> schemaNames, TypeManager typeManager)
+        private DiffFunction(Function<String, Optional<RepositorySpec>> specLookup, TypeManager typeManager)
         {
             super(SCHEMA_NAME,
                     "diff",
@@ -292,7 +292,7 @@ public final class GitTableFunctions
                             ScalarArgumentSpecification.builder().name("INCLUDE_PATCH").type(BOOLEAN).defaultValue(true).build()),
                     GENERIC_TABLE,
                     "Diffs two Git refs or a merge-base three-dot range");
-            this.schemaNames = schemaNames;
+            this.specLookup = specLookup;
             this.typeManager = typeManager;
         }
 
@@ -303,7 +303,8 @@ public final class GitTableFunctions
                 Map<String, Argument> arguments,
                 ConnectorAccessControl accessControl)
         {
-            String schema = requireSchema(arguments, schemaNames);
+            RepositorySpec repoSpec = requireSchemaSpec(arguments, specLookup);
+            String schema = repoSpec.schemaName();
             checkTableAccess(accessControl, schema, GitClient.Table.DIFFS, DIFF_COLUMNS);
             String fromRef = requireNonEmptyString(arguments, "FROM_REF");
             String toRef = requireNonEmptyString(arguments, "TO_REF");
@@ -317,17 +318,17 @@ public final class GitTableFunctions
                     .setDetectRenames(detectRenames)
                     .setIncludePatch(includePatch)
                     .build();
-            return buildAnalysis(schema, spec, typeManager);
+            return buildAnalysis(repoSpec, spec, typeManager);
         }
     }
 
     private static final class BlameFunction
             extends AbstractConnectorTableFunction
     {
-        private final Set<String> schemaNames;
+        private final Function<String, Optional<RepositorySpec>> specLookup;
         private final TypeManager typeManager;
 
-        private BlameFunction(Set<String> schemaNames, TypeManager typeManager)
+        private BlameFunction(Function<String, Optional<RepositorySpec>> specLookup, TypeManager typeManager)
         {
             super(SCHEMA_NAME,
                     "blame",
@@ -339,7 +340,7 @@ public final class GitTableFunctions
                             ScalarArgumentSpecification.builder().name("IGNORE_WHITESPACE").type(BOOLEAN).defaultValue(false).build()),
                     GENERIC_TABLE,
                     "Computes line-by-line authorship for a file at a Git ref");
-            this.schemaNames = schemaNames;
+            this.specLookup = specLookup;
             this.typeManager = typeManager;
         }
 
@@ -350,7 +351,8 @@ public final class GitTableFunctions
                 Map<String, Argument> arguments,
                 ConnectorAccessControl accessControl)
         {
-            String schema = requireSchema(arguments, schemaNames);
+            RepositorySpec repoSpec = requireSchemaSpec(arguments, specLookup);
+            String schema = repoSpec.schemaName();
             checkTableAccess(accessControl, schema, GitClient.Table.COMMITS, BLAME_COMMIT_COLUMNS);
             checkTableAccess(accessControl, schema, GitClient.Table.FILES, BLAME_FILE_COLUMNS);
             String path = validateRepoPath(requireNonEmptyString(arguments, "PATH"), "path", false);
@@ -363,18 +365,18 @@ public final class GitTableFunctions
                     .setFollowRenames(followRenames)
                     .setIgnoreWhitespace(ignoreWhitespace)
                     .build();
-            return buildAnalysis(schema, spec, typeManager);
+            return buildAnalysis(repoSpec, spec, typeManager);
         }
     }
 
     private static final class TreeFunction
             extends AbstractConnectorTableFunction
     {
-        private final Set<String> schemaNames;
+        private final Function<String, Optional<RepositorySpec>> specLookup;
         private final TypeManager typeManager;
         private final List<ColumnSchema> treeFileColumns;
 
-        private TreeFunction(Set<String> schemaNames, TypeManager typeManager)
+        private TreeFunction(Function<String, Optional<RepositorySpec>> specLookup, TypeManager typeManager)
         {
             super(SCHEMA_NAME,
                     "tree",
@@ -385,7 +387,7 @@ public final class GitTableFunctions
                             ScalarArgumentSpecification.builder().name("RECURSIVE").type(BOOLEAN).defaultValue(true).build()),
                     GENERIC_TABLE,
                     "Lists tree entries at a Git ref with sizes, binary flags, and gitattributes");
-            this.schemaNames = schemaNames;
+            this.specLookup = specLookup;
             this.typeManager = typeManager;
             this.treeFileColumns = toColumnSchemas(TreeTableFunctionReader.buildColumns(typeManager));
         }
@@ -397,7 +399,8 @@ public final class GitTableFunctions
                 Map<String, Argument> arguments,
                 ConnectorAccessControl accessControl)
         {
-            String schema = requireSchema(arguments, schemaNames);
+            RepositorySpec repoSpec = requireSchemaSpec(arguments, specLookup);
+            String schema = repoSpec.schemaName();
             checkTableAccess(accessControl, schema, GitClient.Table.FILES, treeFileColumns);
             String ref = requireNonEmptyString(arguments, "REF");
             Optional<String> pathPrefix = optionalString(arguments, "PATH_PREFIX")
@@ -408,17 +411,17 @@ public final class GitTableFunctions
                     .setPath(pathPrefix)
                     .setRecursive(recursive)
                     .build();
-            return buildAnalysis(schema, spec, typeManager);
+            return buildAnalysis(repoSpec, spec, typeManager);
         }
     }
 
     private static final class GrepFunction
             extends AbstractConnectorTableFunction
     {
-        private final Set<String> schemaNames;
+        private final Function<String, Optional<RepositorySpec>> specLookup;
         private final TypeManager typeManager;
 
-        private GrepFunction(Set<String> schemaNames, TypeManager typeManager)
+        private GrepFunction(Function<String, Optional<RepositorySpec>> specLookup, TypeManager typeManager)
         {
             super(SCHEMA_NAME,
                     "grep",
@@ -431,7 +434,7 @@ public final class GitTableFunctions
                             ScalarArgumentSpecification.builder().name("MAX_MATCHES_PER_FILE").type(INTEGER).defaultValue((long) GrepTableFunctionReader.DEFAULT_MAX_MATCHES_PER_FILE).build()),
                     GENERIC_TABLE,
                     "Searches text files in a Git ref tree using a regular expression");
-            this.schemaNames = schemaNames;
+            this.specLookup = specLookup;
             this.typeManager = typeManager;
         }
 
@@ -442,7 +445,8 @@ public final class GitTableFunctions
                 Map<String, Argument> arguments,
                 ConnectorAccessControl accessControl)
         {
-            String schema = requireSchema(arguments, schemaNames);
+            RepositorySpec repoSpec = requireSchemaSpec(arguments, specLookup);
+            String schema = repoSpec.schemaName();
             checkTableAccess(accessControl, schema, GitClient.Table.FILES, GREP_FILE_COLUMNS);
             String pattern = requireNonEmptyString(arguments, "PATTERN");
             boolean ignoreCase = booleanArg(arguments, "IGNORE_CASE", false);
@@ -468,7 +472,7 @@ public final class GitTableFunctions
                     .setIgnoreCase(ignoreCase)
                     .setMaxMatchesPerFile(OptionalInt.of(cappedMaxMatches))
                     .build();
-            return buildAnalysis(schema, spec, typeManager);
+            return buildAnalysis(repoSpec, spec, typeManager);
         }
     }
 }

@@ -13,10 +13,8 @@
  */
 package pl.net.was.trino.git;
 
-import com.google.common.collect.ImmutableMap;
 import com.google.inject.Inject;
 
-import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 
@@ -28,33 +26,60 @@ import static java.util.Objects.requireNonNull;
  */
 public class RefreshGenerations
 {
-    private final Map<String, String> schemaToRepositoryKey;
+    private final RepositoryRegistry registry;
     private final ConcurrentMap<String, Long> generations = new ConcurrentHashMap<>();
+    private final Object mutationLock = new Object();
 
     @Inject
-    public RefreshGenerations(GitConfig config)
+    public RefreshGenerations(RepositoryRegistry registry)
     {
-        requireNonNull(config, "config is null");
-        ImmutableMap.Builder<String, String> keys = ImmutableMap.builder();
-        for (Map.Entry<String, RepositorySpec> entry : config.getRepositorySpecs().entrySet()) {
-            keys.put(entry.getKey(), entry.getValue().repositoryKey());
-        }
-        this.schemaToRepositoryKey = keys.buildOrThrow();
+        this.registry = requireNonNull(registry, "registry is null");
+    }
+
+    RefreshGenerations(GitConfig config)
+    {
+        this(new RepositoryRegistry(requireNonNull(config, "config is null")));
     }
 
     public long get(String schemaName)
     {
-        return generations.getOrDefault(keyFor(schemaName), 0L);
+        return registry.findSpec(schemaName)
+                .map(spec -> getByKey(spec.repositoryKey()))
+                .orElse(0L);
     }
 
-    public void refresh(String schemaName)
+    public long getByKey(String repositoryKey)
     {
-        // generations start at the current time, so they keep growing after the coordinator restarts
-        generations.merge(keyFor(schemaName), System.currentTimeMillis(), (previous, now) -> Math.max(previous + 1, now));
+        return generations.getOrDefault(requireNonNull(repositoryKey, "repositoryKey is null"), 0L);
     }
 
-    private String keyFor(String schemaName)
+    public boolean refresh(String schemaName)
     {
-        return schemaToRepositoryKey.getOrDefault(schemaName, schemaName);
+        return registry.findSpec(schemaName)
+                .map(spec -> refreshByKey(spec.repositoryKey()))
+                .orElse(false);
+    }
+
+    public boolean refreshByKey(String repositoryKey)
+    {
+        requireNonNull(repositoryKey, "repositoryKey is null");
+        synchronized (mutationLock) {
+            if (!registry.hasRepositoryKey(repositoryKey)) {
+                return false;
+            }
+            // generations start at the current time, so they keep growing after the coordinator restarts
+            generations.merge(repositoryKey, System.currentTimeMillis(), (previous, now) -> Math.max(previous + 1, now));
+            return true;
+        }
+    }
+
+    public void removeKey(String repositoryKey)
+    {
+        requireNonNull(repositoryKey, "repositoryKey is null");
+        synchronized (mutationLock) {
+            if (!registry.hasRepositoryKey(repositoryKey)) {
+                generations.remove(repositoryKey);
+            }
+        }
     }
 }

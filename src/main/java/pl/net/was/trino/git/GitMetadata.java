@@ -50,6 +50,8 @@ import io.trino.spi.function.table.ConnectorTableFunctionHandle;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.security.PrincipalType;
+import io.trino.spi.security.TrinoPrincipal;
 import io.trino.spi.statistics.ComputedStatistics;
 import io.trino.spi.statistics.TableStatistics;
 import io.trino.spi.type.LongTimestamp;
@@ -124,9 +126,10 @@ public class GitMetadata
     private static final Set<String> FILE_UPDATABLE_COLUMNS = Set.of("path", "mode", "file_mode", "contents", "text");
 
     private final GitClient gitClient;
-    private final List<String> schemaNames;
     private final Optional<GitTableStatistics> tableStatistics;
+    private final Optional<RepositoryRegistry> repositoryRegistry;
     private final Optional<GitRepositoryManager> repositoryManager;
+    private final Optional<RefreshGenerations> refreshGenerations;
     private final Optional<GitWriteGuard> writeGuard;
     private final Optional<GitWriter> gitWriter;
 
@@ -134,14 +137,17 @@ public class GitMetadata
     public GitMetadata(
             GitClient gitClient,
             GitTableStatistics tableStatistics,
+            RepositoryRegistry repositoryRegistry,
             GitRepositoryManager repositoryManager,
+            RefreshGenerations refreshGenerations,
             GitWriteGuard writeGuard,
             GitWriter gitWriter)
     {
         this.gitClient = requireNonNull(gitClient, "client is null");
-        this.schemaNames = List.copyOf(gitClient.getSchemaNames());
         this.tableStatistics = Optional.of(requireNonNull(tableStatistics, "tableStatistics is null"));
+        this.repositoryRegistry = Optional.of(requireNonNull(repositoryRegistry, "repositoryRegistry is null"));
         this.repositoryManager = Optional.of(requireNonNull(repositoryManager, "repositoryManager is null"));
+        this.refreshGenerations = Optional.of(requireNonNull(refreshGenerations, "refreshGenerations is null"));
         this.writeGuard = Optional.of(requireNonNull(writeGuard, "writeGuard is null"));
         this.gitWriter = Optional.of(requireNonNull(gitWriter, "gitWriter is null"));
     }
@@ -149,9 +155,10 @@ public class GitMetadata
     GitMetadata(GitClient gitClient)
     {
         this.gitClient = requireNonNull(gitClient, "client is null");
-        this.schemaNames = List.copyOf(gitClient.getSchemaNames());
         this.tableStatistics = Optional.empty();
+        this.repositoryRegistry = Optional.empty();
         this.repositoryManager = Optional.empty();
+        this.refreshGenerations = Optional.empty();
         this.writeGuard = Optional.empty();
         this.gitWriter = Optional.empty();
     }
@@ -159,7 +166,50 @@ public class GitMetadata
     @Override
     public List<String> listSchemaNames(ConnectorSession session)
     {
-        return schemaNames;
+        return List.copyOf(gitClient.getSchemaNames());
+    }
+
+    @Override
+    public boolean schemaExists(ConnectorSession session, String schemaName)
+    {
+        return gitClient.hasSchema(schemaName);
+    }
+
+    @Override
+    public void createSchema(ConnectorSession session, String schemaName, Map<String, Object> properties, TrinoPrincipal owner)
+    {
+        RepositoryRegistry registry = repositoryRegistry.orElseThrow(() ->
+                new TrinoException(NOT_SUPPORTED, "Dynamic schema creation is not available in this metadata instance"));
+        if (owner != null && (owner.getType() != PrincipalType.USER || !owner.getPrincipalName().equals(session.getUser()))) {
+            throw new TrinoException(
+                    NOT_SUPPORTED,
+                    "Explicit schema AUTHORIZATION owner '%s' is not supported".formatted(owner));
+        }
+        registry.createSchema(schemaName, properties);
+    }
+
+    @Override
+    public void dropSchema(ConnectorSession session, String schemaName, boolean cascade)
+    {
+        GitRepositoryManager manager = repositoryManager.orElseThrow(() ->
+                new TrinoException(NOT_SUPPORTED, "Dynamic schema removal is not available in this metadata instance"));
+        GitRepositoryManager.DropResult result = manager.dropDynamicSchema(schemaName, cascade);
+        String key = result.droppedSpec().repositoryKey();
+        if (result.sharedKey()) {
+            refreshGenerations.ifPresent(generations -> generations.refreshByKey(key));
+        }
+        else {
+            refreshGenerations.ifPresent(generations -> generations.removeKey(key));
+            tableStatistics.ifPresent(stats -> stats.evict(key));
+        }
+    }
+
+    @Override
+    public Map<String, Object> getSchemaProperties(ConnectorSession session, String schemaName)
+    {
+        return repositoryRegistry
+                .map(registry -> registry.getSchemaProperties(schemaName))
+                .orElse(Map.of());
     }
 
     @Override
@@ -200,8 +250,19 @@ public class GitMetadata
         if (startVersion.isPresent()) {
             throw new TrinoException(NOT_SUPPORTED, "Time-travel version ranges are not supported");
         }
-        if (!gitClient.getSchemaNames().contains(tableName.getSchemaName())) {
-            return null;
+        Optional<String> registrationId;
+        if (repositoryRegistry.isPresent()) {
+            Optional<RepositorySpec> spec = repositoryRegistry.orElseThrow().findSpec(tableName.getSchemaName());
+            if (spec.isEmpty()) {
+                return null;
+            }
+            registrationId = Optional.of(spec.orElseThrow().registrationId());
+        }
+        else {
+            if (!gitClient.hasSchema(tableName.getSchemaName())) {
+                return null;
+            }
+            registrationId = Optional.empty();
         }
 
         GitTable table = gitClient.getTable(tableName.getSchemaName(), tableName.getTableName());
@@ -218,7 +279,8 @@ public class GitMetadata
         }
 
         return new GitTableHandle(tableName.getSchemaName(), tableName.getTableName(), TupleDomain.all())
-                .withVersion(version);
+                .withVersion(version)
+                .withRegistrationId(registrationId);
     }
 
     private static GitTableHandle.TableVersion parseTableVersion(ConnectorSession session, ConnectorTableVersion version)
@@ -289,10 +351,10 @@ public class GitMetadata
     @Override
     public List<SchemaTableName> listTables(ConnectorSession session, Optional<String> optionalSchemaName)
     {
-        if (optionalSchemaName.isPresent() && !gitClient.getSchemaNames().contains(optionalSchemaName.orElseThrow())) {
+        if (optionalSchemaName.isPresent() && !gitClient.hasSchema(optionalSchemaName.orElseThrow())) {
             return List.of();
         }
-        Collection<String> selectedSchemas = optionalSchemaName.map(List::of).orElse(schemaNames);
+        Collection<String> selectedSchemas = optionalSchemaName.map(List::of).orElseGet(() -> List.copyOf(gitClient.getSchemaNames()));
 
         ImmutableList.Builder<SchemaTableName> builder = ImmutableList.builder();
         for (String schemaName : selectedSchemas) {
@@ -343,7 +405,7 @@ public class GitMetadata
 
     private ConnectorTableMetadata getTableMetadata(SchemaTableName tableName)
     {
-        if (!gitClient.getSchemaNames().contains(tableName.getSchemaName())) {
+        if (!gitClient.hasSchema(tableName.getSchemaName())) {
             return null;
         }
 
@@ -412,7 +474,7 @@ public class GitMetadata
             throw new TrinoException(NOT_SUPPORTED, "Table '%s' does not support INSERT".formatted(gitTable.getName()));
         }
 
-        RepositorySpec spec = manager.getRepositorySpec(handle.schemaName());
+        RepositorySpec spec = manager.requireCurrentRegistration(handle.schemaName(), handle.registrationId());
         guard.requireWritable(spec);
         boolean push = guard.resolvePush(session, spec);
 
@@ -423,7 +485,8 @@ public class GitMetadata
 
         GitInsertTableHandle.Builder builder = GitInsertTableHandle.builder(handle.schemaName(), handle.tableName())
                 .setInputColumns(inputColumns)
-                .setMaxWritePayloadBytes(guard.getMaxWritePayloadBytes());
+                .setMaxWritePayloadBytes(guard.getMaxWritePayloadBytes())
+                .setRegistrationId(Optional.of(spec.registrationId()));
 
         if (gitTable == GitClient.Table.FILES) {
             guard.formatCommitMessage(Optional.empty(), session, "Trino write");
@@ -466,33 +529,35 @@ public class GitMetadata
         GitWriter writer = requireWriter();
         GitClient.Table gitTable = GitClient.Table.fromName(handle.tableName());
         long maxPayload = handle.maxWritePayloadBytes();
+        Optional<String> registrationId = handle.registrationId();
 
         switch (gitTable) {
             case BRANCHES -> {
                 List<BranchFragmentMutation> mutations = GitWriteFragmentCodec.decodeBranches(fragments, maxPayload, GitWriter.MAX_CHANGES_PER_COMMIT);
-                applyBranchMutations(writer, handle.schemaName(), session, mutations);
+                applyBranchMutations(writer, handle.schemaName(), session, registrationId, mutations);
             }
             case TAGS -> {
                 List<TagFragmentMutation> mutations = GitWriteFragmentCodec.decodeTags(fragments, maxPayload, GitWriter.MAX_CHANGES_PER_COMMIT);
-                applyTagMutations(writer, handle.schemaName(), session, mutations);
+                applyTagMutations(writer, handle.schemaName(), session, registrationId, mutations);
             }
             case NOTES -> {
                 List<NoteFragmentMutation> mutations = GitWriteFragmentCodec.decodeNotes(fragments, maxPayload, GitWriter.MAX_CHANGES_PER_COMMIT);
-                applyNoteMutations(writer, handle.schemaName(), session, mutations);
+                applyNoteMutations(writer, handle.schemaName(), session, registrationId, mutations);
             }
             case FILES -> {
                 List<FileFragmentMutation> mutations = GitWriteFragmentCodec.decodeFiles(fragments, maxPayload, GitWriter.MAX_CHANGES_PER_COMMIT);
-                applyFileMutations(writer, handle.schemaName(), session, handle.targetBranchRef(), handle.expectedOldOid(), mutations);
+                applyFileMutations(writer, handle.schemaName(), session, registrationId, handle.targetBranchRef(), handle.expectedOldOid(), mutations);
             }
             case OBJECTS -> {
                 List<byte[]> blobs = GitWriteFragmentCodec.decodeObjects(fragments, maxPayload, GitWriter.MAX_CHANGES_PER_COMMIT);
-                writer.insertObjects(ObjectInsertRequest.builder(handle.schemaName(), session)
-                        .setBlobs(blobs)
-                        .build());
+                ObjectInsertRequest.Builder request = ObjectInsertRequest.builder(handle.schemaName(), session)
+                        .setBlobs(blobs);
+                registrationId.ifPresent(request::setExpectedRegistrationId);
+                writer.insertObjects(request.build());
             }
             case COMMITS -> {
                 List<CommitFragmentRecord> records = GitWriteFragmentCodec.decodeCommits(fragments, maxPayload, GitWriter.MAX_CHANGES_PER_COMMIT);
-                applyCommitInserts(writer, handle.schemaName(), session, records);
+                applyCommitInserts(writer, handle.schemaName(), session, registrationId, records);
             }
             default -> throw new TrinoException(NOT_SUPPORTED, "Table '%s' does not support INSERT".formatted(gitTable.getName()));
         }
@@ -530,7 +595,7 @@ public class GitMetadata
         guard.validateRetryMode(retryMode);
         GitClient.Table gitTable = requireMergeableTable(handle);
 
-        RepositorySpec spec = manager.getRepositorySpec(handle.schemaName());
+        RepositorySpec spec = manager.requireCurrentRegistration(handle.schemaName(), handle.registrationId());
         guard.requireWritable(spec);
         guard.resolvePush(session, spec);
 
@@ -539,7 +604,7 @@ public class GitMetadata
             guard.checkForceUpdateAllowed(true, GitSessionProperties.isAllowForceUpdate(session));
         }
 
-        GitTableHandle effectiveTableHandle = handle;
+        GitTableHandle effectiveTableHandle = handle.withRegistrationId(Optional.of(spec.registrationId()));
         Optional<String> targetBranchRef = Optional.empty();
         Optional<String> expectedOldOid = Optional.empty();
         if (gitTable == GitClient.Table.FILES) {
@@ -548,7 +613,7 @@ public class GitMetadata
                     handle.schemaName(),
                     session,
                     GitSessionProperties.isCreateBranchIfMissing(session));
-            effectiveTableHandle = handle.withPinnedCommitId(Optional.of(head.objectId().getName()));
+            effectiveTableHandle = effectiveTableHandle.withPinnedCommitId(Optional.of(head.objectId().getName()));
             targetBranchRef = Optional.of(head.fullRefName());
             expectedOldOid = Optional.of(head.objectId().getName());
         }
@@ -589,23 +654,24 @@ public class GitMetadata
         GitTableHandle tableHandle = handle.getTableHandle();
         GitClient.Table gitTable = GitClient.Table.fromName(tableHandle.tableName());
         long maxPayload = handle.maxWritePayloadBytes();
+        Optional<String> registrationId = tableHandle.registrationId();
 
         switch (gitTable) {
             case BRANCHES -> {
                 List<BranchFragmentMutation> mutations = GitWriteFragmentCodec.decodeBranches(fragments, maxPayload, GitWriter.MAX_CHANGES_PER_COMMIT);
-                applyBranchMutations(writer, tableHandle.schemaName(), session, mutations);
+                applyBranchMutations(writer, tableHandle.schemaName(), session, registrationId, mutations);
             }
             case TAGS -> {
                 List<TagFragmentMutation> mutations = GitWriteFragmentCodec.decodeTags(fragments, maxPayload, GitWriter.MAX_CHANGES_PER_COMMIT);
-                applyTagMutations(writer, tableHandle.schemaName(), session, mutations);
+                applyTagMutations(writer, tableHandle.schemaName(), session, registrationId, mutations);
             }
             case NOTES -> {
                 List<NoteFragmentMutation> mutations = GitWriteFragmentCodec.decodeNotes(fragments, maxPayload, GitWriter.MAX_CHANGES_PER_COMMIT);
-                applyNoteMutations(writer, tableHandle.schemaName(), session, mutations);
+                applyNoteMutations(writer, tableHandle.schemaName(), session, registrationId, mutations);
             }
             case FILES -> {
                 List<FileFragmentMutation> mutations = GitWriteFragmentCodec.decodeFiles(fragments, maxPayload, GitWriter.MAX_CHANGES_PER_COMMIT);
-                applyFileMutations(writer, tableHandle.schemaName(), session, handle.targetBranchRef(), handle.expectedOldOid(), mutations);
+                applyFileMutations(writer, tableHandle.schemaName(), session, registrationId, handle.targetBranchRef(), handle.expectedOldOid(), mutations);
             }
             default -> throw new TrinoException(NOT_SUPPORTED, "Table '%s' does not support UPDATE, DELETE, or MERGE".formatted(gitTable.getName()));
         }
@@ -723,6 +789,7 @@ public class GitMetadata
             GitWriter writer,
             String schemaName,
             ConnectorSession session,
+            Optional<String> expectedRegistrationId,
             List<BranchFragmentMutation> mutations)
     {
         if (mutations.isEmpty()) {
@@ -745,15 +812,17 @@ public class GitMetadata
             }
             entries.add(entry.build());
         }
-        writer.applyRefBatch(RefBatchRequest.builder(schemaName, session)
-                .setEntries(entries)
-                .build());
+        RefBatchRequest.Builder request = RefBatchRequest.builder(schemaName, session)
+                .setEntries(entries);
+        expectedRegistrationId.ifPresent(request::setExpectedRegistrationId);
+        writer.applyRefBatch(request.build());
     }
 
     private static void applyTagMutations(
             GitWriter writer,
             String schemaName,
             ConnectorSession session,
+            Optional<String> expectedRegistrationId,
             List<TagFragmentMutation> mutations)
     {
         if (mutations.isEmpty()) {
@@ -779,15 +848,17 @@ public class GitMetadata
             }
             tagMutations.add(builder.build());
         }
-        writer.applyTagBatch(TagBatchRequest.builder(schemaName, session)
-                .setMutations(tagMutations)
-                .build());
+        TagBatchRequest.Builder request = TagBatchRequest.builder(schemaName, session)
+                .setMutations(tagMutations);
+        expectedRegistrationId.ifPresent(request::setExpectedRegistrationId);
+        writer.applyTagBatch(request.build());
     }
 
     private static void applyNoteMutations(
             GitWriter writer,
             String schemaName,
             ConnectorSession session,
+            Optional<String> expectedRegistrationId,
             List<NoteFragmentMutation> mutations)
     {
         if (mutations.isEmpty()) {
@@ -808,15 +879,17 @@ public class GitMetadata
             mutation.contents().ifPresent(builder::setContents);
             noteMutations.add(builder.build());
         }
-        writer.applyNoteBatch(NoteBatchRequest.builder(schemaName, session)
-                .setMutations(noteMutations)
-                .build());
+        NoteBatchRequest.Builder request = NoteBatchRequest.builder(schemaName, session)
+                .setMutations(noteMutations);
+        expectedRegistrationId.ifPresent(request::setExpectedRegistrationId);
+        writer.applyNoteBatch(request.build());
     }
 
     private static void applyFileMutations(
             GitWriter writer,
             String schemaName,
             ConnectorSession session,
+            Optional<String> expectedRegistrationId,
             Optional<String> targetBranchRef,
             Optional<String> expectedOldOid,
             List<FileFragmentMutation> mutations)
@@ -876,6 +949,7 @@ public class GitMetadata
 
         CommitRequest.Builder request = CommitRequest.builder(schemaName, session)
                 .setChanges(changes);
+        expectedRegistrationId.ifPresent(request::setExpectedRegistrationId);
         if (targetBranchRef.isPresent() && expectedOldOid.isPresent()) {
             request.setBranchHead(new BranchHead(targetBranchRef.orElseThrow(), ObjectId.fromString(expectedOldOid.orElseThrow())));
         }
@@ -889,6 +963,7 @@ public class GitMetadata
             GitWriter writer,
             String schemaName,
             ConnectorSession session,
+            Optional<String> expectedRegistrationId,
             List<CommitFragmentRecord> records)
     {
         if (records.isEmpty()) {
@@ -910,9 +985,10 @@ public class GitMetadata
             record.commitZoneId().ifPresent(zone -> spec.setCommitZone(ZoneId.of(zone)));
             specs.add(spec.build());
         }
-        writer.insertCommits(CommitInsertRequest.builder(schemaName, session)
-                .setCommits(specs)
-                .build());
+        CommitInsertRequest.Builder request = CommitInsertRequest.builder(schemaName, session)
+                .setCommits(specs);
+        expectedRegistrationId.ifPresent(request::setExpectedRegistrationId);
+        writer.insertCommits(request.build());
     }
 
     @Override
@@ -1031,7 +1107,7 @@ public class GitMetadata
 
     private GitTable resolveTable(GitTableHandle handle)
     {
-        if (!gitClient.getSchemaNames().contains(handle.schemaName())) {
+        if (!gitClient.hasSchema(handle.schemaName())) {
             return null;
         }
         if (handle.tableFunction().isPresent()) {

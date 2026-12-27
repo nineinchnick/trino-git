@@ -18,6 +18,7 @@ import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.collect.ImmutableList;
 import io.airlift.slice.SizeOf;
+import io.trino.spi.HostAddress;
 import io.trino.spi.connector.ConnectorSplit;
 import io.trino.spi.connector.SchemaTableName;
 
@@ -41,6 +42,8 @@ public final class GitSplit
     private final Optional<List<String>> objectIds;
     private final Snapshot snapshot;
     private final boolean splitAffinity;
+    private final Optional<DynamicRepositorySpec> repositorySpec;
+    private final List<HostAddress> addresses;
 
     @JsonCreator
     GitSplit(
@@ -49,7 +52,9 @@ public final class GitSplit
             @JsonProperty("paths") Optional<List<String>> paths,
             @JsonProperty("objectIds") Optional<List<String>> objectIds,
             @JsonProperty("snapshot") Snapshot snapshot,
-            @JsonProperty("splitAffinity") Optional<Boolean> splitAffinity)
+            @JsonProperty("splitAffinity") Optional<Boolean> splitAffinity,
+            @JsonProperty("repositorySpec") Optional<DynamicRepositorySpec> repositorySpec,
+            @JsonProperty("addresses") List<HostAddress> addresses)
     {
         this.table = requireNonNull(table, "table is null");
         this.commitIds = requireNonNull(commitIds, "commitIds is null").map(ImmutableList::copyOf);
@@ -57,11 +62,13 @@ public final class GitSplit
         this.objectIds = (objectIds != null ? objectIds : Optional.<List<String>>empty()).map(ImmutableList::copyOf);
         this.snapshot = requireNonNull(snapshot, "snapshot is null");
         this.splitAffinity = requireNonNull(splitAffinity, "splitAffinity is null").orElse(true);
+        this.repositorySpec = repositorySpec != null ? repositorySpec : Optional.empty();
+        this.addresses = addresses != null ? ImmutableList.copyOf(addresses) : ImmutableList.of();
     }
 
     public GitSplit(SchemaTableName table, Optional<List<String>> commitIds, Snapshot snapshot)
     {
-        this(table, commitIds, Optional.empty(), Optional.empty(), snapshot, Optional.of(true));
+        this(table, commitIds, Optional.empty(), Optional.empty(), snapshot, Optional.of(true), Optional.empty(), ImmutableList.of());
     }
 
     public static Builder builder(SchemaTableName table, Snapshot snapshot)
@@ -105,12 +112,32 @@ public final class GitSplit
         return splitAffinity;
     }
 
+    @JsonProperty
+    public Optional<DynamicRepositorySpec> repositorySpec()
+    {
+        return repositorySpec;
+    }
+
+    @JsonProperty
+    @Override
+    public List<HostAddress> getAddresses()
+    {
+        return addresses;
+    }
+
+    @JsonIgnore
+    @Override
+    public boolean isRemotelyAccessible()
+    {
+        return addresses.isEmpty();
+    }
+
     // only used by the scheduler on the coordinator
     @JsonIgnore
     @Override
     public Optional<String> getAffinityKey()
     {
-        if (!splitAffinity) {
+        if (!splitAffinity || !isRemotelyAccessible()) {
             return Optional.empty();
         }
         // every worker reading a repository needs its own clone, so read it on as few workers as possible
@@ -125,7 +152,9 @@ public final class GitSplit
                 + sizeOf(commitIds, ids -> estimatedSizeOf(ids, SizeOf::estimatedSizeOf))
                 + sizeOf(paths, values -> estimatedSizeOf(values, SizeOf::estimatedSizeOf))
                 + sizeOf(objectIds, values -> estimatedSizeOf(values, SizeOf::estimatedSizeOf))
-                + snapshot.getRetainedSizeInBytes();
+                + snapshot.getRetainedSizeInBytes()
+                + sizeOf(repositorySpec, DynamicRepositorySpec::getRetainedSizeInBytes)
+                + estimatedSizeOf(addresses, HostAddress::getRetainedSizeInBytes);
     }
 
     @Override
@@ -142,20 +171,22 @@ public final class GitSplit
                 && commitIds.equals(other.commitIds)
                 && paths.equals(other.paths)
                 && objectIds.equals(other.objectIds)
-                && snapshot.equals(other.snapshot);
+                && snapshot.equals(other.snapshot)
+                && repositorySpec.equals(other.repositorySpec)
+                && addresses.equals(other.addresses);
     }
 
     @Override
     public int hashCode()
     {
-        return Objects.hash(table, commitIds, paths, objectIds, snapshot, splitAffinity);
+        return Objects.hash(table, commitIds, paths, objectIds, snapshot, splitAffinity, repositorySpec, addresses);
     }
 
     @Override
     public String toString()
     {
-        return "GitSplit[table=%s, commitIds=%s, paths=%s, objectIds=%s, snapshot=%s, splitAffinity=%s]"
-                .formatted(table, commitIds, paths, objectIds, snapshot, splitAffinity);
+        return "GitSplit[table=%s, commitIds=%s, paths=%s, objectIds=%s, snapshot=%s, splitAffinity=%s, repositorySpec=%s, addresses=%s]"
+                .formatted(table, commitIds, paths, objectIds, snapshot, splitAffinity, repositorySpec, addresses);
     }
 
     public static final class Builder
@@ -166,6 +197,8 @@ public final class GitSplit
         private Optional<List<String>> paths = Optional.empty();
         private Optional<List<String>> objectIds = Optional.empty();
         private boolean splitAffinity = true;
+        private Optional<DynamicRepositorySpec> repositorySpec = Optional.empty();
+        private List<HostAddress> addresses = ImmutableList.of();
 
         private Builder(SchemaTableName table, Snapshot snapshot)
         {
@@ -197,9 +230,21 @@ public final class GitSplit
             return this;
         }
 
+        public Builder setRepositorySpec(Optional<DynamicRepositorySpec> repositorySpec)
+        {
+            this.repositorySpec = requireNonNull(repositorySpec, "repositorySpec is null");
+            return this;
+        }
+
+        public Builder setAddresses(List<HostAddress> addresses)
+        {
+            this.addresses = ImmutableList.copyOf(requireNonNull(addresses, "addresses is null"));
+            return this;
+        }
+
         public GitSplit build()
         {
-            return new GitSplit(table, commitIds, paths, objectIds, snapshot, Optional.of(splitAffinity));
+            return new GitSplit(table, commitIds, paths, objectIds, snapshot, Optional.of(splitAffinity), repositorySpec, addresses);
         }
     }
 }
