@@ -45,10 +45,13 @@ import static io.trino.spi.StandardErrorCode.INVALID_ARGUMENTS;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
+import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 import static org.eclipse.jgit.lib.Constants.HEAD;
 import static org.eclipse.jgit.lib.Constants.R_HEADS;
+import static org.eclipse.jgit.lib.Constants.R_NOTES;
 import static org.eclipse.jgit.lib.Constants.R_REFS;
+import static org.eclipse.jgit.lib.Constants.R_TAGS;
 import static pl.net.was.trino.git.GitErrorCode.GIT_CONFLICT;
 import static pl.net.was.trino.git.GitErrorCode.GIT_INVALID_PATH;
 import static pl.net.was.trino.git.GitErrorCode.GIT_INVALID_REF;
@@ -62,6 +65,9 @@ public final class GitWriteGuard
 {
     static final String PENDING_REF_PREFIX = "refs/trino-pending/";
     static final int MAX_PATH_BYTES = 4096;
+    static final int MAX_REF_NAME_BYTES = 4096;
+    static final int MAX_IDENTITY_BYTES = 1024;
+    static final int MAX_ZONE_ID_BYTES = 128;
     static final int MAX_COMMIT_MESSAGE_BYTES = 1_048_576;
 
     private static final String QUERY_ID_TRAILER_KEY = "Trino-Query-Id";
@@ -136,6 +142,17 @@ public final class GitWriteGuard
         }
         if (spec.mode() == RepositoryMode.LOCAL_DIRECT && targetFullRef.startsWith(R_HEADS)) {
             checkNoCheckedOutWorktreeConflict(spec, repository, targetFullRef);
+        }
+    }
+
+    public void requireWritableRepositoryWithoutRef(RepositorySpec spec, Repository repository)
+    {
+        requireWritable(spec);
+        GitRepositoryManager.RepositoryCapabilities capabilities = inspectCapabilitiesForWrite(repository, spec);
+        if (capabilities.effectiveFilter().isPresent() || capabilities.shallow()) {
+            throw new TrinoException(
+                    NOT_SUPPORTED,
+                    "Write operations are not supported on shallow or partial-clone repository '%s'".formatted(spec.schemaName()));
         }
     }
 
@@ -249,10 +266,21 @@ public final class GitWriteGuard
             Optional<String> explicitEmail,
             Instant timestamp)
     {
+        return resolveAuthor(session, explicitName, explicitEmail, timestamp, ZoneId.of(session.getTimeZoneKey().getId()));
+    }
+
+    public PersonIdent resolveAuthor(
+            ConnectorSession session,
+            Optional<String> explicitName,
+            Optional<String> explicitEmail,
+            Instant timestamp,
+            ZoneId zoneId)
+    {
         requireNonNull(session, "session is null");
         requireNonNull(explicitName, "explicitName is null");
         requireNonNull(explicitEmail, "explicitEmail is null");
         requireNonNull(timestamp, "timestamp is null");
+        requireNonNull(zoneId, "zoneId is null");
 
         String name = explicitName
                 .or(() -> GitSessionProperties.getAuthorName(session))
@@ -262,19 +290,32 @@ public final class GitWriteGuard
                 .orElseGet(() -> renderDefaultEmail(session.getUser()));
         validateIdentity("author name", name);
         validateIdentity("author email", email);
-        return new PersonIdent(name, email, timestamp, ZoneId.of(session.getTimeZoneKey().getId()));
+        return new PersonIdent(name, email, timestamp, zoneId);
     }
 
     public PersonIdent resolveCommitter(ConnectorSession session, Instant timestamp)
     {
-        requireNonNull(session, "session is null");
-        requireNonNull(timestamp, "timestamp is null");
+        return resolveCommitter(session, Optional.empty(), Optional.empty(), timestamp, ZoneId.of(session.getTimeZoneKey().getId()));
+    }
 
-        String name = session.getUser();
-        String email = renderDefaultEmail(name);
+    public PersonIdent resolveCommitter(
+            ConnectorSession session,
+            Optional<String> explicitName,
+            Optional<String> explicitEmail,
+            Instant timestamp,
+            ZoneId zoneId)
+    {
+        requireNonNull(session, "session is null");
+        requireNonNull(explicitName, "explicitName is null");
+        requireNonNull(explicitEmail, "explicitEmail is null");
+        requireNonNull(timestamp, "timestamp is null");
+        requireNonNull(zoneId, "zoneId is null");
+
+        String name = explicitName.orElse(session.getUser());
+        String email = explicitEmail.orElseGet(() -> renderDefaultEmail(session.getUser()));
         validateIdentity("committer name", name);
         validateIdentity("committer email", email);
-        return new PersonIdent(name, email, timestamp, ZoneId.of(session.getTimeZoneKey().getId()));
+        return new PersonIdent(name, email, timestamp, zoneId);
     }
 
     public String formatCommitMessage(Optional<String> explicitMessage, ConnectorSession session, String autoSummary)
@@ -406,6 +447,7 @@ public final class GitWriteGuard
         if (!fullRefName.startsWith(R_REFS)
                 || fullRefName.startsWith(PENDING_REF_PREFIX)
                 || fullRefName.equals("refs/trino-pending")
+                || fullRefName.getBytes(UTF_8).length > MAX_REF_NAME_BYTES
                 || containsControlOrEdgeWhitespace(fullRefName)
                 || !Repository.isValidRefName(fullRefName)) {
             throw new TrinoException(GIT_INVALID_REF, "Invalid Git ref name: " + fullRefName);
@@ -452,6 +494,117 @@ public final class GitWriteGuard
         }
         validateFullRefName(fullRef);
         return fullRef;
+    }
+
+    public static String resolveTagRef(String tag)
+    {
+        if (tag == null || tag.isBlank()) {
+            throw new TrinoException(GIT_INVALID_REF, "Tag name must not be empty");
+        }
+        if (containsControlOrEdgeWhitespace(tag)) {
+            throw new TrinoException(GIT_INVALID_REF, "Invalid tag name: " + tag);
+        }
+        String fullRef;
+        if (tag.startsWith(R_TAGS)) {
+            fullRef = tag;
+        }
+        else if (tag.startsWith(R_REFS)) {
+            throw new TrinoException(GIT_INVALID_REF, "Tag name must not target non-tag ref namespace: " + tag);
+        }
+        else {
+            fullRef = R_TAGS + tag;
+        }
+        if (fullRef.length() == R_TAGS.length()) {
+            throw new TrinoException(GIT_INVALID_REF, "Tag name must not be empty");
+        }
+        validateFullRefName(fullRef);
+        return fullRef;
+    }
+
+    public static String resolveNotesRef(String noteRef)
+    {
+        if (noteRef == null || noteRef.isBlank()) {
+            throw new TrinoException(GIT_INVALID_REF, "Notes ref name must not be empty");
+        }
+        if (containsControlOrEdgeWhitespace(noteRef)) {
+            throw new TrinoException(GIT_INVALID_REF, "Invalid notes ref name: " + noteRef);
+        }
+        String fullRef;
+        if (noteRef.startsWith(R_NOTES)) {
+            fullRef = noteRef;
+        }
+        else if (noteRef.startsWith(R_REFS)) {
+            throw new TrinoException(GIT_INVALID_REF, "Notes ref must not target non-notes ref namespace: " + noteRef);
+        }
+        else {
+            fullRef = R_NOTES + noteRef;
+        }
+        if (fullRef.length() == R_NOTES.length()) {
+            throw new TrinoException(GIT_INVALID_REF, "Notes ref name must not be empty");
+        }
+        validateFullRefName(fullRef);
+        return fullRef;
+    }
+
+    public static FileMode parseFileMode(Optional<String> rawMode, Optional<String> rawFileMode)
+    {
+        requireNonNull(rawMode, "rawMode is null");
+        requireNonNull(rawFileMode, "rawFileMode is null");
+        FileMode fromMode = rawMode.map(GitWriteGuard::parseOctalFileMode).orElse(null);
+        FileMode fromName = rawFileMode.map(GitWriteGuard::parseNamedFileMode).orElse(null);
+        if (fromMode != null && fromName != null && fromMode != fromName) {
+            throw new TrinoException(
+                    INVALID_ARGUMENTS,
+                    "Conflicting mode '%s' and file_mode '%s'".formatted(rawMode.orElseThrow(), rawFileMode.orElseThrow()));
+        }
+        if (fromMode != null) {
+            return fromMode;
+        }
+        if (fromName != null) {
+            return fromName;
+        }
+        return FileMode.REGULAR_FILE;
+    }
+
+    public static ObjectId parseObjectId(String value, String label)
+    {
+        requireNonNull(label, "label is null");
+        if (value == null || !ObjectId.isId(value)) {
+            throw new TrinoException(INVALID_ARGUMENTS, "Invalid %s: expected 40-character hexadecimal object id".formatted(label));
+        }
+        return ObjectId.fromString(value);
+    }
+
+    public static ObjectId parseNonZeroObjectId(String value, String label)
+    {
+        ObjectId parsed = parseObjectId(value, label);
+        if (parsed.equals(ObjectId.zeroId())) {
+            throw new TrinoException(INVALID_ARGUMENTS, "Invalid %s: object id must not be zero".formatted(label));
+        }
+        return parsed;
+    }
+
+    public static void validateIdentityValue(String label, String value)
+    {
+        validateIdentity(label, value);
+    }
+
+    public static String normalizeMessageText(String label, String message)
+    {
+        requireNonNull(label, "label is null");
+        if (message == null) {
+            throw new TrinoException(INVALID_ARGUMENTS, label + " must not be null");
+        }
+        if (message.indexOf('\0') >= 0) {
+            throw new TrinoException(INVALID_ARGUMENTS, label + " must not contain NUL bytes");
+        }
+        String normalized = message.replace("\r\n", "\n").replace('\r', '\n');
+        if (normalized.getBytes(UTF_8).length > MAX_COMMIT_MESSAGE_BYTES) {
+            throw new TrinoException(
+                    INVALID_ARGUMENTS,
+                    "%s exceeds maximum length of %d bytes".formatted(label, MAX_COMMIT_MESSAGE_BYTES));
+        }
+        return normalized;
     }
 
     static boolean isPublishedRef(Ref ref)
@@ -520,7 +673,7 @@ public final class GitWriteGuard
 
     static boolean isValidIdentityValue(String value)
     {
-        if (value == null || value.isBlank()) {
+        if (value == null || value.isBlank() || value.getBytes(UTF_8).length > MAX_IDENTITY_BYTES) {
             return false;
         }
         for (int i = 0; i < value.length(); i++) {
@@ -653,7 +806,9 @@ public final class GitWriteGuard
         if (!isValidIdentityValue(value)) {
             throw new TrinoException(
                     INVALID_ARGUMENTS,
-                    "Invalid %s: must be non-blank and must not contain angle brackets or control characters".formatted(label));
+                    "Invalid %s: must be non-blank, at most %d bytes, and must not contain angle brackets or control characters".formatted(
+                            label,
+                            MAX_IDENTITY_BYTES));
         }
     }
 
@@ -684,5 +839,29 @@ public final class GitWriteGuard
             }
         }
         return false;
+    }
+
+    private static FileMode parseOctalFileMode(String rawMode)
+    {
+        return switch (rawMode) {
+            case "100644" -> FileMode.REGULAR_FILE;
+            case "100755" -> FileMode.EXECUTABLE_FILE;
+            case "120000" -> FileMode.SYMLINK;
+            default -> throw new TrinoException(
+                    INVALID_ARGUMENTS,
+                    "Unsupported file mode '%s' (expected 100644, 100755, or 120000)".formatted(rawMode));
+        };
+    }
+
+    private static FileMode parseNamedFileMode(String rawFileMode)
+    {
+        return switch (rawFileMode.toLowerCase(ENGLISH)) {
+            case "file" -> FileMode.REGULAR_FILE;
+            case "executable" -> FileMode.EXECUTABLE_FILE;
+            case "symlink" -> FileMode.SYMLINK;
+            default -> throw new TrinoException(
+                    INVALID_ARGUMENTS,
+                    "Unsupported file_mode '%s' (expected file, executable, or symlink)".formatted(rawFileMode));
+        };
     }
 }
