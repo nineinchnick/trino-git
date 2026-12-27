@@ -13,10 +13,11 @@
  */
 package pl.net.was.trino.git;
 
-import com.google.common.collect.ImmutableListMultimap;
+import com.google.common.collect.ImmutableMap;
 import org.eclipse.jgit.lib.FileMode;
 import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.ObjectLoader;
+import org.eclipse.jgit.lib.ObjectReader;
 import org.eclipse.jgit.lib.Ref;
 import org.eclipse.jgit.lib.Repository;
 import org.eclipse.jgit.revwalk.RevCommit;
@@ -25,11 +26,13 @@ import org.eclipse.jgit.revwalk.RevWalk;
 import org.eclipse.jgit.treewalk.TreeWalk;
 
 import java.io.IOException;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
+import static com.google.common.base.Ascii.toLowerCase;
 import static java.nio.charset.StandardCharsets.UTF_8;
-import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 import static org.eclipse.jgit.lib.Constants.HEAD;
 import static org.eclipse.jgit.lib.Constants.OBJ_BLOB;
@@ -41,15 +44,15 @@ import static org.eclipse.jgit.lib.Constants.OBJ_BLOB;
  */
 public final class Mailmap
 {
-    public static final Mailmap EMPTY = new Mailmap(ImmutableListMultimap.of());
+    public static final Mailmap EMPTY = new Mailmap(ImmutableMap.of());
 
-    private static final int MAX_MAILMAP_BYTES = 1024 * 1024;
+    static final int MAX_MAILMAP_BYTES = 1024 * 1024;
 
-    private final ImmutableListMultimap<String, Entry> entries;
+    private final Map<String, EmailRules> entries;
 
-    private Mailmap(ImmutableListMultimap<String, Entry> entries)
+    private Mailmap(Map<String, EmailRules> entries)
     {
-        this.entries = requireNonNull(entries, "entries is null");
+        this.entries = ImmutableMap.copyOf(requireNonNull(entries, "entries is null"));
     }
 
     public static Mailmap read(Repository repository, List<Ref> refs)
@@ -63,13 +66,14 @@ public final class Mailmap
         if (headId.isEmpty()) {
             return EMPTY;
         }
-        try (RevWalk walk = new RevWalk(repository)) {
+        try (RevWalk walk = new RevWalk(repository);
+                ObjectReader reader = repository.newObjectReader()) {
             walk.setRetainBody(false);
             RevObject peeled = walk.peel(walk.parseAny(headId.orElseThrow()));
             if (!(peeled instanceof RevCommit head)) {
                 return EMPTY;
             }
-            try (TreeWalk treeWalk = TreeWalk.forPath(repository, ".mailmap", head.getTree())) {
+            try (TreeWalk treeWalk = TreeWalk.forPath(reader, ".mailmap", head.getTree())) {
                 if (treeWalk == null) {
                     return EMPTY;
                 }
@@ -77,7 +81,12 @@ public final class Mailmap
                 if (mode != FileMode.REGULAR_FILE && mode != FileMode.EXECUTABLE_FILE) {
                     return EMPTY;
                 }
-                ObjectLoader loader = repository.open(treeWalk.getObjectId(0), OBJ_BLOB);
+                ObjectId blobId = treeWalk.getObjectId(0);
+                // check blob size before open() so oversized packed blobs are not materialized into heap
+                if (reader.getObjectSize(blobId, OBJ_BLOB) > MAX_MAILMAP_BYTES) {
+                    return EMPTY;
+                }
+                ObjectLoader loader = reader.open(blobId, OBJ_BLOB);
                 if (loader.isLarge() || loader.getSize() > MAX_MAILMAP_BYTES) {
                     return EMPTY;
                 }
@@ -88,52 +97,36 @@ public final class Mailmap
 
     public static Mailmap parse(String contents)
     {
-        ImmutableListMultimap.Builder<String, Entry> entries = ImmutableListMultimap.builder();
-        contents.lines().forEach(rawLine -> parseLine(rawLine, entries));
-        return new Mailmap(entries.build());
+        Map<String, MutableEmailRules> builders = new HashMap<>();
+        contents.lines().forEach(rawLine -> parseLine(rawLine, builders));
+        ImmutableMap.Builder<String, EmailRules> entries = ImmutableMap.builderWithExpectedSize(builders.size());
+        for (Map.Entry<String, MutableEmailRules> entry : builders.entrySet()) {
+            entries.put(entry.getKey(), entry.getValue().build());
+        }
+        return new Mailmap(entries.buildOrThrow());
     }
 
     public Identity map(Identity identity)
     {
-        List<Entry> candidates = entries.get(identity.email().toLowerCase(ENGLISH));
-        if (candidates.isEmpty()) {
+        EmailRules rules = entries.get(toLowerCase(identity.email()));
+        if (rules == null) {
             return identity;
         }
-        String commitName = identity.name().toLowerCase(ENGLISH);
-        Optional<String> properName = Optional.empty();
-        Optional<String> properEmail = Optional.empty();
-        // entries matching both commit name and email take precedence over email-only entries
-        for (Entry candidate : candidates) {
-            if (candidate.commitName().map(commitName::equals).orElse(false)) {
-                if (properName.isEmpty() && candidate.properName().isPresent()) {
-                    properName = candidate.properName();
-                }
-                if (properEmail.isEmpty() && candidate.properEmail().isPresent()) {
-                    properEmail = candidate.properEmail();
-                }
-            }
+        // name-specific rules do not inherit fields from generic email-only rules, matching git check-mailmap
+        Rule rule = rules.byCommitName().get(toLowerCase(identity.name()));
+        if (rule == null) {
+            rule = rules.generic();
         }
-        for (Entry candidate : candidates) {
-            if (candidate.commitName().isEmpty()) {
-                if (properName.isEmpty() && candidate.properName().isPresent()) {
-                    properName = candidate.properName();
-                }
-                if (properEmail.isEmpty() && candidate.properEmail().isPresent()) {
-                    properEmail = candidate.properEmail();
-                }
-            }
-        }
-        if (properName.isEmpty() && properEmail.isEmpty()) {
+        if (rule == null || (rule.properName().isEmpty() && rule.properEmail().isEmpty())) {
             return identity;
         }
-        return new Identity(properName.orElse(identity.name()), properEmail.orElse(identity.email()));
+        return new Identity(rule.properName().orElse(identity.name()), rule.properEmail().orElse(identity.email()));
     }
 
-    private static void parseLine(String rawLine, ImmutableListMultimap.Builder<String, Entry> entries)
+    private static void parseLine(String rawLine, Map<String, MutableEmailRules> entries)
     {
-        int comment = rawLine.indexOf('#');
-        String line = (comment >= 0 ? rawLine.substring(0, comment) : rawLine).strip();
-        if (line.isEmpty()) {
+        String line = rawLine.strip();
+        if (line.isEmpty() || line.startsWith("#")) {
             return;
         }
         int firstOpen = line.indexOf('<');
@@ -146,32 +139,37 @@ public final class Mailmap
         }
         Optional<String> firstName = nonEmpty(line.substring(0, firstOpen));
         Optional<String> firstEmail = nonEmpty(line.substring(firstOpen + 1, firstClose));
-        if (firstEmail.isEmpty()) {
-            return;
-        }
         String rest = line.substring(firstClose + 1).strip();
-        if (rest.isEmpty()) {
-            // Proper Name <commit@email> (a bare <email> without proper name is a no-op)
-            if (firstName.isPresent()) {
-                entries.put(firstEmail.orElseThrow().toLowerCase(ENGLISH), new Entry(firstName, Optional.empty(), Optional.empty()));
+        // parse a second <commit@email> before treating '#' as a comment so names like '#Joe <j@j>' work
+        int secondOpen = rest.indexOf('<');
+        int secondClose = secondOpen >= 0 ? rest.indexOf('>', secondOpen + 1) : -1;
+        if (secondOpen < 0 || secondClose < 0) {
+            // Proper Name <commit@email> [ignored trailing text] (a bare <email> without proper name is a no-op)
+            if (firstName.isPresent() && firstEmail.isPresent()) {
+                entries.computeIfAbsent(toLowerCase(firstEmail.orElseThrow()), _ -> new MutableEmailRules())
+                        .setGeneric(firstName, Optional.empty());
             }
             return;
         }
-        int secondOpen = rest.indexOf('<');
-        if (secondOpen < 0) {
+        // two-address forms require a non-empty replacement email (matching git mailmap.c)
+        if (firstEmail.isEmpty()) {
             return;
         }
-        int secondClose = rest.indexOf('>', secondOpen + 1);
-        if (secondClose < 0 || !rest.substring(secondClose + 1).isBlank()) {
-            return;
+        Optional<String> commitName = nonEmpty(rest.substring(0, secondOpen)).map(Mailmap::asciiLower);
+        String commitEmail = toLowerCase(rest.substring(secondOpen + 1, secondClose).strip());
+        // [Proper Name] <proper@email> [Commit Name] <commit@email> [ignored trailing text]
+        MutableEmailRules rules = entries.computeIfAbsent(commitEmail, _ -> new MutableEmailRules());
+        if (commitName.isPresent()) {
+            rules.setForCommitName(commitName.orElseThrow(), firstName, firstEmail);
         }
-        Optional<String> commitName = nonEmpty(rest.substring(0, secondOpen)).map(name -> name.toLowerCase(ENGLISH));
-        Optional<String> commitEmail = nonEmpty(rest.substring(secondOpen + 1, secondClose));
-        if (commitEmail.isEmpty()) {
-            return;
+        else {
+            rules.setGeneric(firstName, firstEmail);
         }
-        // [Proper Name] <proper@email> [Commit Name] <commit@email>
-        entries.put(commitEmail.orElseThrow().toLowerCase(ENGLISH), new Entry(firstName, firstEmail, commitName));
+    }
+
+    private static String asciiLower(String value)
+    {
+        return toLowerCase(value);
     }
 
     private static Optional<String> nonEmpty(String value)
@@ -188,5 +186,38 @@ public final class Mailmap
         }
     }
 
-    private record Entry(Optional<String> properName, Optional<String> properEmail, Optional<String> commitName) {}
+    private record Rule(Optional<String> properName, Optional<String> properEmail) {}
+
+    private record EmailRules(Rule generic, Map<String, Rule> byCommitName) {}
+
+    private static final class MutableEmailRules
+    {
+        private Optional<String> genericName = Optional.empty();
+        private Optional<String> genericEmail = Optional.empty();
+        private final Map<String, Rule> byCommitName = new HashMap<>();
+
+        void setGeneric(Optional<String> properName, Optional<String> properEmail)
+        {
+            // later rules override earlier rules while allowing split name-only and email-only lines to combine
+            if (properName.isPresent()) {
+                genericName = properName;
+            }
+            if (properEmail.isPresent()) {
+                genericEmail = properEmail;
+            }
+        }
+
+        void setForCommitName(String commitName, Optional<String> properName, Optional<String> properEmail)
+        {
+            byCommitName.put(commitName, new Rule(properName, properEmail));
+        }
+
+        EmailRules build()
+        {
+            Rule generic = genericName.isPresent() || genericEmail.isPresent()
+                    ? new Rule(genericName, genericEmail)
+                    : null;
+            return new EmailRules(generic, ImmutableMap.copyOf(byCommitName));
+        }
+    }
 }

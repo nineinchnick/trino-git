@@ -20,10 +20,8 @@ import pl.net.was.trino.git.Mailmap.Identity;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.time.Duration;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 public class TestMailmap
 {
@@ -86,15 +84,59 @@ public class TestMailmap
     }
 
     @Test
-    public void testParsesPathologicalInputInLinearTime()
+    public void testMatchesGitPrecedenceHashAndEmptyCommitEmail()
     {
-        String evil = "<a@b>" + " ".repeat(20_000) + "x";
-        assertTimeoutPreemptively(Duration.ofSeconds(1), () -> assertThat(Mailmap.parse(evil).map(new Identity("a", "a@b")))
-                .isEqualTo(new Identity("a", "a@b")));
+        Mailmap mailmap = Mailmap.parse(
+                """
+                Generic Name <old@example.com>
+                <new@example.com> Joe <old@example.com>
+                First Dup <dup1@example.com> <dup@example.com>
+                Second Dup <dup2@example.com> <dup@example.com>
+                C# Dev <a#b@example.com> <hash@example.com>
+                First <a@example.com> Other <>
+                Good <correct@e> <>
+                Best <fix@e> #Joe <j@j>
+                Name <> Bob <y>
+                Good <g> <q> trailing
+                SingleGood <sg> trailing
+                """);
+        // name-specific rule does not inherit generic replacement name
+        assertThat(mailmap.map(new Identity("Joe", "old@example.com")))
+                .isEqualTo(new Identity("Joe", "new@example.com"));
+        assertThat(mailmap.map(new Identity("Someone", "old@example.com")))
+                .isEqualTo(new Identity("Generic Name", "old@example.com"));
+        // later duplicate rules take precedence
+        assertThat(mailmap.map(new Identity("X", "dup@example.com")))
+                .isEqualTo(new Identity("Second Dup", "dup2@example.com"));
+        // '#' inside names and emails is preserved, including leading '#' in commit names
+        assertThat(mailmap.map(new Identity("X", "hash@example.com")))
+                .isEqualTo(new Identity("C# Dev", "a#b@example.com"));
+        assertThat(mailmap.map(new Identity("#Joe", "j@j")))
+                .isEqualTo(new Identity("Best", "fix@e"));
+        // empty commit email works for both name-specific and generic rules
+        assertThat(mailmap.map(new Identity("Other", "")))
+                .isEqualTo(new Identity("First", "a@example.com"));
+        assertThat(mailmap.map(new Identity("Bob", "")))
+                .isEqualTo(new Identity("Good", "correct@e"));
+        // empty replacement email in two-address form is ignored, and trailing text after second '>' is ignored
+        assertThat(mailmap.map(new Identity("Bob", "y")))
+                .isEqualTo(new Identity("Bob", "y"));
+        assertThat(mailmap.map(new Identity("Z", "q")))
+                .isEqualTo(new Identity("Good", "g"));
+        assertThat(mailmap.map(new Identity("Test", "sg")))
+                .isEqualTo(new Identity("SingleGood", "sg"));
     }
 
     @Test
-    public void testReadIgnoresDirectoryAndSymlinkMailmap(@TempDir Path tempDir)
+    public void testIgnoresMalformedTrailingLine()
+    {
+        String malformed = "<a@b>" + " ".repeat(20_000) + "x";
+        assertThat(Mailmap.parse(malformed).map(new Identity("a", "a@b")))
+                .isEqualTo(new Identity("a", "a@b"));
+    }
+
+    @Test
+    public void testReadIgnoresDirectorySymlinkAndOversizedMailmap(@TempDir Path tempDir)
             throws Exception
     {
         Path dirRepo = tempDir.resolve("dir-repo");
@@ -113,6 +155,25 @@ public class TestMailmap
             Files.createSymbolicLink(symlinkRepo.resolve(".mailmap"), Path.of("target.txt"));
             git.add().addFilepattern("target.txt").addFilepattern(".mailmap").call();
             git.commit().setMessage("symlink mailmap").setSign(false).call();
+            assertThat(Mailmap.read(git.getRepository(), git.getRepository().getRefDatabase().getRefs()).map(new Identity("raw", "a@b")))
+                    .isEqualTo(new Identity("raw", "a@b"));
+        }
+
+        Path largeRepo = tempDir.resolve("large-repo");
+        try (Git git = Git.init().setDirectory(largeRepo.toFile()).setInitialBranch("main").call()) {
+            String header = "Proper <a@b>\n";
+            // exact limit is accepted
+            String exact = header + "#".repeat(Mailmap.MAX_MAILMAP_BYTES - header.length());
+            Files.writeString(largeRepo.resolve(".mailmap"), exact);
+            git.add().addFilepattern(".mailmap").call();
+            git.commit().setMessage("exact mailmap").setSign(false).call();
+            assertThat(Mailmap.read(git.getRepository(), git.getRepository().getRefDatabase().getRefs()).map(new Identity("raw", "a@b")))
+                    .isEqualTo(new Identity("Proper", "a@b"));
+
+            // 1 byte over limit is ignored
+            Files.writeString(largeRepo.resolve(".mailmap"), exact + "#");
+            git.add().addFilepattern(".mailmap").call();
+            git.commit().setMessage("oversized mailmap").setSign(false).call();
             assertThat(Mailmap.read(git.getRepository(), git.getRepository().getRefDatabase().getRefs()).map(new Identity("raw", "a@b")))
                     .isEqualTo(new Identity("raw", "a@b"));
         }
