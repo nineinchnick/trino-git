@@ -76,36 +76,49 @@ public class BranchesTable
                 .toList();
         if (branches.size() > 1 && head.isPresent()) {
             ObjectId headId = head.orElseThrow().copy();
-            Supplier<Set<ObjectId>> headAncestors = Suppliers.memoize(() -> readHeadAncestors(repository, headId));
-            return RowIterator.of(branches.iterator(), branch -> new Branch(branch, Suppliers.memoize(() -> isMerged(walk, branch, headAncestors))), walk::close);
+            Supplier<Set<ObjectId>> mergedTips = Suppliers.memoize(() -> findMergedBranchTips(repository, headId, branches));
+            return RowIterator.of(branches.iterator(), branch -> new Branch(branch, Suppliers.memoize(() -> isMerged(walk, branch, mergedTips))), walk::close);
         }
         return RowIterator.of(branches.iterator(), branch -> new Branch(branch, Suppliers.memoize(() -> isMerged(walk, branch, head))), walk::close);
     }
 
-    private static Set<ObjectId> readHeadAncestors(Repository repository, ObjectId headId)
+    private static Set<ObjectId> findMergedBranchTips(Repository repository, ObjectId headId, List<Ref> branches)
     {
         try (RevWalk headWalk = new RevWalk(repository)) {
             headWalk.setRetainBody(false);
-            headWalk.markStart(headWalk.parseCommit(headId));
-            Set<ObjectId> ancestors = new HashSet<>();
-            for (RevCommit commit : headWalk) {
-                ancestors.add(commit.copy());
+            Set<ObjectId> remaining = new HashSet<>();
+            for (Ref branch : branches) {
+                Optional<RevCommit> commit = getCommit(headWalk, Optional.of(branch));
+                commit.ifPresent(revCommit -> remaining.add(revCommit.copy()));
             }
-            return ancestors;
+            if (remaining.isEmpty()) {
+                return Set.of();
+            }
+            headWalk.reset();
+            headWalk.markStart(headWalk.parseCommit(headId));
+            Set<ObjectId> merged = new HashSet<>();
+            RevCommit commit;
+            // retain only matched branch tips and stop as soon as every branch tip has been seen
+            while (!remaining.isEmpty() && (commit = headWalk.next()) != null) {
+                if (remaining.remove(commit)) {
+                    merged.add(commit.copy());
+                }
+            }
+            return merged;
         }
         catch (IOException e) {
             throw new TrinoException(GIT_READ_ERROR, "Failed to walk HEAD history", e);
         }
     }
 
-    private static Optional<Boolean> isMerged(RevWalk walk, Ref branch, Supplier<Set<ObjectId>> headAncestors)
+    private static Optional<Boolean> isMerged(RevWalk walk, Ref branch, Supplier<Set<ObjectId>> mergedTips)
     {
         try {
             Optional<RevCommit> commit = getCommit(walk, Optional.of(branch));
             if (commit.isEmpty()) {
                 return Optional.empty();
             }
-            return Optional.of(headAncestors.get().contains(commit.orElseThrow().getId()));
+            return Optional.of(mergedTips.get().contains(commit.orElseThrow().getId()));
         }
         catch (IOException e) {
             throw new TrinoException(GIT_READ_ERROR, "Failed to check if %s is merged".formatted(branch.getName()), e);
