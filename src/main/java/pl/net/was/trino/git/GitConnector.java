@@ -17,9 +17,11 @@ import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
 import io.airlift.bootstrap.LifeCycleManager;
 import io.airlift.slice.Slice;
+import io.trino.plugin.base.classloader.ClassLoaderSafeConnectorAccessControl;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.Connector;
+import io.trino.spi.connector.ConnectorAccessControl;
 import io.trino.spi.connector.ConnectorInsertTableHandle;
 import io.trino.spi.connector.ConnectorMergeTableHandle;
 import io.trino.spi.connector.ConnectorMetadata;
@@ -52,6 +54,7 @@ import io.trino.spi.function.SchemaFunctionName;
 import io.trino.spi.function.table.ConnectorTableFunction;
 import io.trino.spi.function.table.ConnectorTableFunctionHandle;
 import io.trino.spi.procedure.Procedure;
+import io.trino.spi.security.TrinoPrincipal;
 import io.trino.spi.session.PropertyMetadata;
 import io.trino.spi.statistics.ComputedStatistics;
 import io.trino.spi.statistics.TableStatistics;
@@ -82,6 +85,7 @@ public class GitConnector
     private final PinnedSnapshots pinnedSnapshots;
     private final GitFunctionProvider functionProvider;
     private final List<PropertyMetadata<?>> sessionProperties;
+    private final Optional<ConnectorAccessControl> accessControl;
 
     @Inject
     public GitConnector(
@@ -95,7 +99,8 @@ public class GitConnector
             Set<ConnectorTableFunction> tableFunctions,
             PinnedSnapshots pinnedSnapshots,
             GitFunctionProvider functionProvider,
-            GitSessionProperties sessionProperties)
+            GitSessionProperties sessionProperties,
+            Optional<ConnectorAccessControl> accessControl)
     {
         this.lifeCycleManager = requireNonNull(lifeCycleManager, "lifeCycleManager is null");
         this.metadata = requireNonNull(metadata, "metadata is null");
@@ -108,6 +113,8 @@ public class GitConnector
         this.pinnedSnapshots = requireNonNull(pinnedSnapshots, "pinnedSnapshots is null");
         this.functionProvider = requireNonNull(functionProvider, "functionProvider is null");
         this.sessionProperties = List.copyOf(requireNonNull(sessionProperties, "sessionProperties is null").getSessionProperties());
+        this.accessControl = requireNonNull(accessControl, "accessControl is null")
+                .map(ac -> new ClassLoaderSafeConnectorAccessControl(ac, GitConnector.class.getClassLoader()));
     }
 
     @Override
@@ -187,6 +194,18 @@ public class GitConnector
     }
 
     @Override
+    public List<PropertyMetadata<?>> getSchemaProperties()
+    {
+        return GitSchemaProperties.getSchemaProperties();
+    }
+
+    @Override
+    public ConnectorAccessControl getAccessControl()
+    {
+        return accessControl.orElseThrow(UnsupportedOperationException::new);
+    }
+
+    @Override
     public final void shutdown()
     {
         lifeCycleManager.stop();
@@ -229,6 +248,30 @@ public class GitConnector
         public List<String> listSchemaNames(ConnectorSession session)
         {
             return delegate.listSchemaNames(session);
+        }
+
+        @Override
+        public boolean schemaExists(ConnectorSession session, String schemaName)
+        {
+            return delegate.schemaExists(session, schemaName);
+        }
+
+        @Override
+        public void createSchema(ConnectorSession session, String schemaName, Map<String, Object> properties, TrinoPrincipal owner)
+        {
+            delegate.createSchema(session, schemaName, properties, owner);
+        }
+
+        @Override
+        public void dropSchema(ConnectorSession session, String schemaName, boolean cascade)
+        {
+            delegate.dropSchema(session, schemaName, cascade);
+        }
+
+        @Override
+        public Map<String, Object> getSchemaProperties(ConnectorSession session, String schemaName)
+        {
+            return delegate.getSchemaProperties(session, schemaName);
         }
 
         @Override

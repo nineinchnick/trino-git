@@ -13,10 +13,14 @@
  */
 package pl.net.was.trino.git;
 
+import io.airlift.slice.Slice;
 import io.trino.Session;
+import io.trino.spi.catalog.CatalogName;
+import io.trino.spi.connector.ConnectorSession;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.QueryRunner;
+import io.trino.testing.TestingConnectorSession;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.lib.CommitBuilder;
 import org.eclipse.jgit.lib.ObjectId;
@@ -24,18 +28,24 @@ import org.eclipse.jgit.lib.ObjectInserter;
 import org.eclipse.jgit.lib.PersonIdent;
 import org.eclipse.jgit.lib.RefUpdate;
 import org.eclipse.jgit.lib.TagBuilder;
+import org.eclipse.jgit.lib.TreeFormatter;
 import org.eclipse.jgit.revwalk.RevCommit;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 
 import static com.google.common.io.MoreFiles.deleteRecursively;
 import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.jgit.lib.Constants.OBJ_COMMIT;
@@ -252,6 +262,77 @@ public class TestGitScalarFunctions
 
         // unknown schema fails cleanly
         assertQueryFails("SELECT git.system.resolve_ref('no_such_schema', 'HEAD')", ".*Unknown repository schema.*");
+    }
+
+    @Test
+    public void testOversizedQueryContextAndDroppedSchemaActiveSplit(@TempDir Path tempDir)
+            throws Exception
+    {
+        GitConfig config = new GitConfig()
+                .setAllowWrites(true)
+                .setWritable(true)
+                .setAllowedSchemes(Set.of("file"))
+                .setCacheDirectory(tempDir.resolve("cache").toFile());
+        RepositoryRegistry registry = new RepositoryRegistry(new CatalogName("git"), config);
+        GitRepositoryManager manager = new GitRepositoryManager(config, registry, GitTracing.noop());
+        RefreshGenerations refreshGenerations = new RefreshGenerations(registry);
+        PinnedSnapshots pinnedSnapshots = new PinnedSnapshots(manager, refreshGenerations);
+        GitFunctionProvider provider = new GitFunctionProvider(manager, pinnedSnapshots, registry);
+        try {
+            RepositorySpec spec = registry.createSchema("oversized_dyn", Map.of());
+            Path managedDir = Path.of(spec.url());
+            ObjectId commitId;
+            try (Git git = Git.open(managedDir.toFile())) {
+                ObjectId treeId;
+                try (ObjectInserter inserter = git.getRepository().newObjectInserter()) {
+                    treeId = inserter.insert(new TreeFormatter());
+                    PersonIdent ident = new PersonIdent("Test", "test@example.com", Instant.parse("2025-01-01T00:00:00Z"), ZoneOffset.UTC);
+                    CommitBuilder commit = new CommitBuilder();
+                    commit.setTreeId(treeId);
+                    commit.setAuthor(ident);
+                    commit.setCommitter(ident);
+                    commit.setMessage("Init\n");
+                    commitId = inserter.insert(commit);
+                    inserter.flush();
+                }
+                updateRef(git, "refs/heads/main", commitId);
+            }
+
+            // build a snapshot with 60,000 refs (~9.6 MiB > 8 MiB MAX_QUERY_REPO_CACHE_BYTES)
+            Map<String, String> hugeRefs = new HashMap<>(65_536);
+            hugeRefs.put("HEAD", commitId.getName());
+            hugeRefs.put("refs/heads/main", commitId.getName());
+            for (int i = 0; i < 60_000; i++) {
+                hugeRefs.put("refs/tags/t" + i, commitId.getName());
+            }
+            Snapshot hugeSnapshot = new Snapshot(1L, Optional.of(hugeRefs));
+            ConnectorSession session = TestingConnectorSession.builder().build();
+
+            provider.registerSplitSnapshot(session.getQueryId(), "oversized_dyn", spec, hugeSnapshot);
+            try (GitRepositoryManager.RepositoryLease _ = manager.openRepositoryLease(spec, hugeSnapshot, Optional.empty())) {
+                // must succeed via uncached lease instead of looping indefinitely on Guava eviction
+                Slice resolved = provider.resolveRef(session, utf8Slice("oversized_dyn"), utf8Slice("HEAD"));
+                assertThat(resolved).isNotNull();
+                assertThat(resolved.toStringUtf8()).isEqualTo(commitId.getName());
+
+                // active split snapshot must continue working even after the dynamic schema is dropped
+                manager.dropDynamicSchema("oversized_dyn", true);
+                assertThat(registry.hasSchema("oversized_dyn")).isFalse();
+                Slice resolvedAfterDrop = provider.resolveRef(session, utf8Slice("oversized_dyn"), utf8Slice("refs/heads/main"));
+                assertThat(resolvedAfterDrop).isNotNull();
+                assertThat(resolvedAfterDrop.toStringUtf8()).isEqualTo(commitId.getName());
+            }
+            finally {
+                provider.unregisterSplitSnapshot(session.getQueryId(), "oversized_dyn");
+                provider.cleanupQuery(session.getQueryId());
+            }
+            // once the split lease closes, the dropped managed directory is removed
+            assertThat(Files.exists(managedDir)).isFalse();
+        }
+        finally {
+            provider.close();
+            manager.close();
+        }
     }
 
     private static void updateRef(Git git, String name, ObjectId target)

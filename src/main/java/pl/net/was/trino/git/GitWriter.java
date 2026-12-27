@@ -20,6 +20,7 @@ import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.RetryMode;
 import org.eclipse.jgit.api.errors.CanceledException;
+import org.eclipse.jgit.api.errors.GitAPIException;
 import org.eclipse.jgit.api.errors.UnsupportedSigningFormatException;
 import org.eclipse.jgit.dircache.DirCache;
 import org.eclipse.jgit.dircache.DirCacheBuilder;
@@ -27,13 +28,17 @@ import org.eclipse.jgit.dircache.DirCacheEditor;
 import org.eclipse.jgit.dircache.DirCacheEntry;
 import org.eclipse.jgit.errors.IncorrectObjectTypeException;
 import org.eclipse.jgit.errors.MissingObjectException;
+import org.eclipse.jgit.errors.NoMergeBaseException;
 import org.eclipse.jgit.errors.NotSupportedException;
+import org.eclipse.jgit.internal.storage.file.FileRepository;
+import org.eclipse.jgit.internal.storage.file.GC;
 import org.eclipse.jgit.lib.BatchRefUpdate;
 import org.eclipse.jgit.lib.CommitBuilder;
 import org.eclipse.jgit.lib.FileMode;
-import org.eclipse.jgit.lib.GpgConfig;
 import org.eclipse.jgit.lib.NullProgressMonitor;
+import org.eclipse.jgit.lib.ObjectBuilder;
 import org.eclipse.jgit.lib.ObjectId;
+import org.eclipse.jgit.lib.ObjectIdRef;
 import org.eclipse.jgit.lib.ObjectInserter;
 import org.eclipse.jgit.lib.ObjectLoader;
 import org.eclipse.jgit.lib.ObjectReader;
@@ -42,13 +47,19 @@ import org.eclipse.jgit.lib.Ref;
 import org.eclipse.jgit.lib.RefUpdate;
 import org.eclipse.jgit.lib.Repository;
 import org.eclipse.jgit.lib.Signer;
+import org.eclipse.jgit.lib.SymbolicRef;
 import org.eclipse.jgit.lib.TagBuilder;
+import org.eclipse.jgit.merge.MergeStrategy;
+import org.eclipse.jgit.merge.ResolveMerger;
+import org.eclipse.jgit.merge.ThreeWayMerger;
 import org.eclipse.jgit.notes.Note;
 import org.eclipse.jgit.notes.NoteMap;
 import org.eclipse.jgit.revwalk.RevCommit;
 import org.eclipse.jgit.revwalk.RevObject;
 import org.eclipse.jgit.revwalk.RevTag;
 import org.eclipse.jgit.revwalk.RevWalk;
+import org.eclipse.jgit.storage.file.FileBasedConfig;
+import org.eclipse.jgit.storage.pack.PackConfig;
 import org.eclipse.jgit.transport.BasePackPushConnection;
 import org.eclipse.jgit.transport.PushConnection;
 import org.eclipse.jgit.transport.ReceiveCommand;
@@ -58,21 +69,26 @@ import pl.net.was.trino.git.GitRepositoryManager.PendingRefState;
 import pl.net.was.trino.git.GitRepositoryManager.WriteContext;
 
 import java.io.IOException;
+import java.text.ParseException;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
+import java.util.concurrent.CompletionException;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.spi.StandardErrorCode.INVALID_ARGUMENTS;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 import static org.eclipse.jgit.lib.Constants.HEAD;
 import static org.eclipse.jgit.lib.Constants.OBJ_BLOB;
@@ -82,6 +98,7 @@ import static org.eclipse.jgit.lib.Constants.R_HEADS;
 import static org.eclipse.jgit.lib.Constants.R_TAGS;
 import static pl.net.was.trino.git.GitErrorCode.GIT_CONFLICT;
 import static pl.net.was.trino.git.GitErrorCode.GIT_INVALID_REF;
+import static pl.net.was.trino.git.GitErrorCode.GIT_MERGE_CONFLICT;
 import static pl.net.was.trino.git.GitErrorCode.GIT_NON_FAST_FORWARD;
 import static pl.net.was.trino.git.GitErrorCode.GIT_OPEN_ERROR;
 import static pl.net.was.trino.git.GitErrorCode.GIT_PUSH_ERROR;
@@ -96,16 +113,59 @@ public final class GitWriter
     private final GitRepositoryManager repositoryManager;
     private final RefreshGenerations refreshGenerations;
     private final GitWriteGuard writeGuard;
+    private final GitSigningService signingService;
+    private final GitTracing tracing;
+    private final Optional<PinnedSnapshots> pinnedSnapshots;
 
     @Inject
     public GitWriter(
             GitRepositoryManager repositoryManager,
             RefreshGenerations refreshGenerations,
+            GitWriteGuard writeGuard,
+            GitSigningService signingService,
+            GitTracing tracing,
+            PinnedSnapshots pinnedSnapshots)
+    {
+        this(repositoryManager,
+                refreshGenerations,
+                writeGuard,
+                signingService,
+                tracing,
+                Optional.of(requireNonNull(pinnedSnapshots, "pinnedSnapshots is null")));
+    }
+
+    GitWriter(
+            GitRepositoryManager repositoryManager,
+            RefreshGenerations refreshGenerations,
             GitWriteGuard writeGuard)
+    {
+        this(repositoryManager, refreshGenerations, writeGuard, GitSigningService.disabled(), GitTracing.noop(), Optional.empty());
+    }
+
+    GitWriter(
+            GitRepositoryManager repositoryManager,
+            RefreshGenerations refreshGenerations,
+            GitWriteGuard writeGuard,
+            GitSigningService signingService,
+            GitTracing tracing)
+    {
+        this(repositoryManager, refreshGenerations, writeGuard, signingService, tracing, Optional.empty());
+    }
+
+    private GitWriter(
+            GitRepositoryManager repositoryManager,
+            RefreshGenerations refreshGenerations,
+            GitWriteGuard writeGuard,
+            GitSigningService signingService,
+            GitTracing tracing,
+            Optional<PinnedSnapshots> pinnedSnapshots)
     {
         this.repositoryManager = requireNonNull(repositoryManager, "repositoryManager is null");
         this.refreshGenerations = requireNonNull(refreshGenerations, "refreshGenerations is null");
         this.writeGuard = requireNonNull(writeGuard, "writeGuard is null");
+        this.signingService = requireNonNull(signingService, "signingService is null");
+        this.tracing = requireNonNull(tracing, "tracing is null");
+        this.pinnedSnapshots = requireNonNull(pinnedSnapshots, "pinnedSnapshots is null");
     }
 
     public BranchHead captureBranchHead(
@@ -128,7 +188,7 @@ public final class GitWriter
         RepositorySpec spec = repositoryManager.getRepositorySpec(schemaName);
         writeGuard.requireWritable(spec);
         boolean fetchBeforeWrite = spec.mode() == RepositoryMode.REMOTE_CLONE;
-        repositoryManager.executeWrite(schemaName, fetchBeforeWrite, context -> {
+        repositoryManager.executeWrite(schemaName, Optional.of(spec.registrationId()), fetchBeforeWrite, context -> {
             writeGuard.requireWritableRepositoryWithoutRef(context.spec(), context.repository());
             return null;
         });
@@ -139,7 +199,7 @@ public final class GitWriter
         requireNonNull(request, "request is null");
         writeGuard.validateRetryMode(request.retryMode());
 
-        RepositorySpec spec = repositoryManager.getRepositorySpec(request.schemaName());
+        RepositorySpec spec = repositoryManager.requireCurrentRegistration(request.schemaName(), request.expectedRegistrationId());
         writeGuard.requireWritable(spec);
 
         boolean push = resolveEffectivePush(request.push(), request.session(), spec);
@@ -162,12 +222,12 @@ public final class GitWriter
                 "Trino write: %d file change(s)".formatted(changesByPath.size()));
 
         boolean fetchBeforeWrite = request.expectedOldOid().isEmpty();
-        return repositoryManager.executeWrite(request.schemaName(), fetchBeforeWrite, context -> {
+        return repositoryManager.executeWrite(request.schemaName(), Optional.of(spec.registrationId()), fetchBeforeWrite, context -> {
             Repository repository = context.repository();
             String targetFullRef = resolveTargetBranchRef(repository, explicitBranch, request.schemaName());
             rejectSymbolicRef(repository, targetFullRef);
             writeGuard.requireWritableRepository(context.spec(), repository, targetFullRef);
-            writeGuard.checkProtectedBranch(context.spec(), targetFullRef, false, false);
+            writeGuard.checkBranchAccess(request.session(), context.spec(), targetFullRef, false, false);
 
             Map<String, PendingRefState> pending = context.readPendingRefs();
             ObjectId actualOldOid = readEffectiveRefObjectId(repository, targetFullRef, pending);
@@ -198,7 +258,8 @@ public final class GitWriter
                     author,
                     committer,
                     formattedMessage,
-                    request.signer());
+                    resolveCommitSigner(request.signer()),
+                    signingService);
 
             return completeRefMutation(
                     context,
@@ -227,13 +288,13 @@ public final class GitWriter
         boolean force = request.force();
         boolean sessionAllowForce = GitSessionProperties.isAllowForceUpdate(request.session());
         writeGuard.checkForceUpdateAllowed(force, sessionAllowForce);
-        writeGuard.checkProtectedBranch(spec, request.fullRefName(), isDelete, force);
+        writeGuard.checkBranchAccess(request.session(), spec, request.fullRefName(), isDelete, force);
 
         boolean push = resolveEffectivePush(request.push(), request.session(), spec);
         PersonIdent committer = writeGuard.resolveCommitter(request.session(), Instant.now());
         boolean fetchBeforeWrite = request.expectedOldOid().isEmpty();
 
-        return repositoryManager.executeWrite(request.schemaName(), fetchBeforeWrite, context -> {
+        return repositoryManager.executeWrite(request.schemaName(), Optional.of(spec.registrationId()), fetchBeforeWrite, context -> {
             Repository repository = context.repository();
             String fullRefName = request.fullRefName();
             rejectSymbolicRef(repository, fullRefName);
@@ -289,9 +350,20 @@ public final class GitWriter
 
     public List<WriteResult> pushPendingRefs(String schemaName, ConnectorSession session, Optional<String> refFilter, boolean force)
     {
+        return pushPendingRefs(schemaName, session, refFilter, force, Optional.empty());
+    }
+
+    public List<WriteResult> pushPendingRefs(
+            String schemaName,
+            ConnectorSession session,
+            Optional<String> refFilter,
+            boolean force,
+            Optional<PendingRefAuthorizer> authorizer)
+    {
         requireNonNull(schemaName, "schemaName is null");
         requireNonNull(session, "session is null");
         requireNonNull(refFilter, "refFilter is null");
+        requireNonNull(authorizer, "authorizer is null");
 
         RepositorySpec spec = repositoryManager.getRepositorySpec(schemaName);
         writeGuard.requireWritable(spec);
@@ -302,23 +374,36 @@ public final class GitWriter
         refFilter.ifPresent(GitWriteGuard::validateFullRefName);
         PersonIdent committer = writeGuard.resolveCommitter(session, Instant.now());
 
-        return repositoryManager.executeWrite(schemaName, false, context -> {
+        return repositoryManager.executeWrite(schemaName, Optional.of(spec.registrationId()), false, context -> {
             Repository repository = context.repository();
             Map<String, PendingRefState> pending = context.readPendingRefs();
-            if (pending.isEmpty()) {
-                return List.of();
-            }
-
             List<String> targetRefs = new ArrayList<>();
             if (refFilter.isPresent()) {
                 String ref = refFilter.orElseThrow();
-                if (!pending.containsKey(ref)) {
-                    return List.of();
+                if (pending.containsKey(ref)) {
+                    targetRefs.add(ref);
                 }
-                targetRefs.add(ref);
             }
             else {
                 targetRefs.addAll(pending.keySet());
+            }
+            if (targetRefs.isEmpty()) {
+                authorizer.ifPresent(auth -> auth.checkEmptyPush(schemaName, refFilter));
+                return List.of();
+            }
+
+            boolean needsFreshHead = false;
+            for (String refName : targetRefs) {
+                PendingRefState state = pending.get(refName);
+                boolean isDelete = state.pendingLocalOid().equals(ObjectId.zeroId());
+                if (isDelete && state.requireMergedIntoHead() && !force && !state.remoteAccepted()) {
+                    needsFreshHead = true;
+                    break;
+                }
+            }
+            if (needsFreshHead) {
+                // refresh published HEAD from origin so deferred non-forced deletions cannot rely on stale local HEAD
+                context.fetchFromOrigin();
             }
 
             List<PlannedPush> plannedPushes = new ArrayList<>(targetRefs.size());
@@ -329,6 +414,7 @@ public final class GitWriter
                 ObjectId expectedRemote = state.expectedRemoteOid();
                 ObjectId pendingLocal = state.pendingLocalOid();
                 boolean isDelete = pendingLocal.equals(ObjectId.zeroId());
+                authorizer.ifPresent(auth -> auth.checkRef(schemaName, refName, expectedRemote, isDelete));
                 writeGuard.requireWritableRepository(context.spec(), repository, refName, isDelete, force);
                 if (pendingLocal.equals(expectedRemote)) {
                     deletePendingRefChecked(context.stagingRepository(), pendingRefName(refName), committer);
@@ -336,7 +422,11 @@ public final class GitWriter
                     pendingModified = true;
                     continue;
                 }
-                writeGuard.checkProtectedBranch(context.spec(), refName, isDelete, force);
+                writeGuard.checkBranchAccess(session, context.spec(), refName, isDelete, force);
+                Optional<ValidatedHead> validatedHead = Optional.empty();
+                if (isDelete && state.requireMergedIntoHead() && !force && !state.remoteAccepted()) {
+                    validatedHead = Optional.of(verifyBranchMergedIntoHead(repository, repository, Map.of(), refName, expectedRemote, schemaName));
+                }
                 if (!isDelete) {
                     validateRefTargetObject(context.stagingRepository(), schemaName, refName, pendingLocal);
                 }
@@ -347,7 +437,8 @@ public final class GitWriter
                         pendingLocal,
                         force,
                         state.remoteAccepted(),
-                        true));
+                        true,
+                        validatedHead));
             }
             if (pendingModified) {
                 context.writePendingRefs(pending);
@@ -375,7 +466,7 @@ public final class GitWriter
     {
         requireNonNull(request, "request is null");
         writeGuard.validateRetryMode(request.retryMode());
-        RepositorySpec spec = repositoryManager.getRepositorySpec(request.schemaName());
+        RepositorySpec spec = repositoryManager.requireCurrentRegistration(request.schemaName(), request.expectedRegistrationId());
         writeGuard.requireWritable(spec);
         if (request.entries().isEmpty()) {
             return List.of();
@@ -410,7 +501,7 @@ public final class GitWriter
             }
         }
 
-        return repositoryManager.executeWrite(request.schemaName(), fetchBeforeWrite, context -> {
+        return repositoryManager.executeWrite(request.schemaName(), Optional.of(spec.registrationId()), fetchBeforeWrite, context -> {
             Repository repository = context.repository();
             Repository stagingRepository = context.stagingRepository();
             Map<String, PendingRefState> pending = context.readPendingRefs();
@@ -431,7 +522,7 @@ public final class GitWriter
                 }
                 if (entry.action() == RefBatchEntry.RefAction.DELETE) {
                     writeGuard.requireWritableRepository(context.spec(), repository, fullRefName, true, false);
-                    writeGuard.checkProtectedBranch(context.spec(), fullRefName, true, false);
+                    writeGuard.checkBranchAccess(request.session(), context.spec(), fullRefName, true, false);
                     if (actualOldOid.equals(ObjectId.zeroId())) {
                         throw new TrinoException(GIT_INVALID_REF, "Ref '%s' does not exist in repository '%s'".formatted(fullRefName, request.schemaName()));
                     }
@@ -457,7 +548,7 @@ public final class GitWriter
                     writeGuard.checkForceUpdateAllowed(true, sessionAllowForce);
                 }
                 writeGuard.requireWritableRepository(context.spec(), repository, fullRefName, false, needsForce);
-                writeGuard.checkProtectedBranch(context.spec(), fullRefName, false, needsForce);
+                writeGuard.checkBranchAccess(request.session(), context.spec(), fullRefName, false, needsForce);
                 planned.add(new PlannedRefMutation(fullRefName, actualOldOid, targetOid, needsForce, "trino-git ref update"));
             }
 
@@ -469,7 +560,7 @@ public final class GitWriter
     {
         requireNonNull(request, "request is null");
         writeGuard.validateRetryMode(request.retryMode());
-        RepositorySpec spec = repositoryManager.getRepositorySpec(request.schemaName());
+        RepositorySpec spec = repositoryManager.requireCurrentRegistration(request.schemaName(), request.expectedRegistrationId());
         writeGuard.requireWritable(spec);
         if (request.mutations().isEmpty()) {
             return List.of();
@@ -504,7 +595,7 @@ public final class GitWriter
         writeGuard.validatePayloadBytes(totalMessageBytes);
 
         boolean fetchBeforeWrite = spec.mode() == RepositoryMode.REMOTE_CLONE && !push;
-        return repositoryManager.executeWrite(request.schemaName(), fetchBeforeWrite, context -> {
+        return repositoryManager.executeWrite(request.schemaName(), Optional.of(spec.registrationId()), fetchBeforeWrite, context -> {
             Repository repository = context.repository();
             Repository stagingRepository = context.stagingRepository();
             Map<String, PendingRefState> pending = context.readPendingRefs();
@@ -568,9 +659,15 @@ public final class GitWriter
                                 tagZone);
                         TagBuilder tagBuilder = new TagBuilder();
                         tagBuilder.setObjectId(targetOid, targetLoader.getType());
+                        Optional<Signer> tagSigner = resolveTagSigner(Optional.empty());
+                        String tagMessage = GitWriteGuard.normalizeMessageText("Tag message", annotated.message());
+                        if (tagSigner.isPresent() && !tagMessage.isEmpty() && !tagMessage.endsWith("\n")) {
+                            tagMessage = tagMessage + "\n";
+                        }
                         tagBuilder.setTag(fullRefName.substring(R_TAGS.length()));
                         tagBuilder.setTagger(tagger);
-                        tagBuilder.setMessage(GitWriteGuard.normalizeMessageText("Tag message", annotated.message()));
+                        tagBuilder.setMessage(tagMessage);
+                        signObjectIfPresent(stagingRepository, tagBuilder, tagger, tagSigner, signingService, "tag");
                         newRefOid = inserter.insert(tagBuilder);
                         insertedObjects = true;
                     }
@@ -592,7 +689,7 @@ public final class GitWriter
     {
         requireNonNull(request, "request is null");
         writeGuard.validateRetryMode(request.retryMode());
-        RepositorySpec spec = repositoryManager.getRepositorySpec(request.schemaName());
+        RepositorySpec spec = repositoryManager.requireCurrentRegistration(request.schemaName(), request.expectedRegistrationId());
         writeGuard.requireWritable(spec);
         if (request.mutations().isEmpty()) {
             return List.of();
@@ -628,7 +725,7 @@ public final class GitWriter
         writeGuard.validatePayloadBytes(totalPayloadBytes);
 
         boolean fetchBeforeWrite = spec.mode() == RepositoryMode.REMOTE_CLONE && !push;
-        return repositoryManager.executeWrite(request.schemaName(), fetchBeforeWrite, context -> {
+        return repositoryManager.executeWrite(request.schemaName(), Optional.of(spec.registrationId()), fetchBeforeWrite, context -> {
             Repository repository = context.repository();
             Repository stagingRepository = context.stagingRepository();
             Map<String, PendingRefState> pending = context.readPendingRefs();
@@ -707,6 +804,7 @@ public final class GitWriter
                     commitBuilder.setCommitter(committer);
                     commitBuilder.setEncoding(UTF_8);
                     commitBuilder.setMessage(commitMessage);
+                    signObjectIfPresent(stagingRepository, commitBuilder, committer, resolveCommitSigner(Optional.empty()), signingService, "commit");
                     ObjectId newCommitId = inserter.insert(commitBuilder);
                     planned.add(new PlannedRefMutation(noteRef, actualOldOid, newCommitId, false, "trino-git notes update"));
                 }
@@ -721,7 +819,7 @@ public final class GitWriter
     {
         requireNonNull(request, "request is null");
         writeGuard.validateRetryMode(request.retryMode());
-        RepositorySpec spec = repositoryManager.getRepositorySpec(request.schemaName());
+        RepositorySpec spec = repositoryManager.requireCurrentRegistration(request.schemaName(), request.expectedRegistrationId());
         writeGuard.requireWritable(spec);
         boolean push = resolveEffectivePush(request.push(), request.session(), spec);
         if (spec.mode() == RepositoryMode.REMOTE_CLONE && push) {
@@ -745,7 +843,7 @@ public final class GitWriter
         }
         writeGuard.validatePayloadBytes(totalPayloadBytes);
 
-        return repositoryManager.executeWrite(request.schemaName(), false, context -> {
+        return repositoryManager.executeWrite(request.schemaName(), Optional.of(spec.registrationId()), false, context -> {
             writeGuard.requireWritableRepositoryWithoutRef(context.spec(), context.repository());
             Repository targetRepository = context.spec().mode() == RepositoryMode.LOCAL_DIRECT
                     ? context.repository()
@@ -768,7 +866,7 @@ public final class GitWriter
     {
         requireNonNull(request, "request is null");
         writeGuard.validateRetryMode(request.retryMode());
-        RepositorySpec spec = repositoryManager.getRepositorySpec(request.schemaName());
+        RepositorySpec spec = repositoryManager.requireCurrentRegistration(request.schemaName(), request.expectedRegistrationId());
         writeGuard.requireWritable(spec);
         boolean push = resolveEffectivePush(request.push(), request.session(), spec);
         if (spec.mode() == RepositoryMode.REMOTE_CLONE && push) {
@@ -829,7 +927,7 @@ public final class GitWriter
         writeGuard.validatePayloadBytes(totalMessageBytes);
 
         boolean fetchBeforeWrite = spec.mode() == RepositoryMode.REMOTE_CLONE && !push;
-        return repositoryManager.executeWrite(request.schemaName(), fetchBeforeWrite, context -> {
+        return repositoryManager.executeWrite(request.schemaName(), Optional.of(spec.registrationId()), fetchBeforeWrite, context -> {
             writeGuard.requireWritableRepositoryWithoutRef(context.spec(), context.repository());
             Repository targetRepository = context.spec().mode() == RepositoryMode.LOCAL_DIRECT
                     ? context.repository()
@@ -857,6 +955,7 @@ public final class GitWriter
                     commitBuilder.setCommitter(committers.get(i));
                     commitBuilder.setEncoding(UTF_8);
                     commitBuilder.setMessage(formattedMessages.get(i));
+                    signObjectIfPresent(targetRepository, commitBuilder, committers.get(i), resolveCommitSigner(Optional.empty()), signingService, "commit");
                     byte[] rawCommit = commitBuilder.build();
                     ObjectId computedId = formatter.idFor(OBJ_COMMIT, rawCommit);
                     plannedCommitIds.add(computedId);
@@ -876,6 +975,537 @@ public final class GitWriter
         });
     }
 
+    public WriteResult createBranch(BranchCreateRequest request)
+    {
+        requireNonNull(request, "request is null");
+        writeGuard.validateRetryMode(request.retryMode());
+        String fullRefName = GitWriteGuard.resolveBranchRef(request.branch());
+
+        RepositorySpec spec = repositoryManager.getRepositorySpec(request.schemaName());
+        writeGuard.requireWritable(spec);
+        writeGuard.checkBranchAccess(request.session(), spec, fullRefName, false, false);
+
+        boolean push = resolveEffectivePush(request.push(), request.session(), spec);
+        PersonIdent committer = writeGuard.resolveCommitter(request.session(), request.timestamp().orElseGet(Instant::now));
+        boolean fetchBeforeWrite = spec.mode() == RepositoryMode.REMOTE_CLONE;
+
+        return repositoryManager.executeWrite(request.schemaName(), Optional.of(spec.registrationId()), fetchBeforeWrite, context -> {
+            Repository repository = context.repository();
+            Repository stagingRepository = context.stagingRepository();
+            rejectSymbolicRef(repository, fullRefName);
+            writeGuard.requireWritableRepository(context.spec(), repository, fullRefName, false, false);
+
+            Map<String, PendingRefState> pending = context.readPendingRefs();
+            ObjectId actualOldOid = readEffectiveRefObjectId(repository, fullRefName, pending);
+            if (!actualOldOid.equals(ObjectId.zeroId())) {
+                throw new TrinoException(
+                        GIT_CONFLICT,
+                        "Branch '%s' already exists in repository '%s'".formatted(fullRefName, request.schemaName()));
+            }
+
+            List<Ref> effectiveRefs = buildEffectiveRefs(repository, pending);
+            ObjectId targetCommitId = resolveRequiredCommit(stagingRepository, effectiveRefs, request.fromRef(), request.schemaName());
+            validateRefTargetObject(stagingRepository, request.schemaName(), fullRefName, targetCommitId);
+
+            return completeRefMutation(
+                    context,
+                    request.schemaName(),
+                    fullRefName,
+                    ObjectId.zeroId(),
+                    targetCommitId,
+                    false,
+                    push,
+                    committer,
+                    "trino-git create branch",
+                    pending);
+        });
+    }
+
+    public WriteResult deleteBranch(BranchDeleteRequest request)
+    {
+        requireNonNull(request, "request is null");
+        writeGuard.validateRetryMode(request.retryMode());
+        String fullRefName = GitWriteGuard.resolveBranchRef(request.branch());
+
+        RepositorySpec spec = repositoryManager.getRepositorySpec(request.schemaName());
+        writeGuard.requireWritable(spec);
+        writeGuard.checkBranchAccess(request.session(), spec, fullRefName, true, false);
+
+        boolean push = resolveEffectivePush(request.push(), request.session(), spec);
+        PersonIdent committer = writeGuard.resolveCommitter(request.session(), request.timestamp().orElseGet(Instant::now));
+        boolean fetchBeforeWrite = spec.mode() == RepositoryMode.REMOTE_CLONE;
+
+        return repositoryManager.executeWrite(request.schemaName(), Optional.of(spec.registrationId()), fetchBeforeWrite, context -> {
+            Repository repository = context.repository();
+            Repository stagingRepository = context.stagingRepository();
+            rejectSymbolicRef(repository, fullRefName);
+            writeGuard.requireWritableRepository(context.spec(), repository, fullRefName, true, false);
+
+            Map<String, PendingRefState> pending = context.readPendingRefs();
+            ObjectId actualOldOid = readEffectiveRefObjectId(repository, fullRefName, pending);
+            if (actualOldOid.equals(ObjectId.zeroId())) {
+                throw new TrinoException(
+                        GIT_INVALID_REF,
+                        "Branch '%s' does not exist in repository '%s'".formatted(fullRefName, request.schemaName()));
+            }
+
+            boolean requireMergedOnPush = !request.force() && context.spec().mode() != RepositoryMode.LOCAL_DIRECT;
+            Optional<ValidatedHead> validatedHead = Optional.empty();
+            if (!request.force()) {
+                boolean immediatePublishedDelete = push || context.spec().mode() == RepositoryMode.LOCAL_DIRECT;
+                if (immediatePublishedDelete) {
+                    // immediate remote/local deletions must verify the actual published remote tip being deleted
+                    PendingRefState existingPending = pending.get(fullRefName);
+                    ObjectId remoteOidToDelete = existingPending == null ? actualOldOid : existingPending.expectedRemoteOid();
+                    if (!remoteOidToDelete.equals(ObjectId.zeroId())) {
+                        ValidatedHead checked = verifyBranchMergedIntoHead(repository, repository, Map.of(), fullRefName, remoteOidToDelete, request.schemaName());
+                        if (push) {
+                            validatedHead = Optional.of(checked);
+                        }
+                    }
+                    if (!actualOldOid.equals(remoteOidToDelete)) {
+                        verifyBranchMergedIntoHead(repository, stagingRepository, Map.of(), fullRefName, actualOldOid, request.schemaName());
+                    }
+                }
+                else {
+                    verifyBranchMergedIntoHead(repository, stagingRepository, pending, fullRefName, actualOldOid, request.schemaName());
+                }
+            }
+
+            return completeRefMutation(
+                    context,
+                    request.schemaName(),
+                    fullRefName,
+                    actualOldOid,
+                    ObjectId.zeroId(),
+                    false,
+                    requireMergedOnPush,
+                    validatedHead,
+                    push,
+                    committer,
+                    "trino-git delete branch",
+                    pending);
+        });
+    }
+
+    public WriteResult createTag(TagCreateRequest request)
+    {
+        requireNonNull(request, "request is null");
+        writeGuard.validateRetryMode(request.retryMode());
+        String fullRefName = GitWriteGuard.resolveTagRef(request.tag());
+
+        RepositorySpec spec = repositoryManager.getRepositorySpec(request.schemaName());
+        writeGuard.requireWritable(spec);
+
+        boolean push = resolveEffectivePush(request.push(), request.session(), spec);
+        Instant now = request.timestamp().orElseGet(Instant::now);
+        PersonIdent committer = writeGuard.resolveCommitter(request.session(), now);
+        Optional<String> normalizedMessage = request.message()
+                .map(msg -> GitWriteGuard.normalizeMessageText("Tag message", msg));
+        if (normalizedMessage.isPresent()) {
+            writeGuard.validatePayloadBytes(normalizedMessage.orElseThrow().getBytes(UTF_8).length);
+        }
+
+        boolean fetchBeforeWrite = spec.mode() == RepositoryMode.REMOTE_CLONE;
+        return repositoryManager.executeWrite(request.schemaName(), Optional.of(spec.registrationId()), fetchBeforeWrite, context -> {
+            Repository repository = context.repository();
+            Repository stagingRepository = context.stagingRepository();
+            rejectSymbolicRef(repository, fullRefName);
+            writeGuard.requireWritableRepository(context.spec(), repository, fullRefName, false, false);
+
+            Map<String, PendingRefState> pending = context.readPendingRefs();
+            ObjectId actualOldOid = readEffectiveRefObjectId(repository, fullRefName, pending);
+            if (!actualOldOid.equals(ObjectId.zeroId())) {
+                throw new TrinoException(
+                        GIT_CONFLICT,
+                        "Tag '%s' already exists in repository '%s'".formatted(fullRefName, request.schemaName()));
+            }
+
+            List<Ref> effectiveRefs = buildEffectiveRefs(repository, pending);
+            String resolvedHex = GitRevisionResolver.resolveRevisionExpression(stagingRepository, effectiveRefs, request.targetRef())
+                    .orElseThrow(() -> new TrinoException(
+                            GIT_INVALID_REF,
+                            "Unknown target reference '%s' in repository '%s'".formatted(request.targetRef(), request.schemaName())));
+            ObjectId targetOid = ObjectId.fromString(resolvedHex);
+            validateRefTargetObject(stagingRepository, request.schemaName(), fullRefName, targetOid);
+
+            ObjectId newRefOid;
+            if (normalizedMessage.isPresent()) {
+                ObjectLoader targetLoader = stagingRepository.open(targetOid);
+                PersonIdent tagger = writeGuard.resolveAuthor(request.session(), Optional.empty(), Optional.empty(), now);
+                TagBuilder tagBuilder = new TagBuilder();
+                tagBuilder.setObjectId(targetOid, targetLoader.getType());
+                Optional<Signer> tagSigner = resolveTagSigner(request.signer());
+                String tagMessage = normalizedMessage.orElseThrow();
+                if (tagSigner.isPresent() && !tagMessage.isEmpty() && !tagMessage.endsWith("\n")) {
+                    tagMessage = tagMessage + "\n";
+                }
+                tagBuilder.setTag(fullRefName.substring(R_TAGS.length()));
+                tagBuilder.setTagger(tagger);
+                tagBuilder.setMessage(tagMessage);
+                signObjectIfPresent(stagingRepository, tagBuilder, tagger, tagSigner, signingService, "tag");
+                try (ObjectInserter inserter = stagingRepository.newObjectInserter()) {
+                    newRefOid = inserter.insert(tagBuilder);
+                    inserter.flush();
+                }
+            }
+            else {
+                newRefOid = targetOid;
+            }
+
+            return completeRefMutation(
+                    context,
+                    request.schemaName(),
+                    fullRefName,
+                    ObjectId.zeroId(),
+                    newRefOid,
+                    false,
+                    push,
+                    committer,
+                    "trino-git create tag",
+                    pending);
+        });
+    }
+
+    public WriteResult merge(MergeRequest request)
+    {
+        requireNonNull(request, "request is null");
+        writeGuard.validateRetryMode(request.retryMode());
+        String targetFullRef = GitWriteGuard.resolveBranchRef(request.targetBranch());
+        String targetShortName = targetFullRef.substring(R_HEADS.length());
+
+        RepositorySpec spec = repositoryManager.getRepositorySpec(request.schemaName());
+        writeGuard.requireWritable(spec);
+        writeGuard.checkBranchAccess(request.session(), spec, targetFullRef, false, false);
+
+        boolean push = resolveEffectivePush(request.push(), request.session(), spec);
+        Instant now = request.timestamp().orElseGet(Instant::now);
+        PersonIdent author = writeGuard.resolveAuthor(request.session(), Optional.empty(), Optional.empty(), now);
+        PersonIdent committer = writeGuard.resolveCommitter(request.session(), now);
+        String defaultMessage = "Merge '%s' into %s".formatted(request.sourceRef(), targetShortName);
+        String formattedMessage = writeGuard.formatCommitMessage(
+                request.message().isPresent() ? request.message() : Optional.of(defaultMessage),
+                request.session(),
+                defaultMessage);
+
+        boolean fetchBeforeWrite = spec.mode() == RepositoryMode.REMOTE_CLONE;
+        return repositoryManager.executeWrite(request.schemaName(), Optional.of(spec.registrationId()), fetchBeforeWrite, context -> {
+            Repository repository = context.repository();
+            Repository stagingRepository = context.stagingRepository();
+            rejectSymbolicRef(repository, targetFullRef);
+            writeGuard.requireWritableRepository(context.spec(), repository, targetFullRef, false, false);
+
+            Map<String, PendingRefState> pending = context.readPendingRefs();
+            ObjectId targetOldOid = readEffectiveRefObjectId(repository, targetFullRef, pending);
+            if (targetOldOid.equals(ObjectId.zeroId())) {
+                throw new TrinoException(
+                        GIT_INVALID_REF,
+                        "Target branch '%s' does not exist in repository '%s'".formatted(targetFullRef, request.schemaName()));
+            }
+
+            List<Ref> effectiveRefs = buildEffectiveRefs(repository, pending);
+            ObjectId sourceCommitId = resolveRequiredCommit(stagingRepository, effectiveRefs, request.sourceRef(), request.schemaName());
+
+            ObjectId newTipOid;
+            try (RevWalk revWalk = new RevWalk(stagingRepository)) {
+                RevCommit targetCommit = revWalk.parseCommit(targetOldOid);
+                RevCommit sourceCommit = revWalk.parseCommit(sourceCommitId);
+
+                if (revWalk.isMergedInto(sourceCommit, targetCommit)) {
+                    return WriteResult.builder(targetFullRef, targetOldOid, targetOldOid)
+                            .setPushed(false)
+                            .build();
+                }
+
+                boolean canFastForward = request.strategy() != MergeStrategyKind.OURS
+                        && revWalk.isMergedInto(targetCommit, sourceCommit);
+                if (canFastForward && request.fastForwardMode() != FastForwardMode.NO) {
+                    newTipOid = sourceCommitId;
+                }
+                else if (request.fastForwardMode() == FastForwardMode.ONLY) {
+                    String reason = request.strategy() == MergeStrategyKind.OURS
+                            ? "strategy 'ours' preserves the target tree and requires a merge commit"
+                            : "histories have diverged";
+                    throw new TrinoException(
+                            GIT_NON_FAST_FORWARD,
+                            "Cannot fast-forward branch '%s' to '%s' in repository '%s' because %s"
+                                    .formatted(targetShortName, request.sourceRef(), request.schemaName(), reason));
+                }
+                else {
+                    ObjectId resultTreeId = switch (request.strategy()) {
+                        case OURS -> targetCommit.getTree().getId();
+                        case THEIRS -> sourceCommit.getTree().getId();
+                        case RECURSIVE -> runThreeWayMerge(
+                                stagingRepository,
+                                MergeStrategy.RECURSIVE,
+                                Optional.empty(),
+                                targetCommit,
+                                sourceCommit,
+                                "merging '%s' into '%s'".formatted(request.sourceRef(), targetShortName));
+                        case RESOLVE -> runThreeWayMerge(
+                                stagingRepository,
+                                MergeStrategy.RESOLVE,
+                                Optional.empty(),
+                                targetCommit,
+                                sourceCommit,
+                                "merging '%s' into '%s'".formatted(request.sourceRef(), targetShortName));
+                    };
+                    newTipOid = insertCommitObject(
+                            stagingRepository,
+                            resultTreeId,
+                            List.of(targetCommit.getId(), sourceCommit.getId()),
+                            author,
+                            committer,
+                            formattedMessage,
+                            resolveCommitSigner(request.signer()),
+                            signingService);
+                }
+            }
+
+            return completeRefMutation(
+                    context,
+                    request.schemaName(),
+                    targetFullRef,
+                    targetOldOid,
+                    newTipOid,
+                    false,
+                    push,
+                    committer,
+                    "trino-git merge " + request.sourceRef(),
+                    pending);
+        });
+    }
+
+    public WriteResult cherryPick(CherryPickRequest request)
+    {
+        requireNonNull(request, "request is null");
+        writeGuard.validateRetryMode(request.retryMode());
+        String targetFullRef = GitWriteGuard.resolveBranchRef(request.targetBranch());
+        String targetShortName = targetFullRef.substring(R_HEADS.length());
+
+        RepositorySpec spec = repositoryManager.getRepositorySpec(request.schemaName());
+        writeGuard.requireWritable(spec);
+        writeGuard.checkBranchAccess(request.session(), spec, targetFullRef, false, false);
+
+        boolean push = resolveEffectivePush(request.push(), request.session(), spec);
+        boolean allowEmptyCommit = request.allowEmptyCommit().orElse(GitSessionProperties.isAllowEmptyCommit(request.session()));
+        Instant now = request.timestamp().orElseGet(Instant::now);
+        PersonIdent committer = writeGuard.resolveCommitter(request.session(), now);
+
+        boolean fetchBeforeWrite = spec.mode() == RepositoryMode.REMOTE_CLONE;
+        return repositoryManager.executeWrite(request.schemaName(), Optional.of(spec.registrationId()), fetchBeforeWrite, context -> {
+            Repository repository = context.repository();
+            Repository stagingRepository = context.stagingRepository();
+            rejectSymbolicRef(repository, targetFullRef);
+            writeGuard.requireWritableRepository(context.spec(), repository, targetFullRef, false, false);
+
+            Map<String, PendingRefState> pending = context.readPendingRefs();
+            ObjectId targetOldOid = readEffectiveRefObjectId(repository, targetFullRef, pending);
+            if (targetOldOid.equals(ObjectId.zeroId())) {
+                throw new TrinoException(
+                        GIT_INVALID_REF,
+                        "Target branch '%s' does not exist in repository '%s'".formatted(targetFullRef, request.schemaName()));
+            }
+
+            List<Ref> effectiveRefs = buildEffectiveRefs(repository, pending);
+            ObjectId sourceCommitId = resolveRequiredCommit(stagingRepository, effectiveRefs, request.commitId(), request.schemaName());
+
+            ObjectId newCommitId;
+            try (RevWalk revWalk = new RevWalk(stagingRepository)) {
+                RevCommit targetCommit = revWalk.parseCommit(targetOldOid);
+                RevCommit sourceCommit = revWalk.parseCommit(sourceCommitId);
+                if (sourceCommit.getParentCount() > 1) {
+                    throw new TrinoException(
+                            NOT_SUPPORTED,
+                            "Cherry-picking merge commit '%s' is not supported".formatted(sourceCommit.getName()));
+                }
+
+                ObjectId baseTreeId = sourceCommit.getParentCount() == 1
+                        ? revWalk.parseCommit(sourceCommit.getParent(0)).getTree().getId()
+                        : ensureEmptyTree(stagingRepository);
+                ObjectId resultTreeId = runThreeWayMerge(
+                        stagingRepository,
+                        MergeStrategy.RECURSIVE,
+                        Optional.of(baseTreeId),
+                        targetCommit,
+                        sourceCommit,
+                        "cherry-picking '%s' onto '%s'".formatted(sourceCommit.getName(), targetShortName));
+                if (!allowEmptyCommit && resultTreeId.equals(targetCommit.getTree().getId())) {
+                    throw new TrinoException(
+                            GIT_CONFLICT,
+                            "Cherry-pick of '%s' onto '%s' produced no changes (set session property allow_empty_commit=true to allow empty commits)"
+                                    .formatted(sourceCommit.getName(), targetShortName));
+                }
+
+                String baseCherryMessage = GitWriteGuard.stripQueryIdTrailers(sourceCommit.getFullMessage());
+                String formattedMessage = writeGuard.formatCommitMessage(
+                        baseCherryMessage.isBlank() ? Optional.empty() : Optional.of(baseCherryMessage),
+                        request.session(),
+                        "Cherry-pick " + sourceCommit.getName());
+                newCommitId = insertCommitObject(
+                        stagingRepository,
+                        resultTreeId,
+                        List.of(targetCommit.getId()),
+                        sourceCommit.getAuthorIdent(),
+                        committer,
+                        formattedMessage,
+                        resolveCommitSigner(request.signer()),
+                        signingService);
+            }
+
+            return completeRefMutation(
+                    context,
+                    request.schemaName(),
+                    targetFullRef,
+                    targetOldOid,
+                    newCommitId,
+                    false,
+                    push,
+                    committer,
+                    "trino-git cherry-pick " + sourceCommitId.getName(),
+                    pending);
+        });
+    }
+
+    public WriteResult revert(RevertRequest request)
+    {
+        requireNonNull(request, "request is null");
+        writeGuard.validateRetryMode(request.retryMode());
+        String targetFullRef = GitWriteGuard.resolveBranchRef(request.targetBranch());
+        String targetShortName = targetFullRef.substring(R_HEADS.length());
+
+        RepositorySpec spec = repositoryManager.getRepositorySpec(request.schemaName());
+        writeGuard.requireWritable(spec);
+        writeGuard.checkBranchAccess(request.session(), spec, targetFullRef, false, false);
+
+        boolean push = resolveEffectivePush(request.push(), request.session(), spec);
+        boolean allowEmptyCommit = request.allowEmptyCommit().orElse(GitSessionProperties.isAllowEmptyCommit(request.session()));
+        Instant now = request.timestamp().orElseGet(Instant::now);
+        PersonIdent author = writeGuard.resolveAuthor(request.session(), Optional.empty(), Optional.empty(), now);
+        PersonIdent committer = writeGuard.resolveCommitter(request.session(), now);
+
+        boolean fetchBeforeWrite = spec.mode() == RepositoryMode.REMOTE_CLONE;
+        return repositoryManager.executeWrite(request.schemaName(), Optional.of(spec.registrationId()), fetchBeforeWrite, context -> {
+            Repository repository = context.repository();
+            Repository stagingRepository = context.stagingRepository();
+            rejectSymbolicRef(repository, targetFullRef);
+            writeGuard.requireWritableRepository(context.spec(), repository, targetFullRef, false, false);
+
+            Map<String, PendingRefState> pending = context.readPendingRefs();
+            ObjectId targetOldOid = readEffectiveRefObjectId(repository, targetFullRef, pending);
+            if (targetOldOid.equals(ObjectId.zeroId())) {
+                throw new TrinoException(
+                        GIT_INVALID_REF,
+                        "Target branch '%s' does not exist in repository '%s'".formatted(targetFullRef, request.schemaName()));
+            }
+
+            List<Ref> effectiveRefs = buildEffectiveRefs(repository, pending);
+            ObjectId sourceCommitId = resolveRequiredCommit(stagingRepository, effectiveRefs, request.commitId(), request.schemaName());
+
+            ObjectId newCommitId;
+            try (RevWalk revWalk = new RevWalk(stagingRepository)) {
+                RevCommit targetCommit = revWalk.parseCommit(targetOldOid);
+                RevCommit sourceCommit = revWalk.parseCommit(sourceCommitId);
+                if (sourceCommit.getParentCount() > 1) {
+                    throw new TrinoException(
+                            NOT_SUPPORTED,
+                            "Reverting merge commit '%s' is not supported".formatted(sourceCommit.getName()));
+                }
+
+                ObjectId revertTargetTreeId = sourceCommit.getParentCount() == 1
+                        ? revWalk.parseCommit(sourceCommit.getParent(0)).getTree().getId()
+                        : ensureEmptyTree(stagingRepository);
+                ObjectId resultTreeId = runThreeWayMerge(
+                        stagingRepository,
+                        MergeStrategy.RECURSIVE,
+                        Optional.of(sourceCommit.getTree().getId()),
+                        targetCommit,
+                        revertTargetTreeId,
+                        "reverting '%s' on '%s'".formatted(sourceCommit.getName(), targetShortName));
+                if (!allowEmptyCommit && resultTreeId.equals(targetCommit.getTree().getId())) {
+                    throw new TrinoException(
+                            GIT_CONFLICT,
+                            "Revert of '%s' on '%s' produced no changes (set session property allow_empty_commit=true to allow empty commits)"
+                                    .formatted(sourceCommit.getName(), targetShortName));
+                }
+
+                String defaultMessage = "Revert \"%s\"\n\nThis reverts commit %s.\n"
+                        .formatted(sourceCommit.getShortMessage(), sourceCommit.getName());
+                String formattedMessage = writeGuard.formatCommitMessage(
+                        Optional.of(defaultMessage),
+                        request.session(),
+                        defaultMessage);
+                newCommitId = insertCommitObject(
+                        stagingRepository,
+                        resultTreeId,
+                        List.of(targetCommit.getId()),
+                        author,
+                        committer,
+                        formattedMessage,
+                        resolveCommitSigner(request.signer()),
+                        signingService);
+            }
+
+            return completeRefMutation(
+                    context,
+                    request.schemaName(),
+                    targetFullRef,
+                    targetOldOid,
+                    newCommitId,
+                    false,
+                    push,
+                    committer,
+                    "trino-git revert " + sourceCommitId.getName(),
+                    pending);
+        });
+    }
+
+    public GcResult gc(GcRequest request)
+    {
+        requireNonNull(request, "request is null");
+        RepositorySpec spec = repositoryManager.getRepositorySpec(request.schemaName());
+        writeGuard.requireWritable(spec);
+
+        return repositoryManager.executeWrite(request.schemaName(), Optional.of(spec.registrationId()), false, context -> {
+            Repository repository = context.repository();
+            writeGuard.requireWritableRepositoryWithoutRef(context.spec(), repository);
+            if (!(repository instanceof FileRepository fileRepository)) {
+                throw new TrinoException(NOT_SUPPORTED, "Garbage collection requires a file-backed repository");
+            }
+            if (context.spec().mode() != RepositoryMode.LOCAL_DIRECT
+                    && (!context.readPendingRefs().isEmpty() || context.hasStagingRefs())) {
+                throw new TrinoException(
+                        GIT_CONFLICT,
+                        "Cannot run gc while repository '%s' has unpushed pending writes or staging refs; push pending changes first"
+                                .formatted(request.schemaName()));
+            }
+            String physicalId = repositoryManager.resolvePhysicalRepositoryId(context.spec());
+            PinnedSnapshots.GcAction<GcResult> runGc = () -> {
+                try (GitTracing.TraceScope span = tracing.startSpan("git.gc", request.schemaName(), Map.of("git.mode", context.spec().mode().configValue()))) {
+                    span.setAttribute("git.prune_now", request.pruneNow());
+                    try {
+                        GcResult result = runRepositoryGc(fileRepository, request.pruneNow());
+                        span.setAttribute("git.packed_objects", result.packedObjects());
+                        span.setAttribute("git.pack_count", result.packCount());
+                        return result;
+                    }
+                    catch (Throwable t) {
+                        span.recordFailure(t);
+                        throw t;
+                    }
+                }
+            };
+            if (pinnedSnapshots.isPresent()) {
+                return pinnedSnapshots.orElseThrow().runExclusiveForGc(
+                        request.schemaName(),
+                        context.spec().repositoryKey(),
+                        physicalId,
+                        runGc);
+            }
+            return runGc.execute();
+        });
+    }
+
     private BranchHead captureBranchHeadInternal(
             String schemaName,
             ConnectorSession session,
@@ -891,12 +1521,12 @@ public final class GitWriter
         writeGuard.requireWritable(spec);
         Optional<String> explicitBranch = resolveRequestedBranch(branchOverride, session);
 
-        return repositoryManager.executeWrite(schemaName, true, context -> {
+        return repositoryManager.executeWrite(schemaName, Optional.of(spec.registrationId()), true, context -> {
             Repository repository = context.repository();
             String targetFullRef = resolveTargetBranchRef(repository, explicitBranch, schemaName);
             rejectSymbolicRef(repository, targetFullRef);
             writeGuard.requireWritableRepository(context.spec(), repository, targetFullRef);
-            writeGuard.checkProtectedBranch(context.spec(), targetFullRef, false, false);
+            writeGuard.checkBranchAccess(session, context.spec(), targetFullRef, false, false);
 
             Map<String, PendingRefState> pending = context.readPendingRefs();
             if (rejectPending && context.spec().mode() == RepositoryMode.REMOTE_CLONE && pending.containsKey(targetFullRef)) {
@@ -931,10 +1561,28 @@ public final class GitWriter
             Map<String, PendingRefState> pending)
             throws IOException
     {
+        return completeRefMutation(context, schemaName, fullRefName, actualOldOid, newOid, force, false, Optional.empty(), push, committer, refLogMessage, pending);
+    }
+
+    private WriteResult completeRefMutation(
+            WriteContext context,
+            String schemaName,
+            String fullRefName,
+            ObjectId actualOldOid,
+            ObjectId newOid,
+            boolean force,
+            boolean requireMergedIntoHead,
+            Optional<ValidatedHead> validatedHead,
+            boolean push,
+            PersonIdent committer,
+            String refLogMessage,
+            Map<String, PendingRefState> pending)
+            throws IOException
+    {
         List<WriteResult> results = completeRefBatchMutations(
                 context,
                 schemaName,
-                List.of(new PlannedRefMutation(fullRefName, actualOldOid, newOid, force, refLogMessage)),
+                List.of(new PlannedRefMutation(fullRefName, actualOldOid, newOid, force, requireMergedIntoHead, validatedHead, refLogMessage)),
                 push,
                 committer,
                 pending);
@@ -1023,7 +1671,9 @@ public final class GitWriter
                                     mutation.refLogMessage());
                             backups.add(new StagedRefBackup(fullRefName, stagedRef, mutation.newOid(), previousStagedOid));
                         }
-                        updatedPending.put(fullRefName, new PendingRefState(expectedRemote, mutation.newOid(), false));
+                        updatedPending.put(
+                                fullRefName,
+                                new PendingRefState(expectedRemote, mutation.newOid(), false, mutation.requireMergedIntoHead()));
                     }
                 }
                 if (!backups.isEmpty()) {
@@ -1087,7 +1737,7 @@ public final class GitWriter
                 else {
                     backupsByRef.put(fullRefName, new StagedRefBackup(fullRefName, stagedRef, previousStagedOid, previousStagedOid));
                 }
-                pending.put(fullRefName, new PendingRefState(expectedRemote, mutation.newOid(), false));
+                pending.put(fullRefName, new PendingRefState(expectedRemote, mutation.newOid(), false, mutation.requireMergedIntoHead()));
                 plannedPushes.add(new PlannedPush(
                         fullRefName,
                         mutation.isDelete() ? null : stagedRef,
@@ -1095,7 +1745,8 @@ public final class GitWriter
                         mutation.newOid(),
                         mutation.force(),
                         false,
-                        false));
+                        false,
+                        mutation.validatedHead()));
             }
             context.writePendingRefs(pending);
         }
@@ -1376,7 +2027,8 @@ public final class GitWriter
             PersonIdent author,
             PersonIdent committer,
             String message,
-            Optional<Signer> signer)
+            Optional<Signer> signer,
+            GitSigningService signingService)
             throws IOException
     {
         DirCache dirCache = DirCache.newInCore();
@@ -1480,26 +2132,245 @@ public final class GitWriter
             commitBuilder.setCommitter(committer);
             commitBuilder.setEncoding(UTF_8);
             commitBuilder.setMessage(message);
-
-            if (signer.isPresent()) {
-                try {
-                    signer.orElseThrow().signObject(
-                            repository,
-                            new GpgConfig(repository.getConfig()),
-                            commitBuilder,
-                            committer,
-                            null,
-                            null);
-                }
-                catch (CanceledException | UnsupportedSigningFormatException | IOException | RuntimeException e) {
-                    log.warn(e, "Failed to sign commit");
-                    throw new TrinoException(GIT_OPEN_ERROR, "Failed to sign commit (%s)".formatted(e.getClass().getSimpleName()));
-                }
-            }
+            signObjectIfPresent(repository, commitBuilder, committer, signer, signingService, "commit");
 
             ObjectId commitId = inserter.insert(commitBuilder);
             inserter.flush();
             return commitId;
+        }
+    }
+
+    private static List<Ref> buildEffectiveRefs(Repository publishedRepository, Map<String, PendingRefState> pending)
+            throws IOException
+    {
+        Map<String, Ref> byName = new LinkedHashMap<>();
+        Ref rawHead = null;
+        for (Ref ref : publishedRepository.getRefDatabase().getRefs()) {
+            if (!GitWriteGuard.isPublishedRefName(ref.getName())) {
+                continue;
+            }
+            if (HEAD.equals(ref.getName())) {
+                rawHead = ref;
+                continue;
+            }
+            byName.put(ref.getName(), ref);
+        }
+        if (rawHead == null) {
+            // JGit getRefs() omits unresolved symbolic HEAD (for example an unborn initial branch); inspect HEAD directly
+            rawHead = publishedRepository.exactRef(HEAD);
+        }
+        for (Map.Entry<String, PendingRefState> entry : pending.entrySet()) {
+            String refName = entry.getKey();
+            ObjectId pendingOid = entry.getValue().pendingLocalOid();
+            if (pendingOid.equals(ObjectId.zeroId())) {
+                byName.remove(refName);
+            }
+            else {
+                byName.put(refName, new ObjectIdRef.PeeledNonTag(Ref.Storage.LOOSE, refName, pendingOid));
+            }
+        }
+        List<Ref> result = new ArrayList<>(byName.size() + 1);
+        if (rawHead != null) {
+            if (rawHead.isSymbolic()) {
+                String targetName = rawHead.getLeaf().getName();
+                Ref updatedTarget = byName.get(targetName);
+                if (updatedTarget != null) {
+                    result.add(new SymbolicRef(HEAD, updatedTarget));
+                }
+                else {
+                    result.add(new SymbolicRef(HEAD, new ObjectIdRef.Unpeeled(Ref.Storage.NEW, targetName, null)));
+                }
+            }
+            else {
+                result.add(rawHead);
+            }
+        }
+        result.addAll(byName.values());
+        return result;
+    }
+
+    private static ObjectId resolveRequiredCommit(Repository repository, List<Ref> effectiveRefs, String refExpression, String schemaName)
+            throws IOException
+    {
+        try {
+            return ObjectId.fromString(GitRevisionResolver.resolveCommitExpression(repository, effectiveRefs, refExpression));
+        }
+        catch (TrinoException e) {
+            throw new TrinoException(
+                    GIT_INVALID_REF,
+                    "Failed to resolve commit reference '%s' in repository '%s': %s".formatted(refExpression, schemaName, e.getMessage()),
+                    e);
+        }
+    }
+
+    private static ObjectId ensureEmptyTree(Repository repository)
+            throws IOException
+    {
+        try (ObjectInserter inserter = repository.newObjectInserter()) {
+            ObjectId emptyTreeId = inserter.insert(OBJ_TREE, new byte[0]);
+            inserter.flush();
+            return emptyTreeId;
+        }
+    }
+
+    private static ObjectId runThreeWayMerge(
+            Repository repository,
+            MergeStrategy strategy,
+            Optional<ObjectId> explicitBaseTreeId,
+            ObjectId oursId,
+            ObjectId theirsId,
+            String operationDescription)
+            throws IOException
+    {
+        ThreeWayMerger merger = (ThreeWayMerger) strategy.newMerger(repository, true);
+        if (explicitBaseTreeId.isPresent()) {
+            merger.setBase(explicitBaseTreeId.orElseThrow());
+        }
+        boolean merged;
+        try {
+            merged = merger.merge(oursId, theirsId);
+        }
+        catch (NoMergeBaseException e) {
+            throw new TrinoException(
+                    GIT_MERGE_CONFLICT,
+                    "Merge conflict while %s (unable to compute merge base: %s)".formatted(operationDescription, e.getReason()),
+                    e);
+        }
+        if (merged) {
+            return merger.getResultTreeId();
+        }
+        Set<String> conflictPaths = new TreeSet<>();
+        if (merger instanceof ResolveMerger resolveMerger) {
+            if (resolveMerger.getUnmergedPaths() != null) {
+                conflictPaths.addAll(resolveMerger.getUnmergedPaths());
+            }
+            if (resolveMerger.getFailingPaths() != null) {
+                conflictPaths.addAll(resolveMerger.getFailingPaths().keySet());
+            }
+        }
+        String pathsMessage = conflictPaths.isEmpty()
+                ? "conflicting tree changes"
+                : "conflicting paths: " + String.join(", ", conflictPaths);
+        throw new TrinoException(
+                GIT_MERGE_CONFLICT,
+                "Merge conflict while %s (%s)".formatted(operationDescription, pathsMessage));
+    }
+
+    private static ObjectId insertCommitObject(
+            Repository repository,
+            ObjectId treeId,
+            List<ObjectId> parents,
+            PersonIdent author,
+            PersonIdent committer,
+            String message,
+            Optional<Signer> signer,
+            GitSigningService signingService)
+            throws IOException
+    {
+        try (ObjectInserter inserter = repository.newObjectInserter()) {
+            CommitBuilder commitBuilder = new CommitBuilder();
+            commitBuilder.setTreeId(treeId);
+            if (!parents.isEmpty()) {
+                commitBuilder.setParentIds(parents);
+            }
+            commitBuilder.setAuthor(author);
+            commitBuilder.setCommitter(committer);
+            commitBuilder.setEncoding(UTF_8);
+            commitBuilder.setMessage(message);
+            signObjectIfPresent(repository, commitBuilder, committer, signer, signingService, "commit");
+            ObjectId commitId = inserter.insert(commitBuilder);
+            inserter.flush();
+            return commitId;
+        }
+    }
+
+    private Optional<Signer> resolveCommitSigner(Optional<Signer> explicit)
+    {
+        return explicit.isPresent() ? explicit : signingService.getCommitSigner();
+    }
+
+    private Optional<Signer> resolveTagSigner(Optional<Signer> explicit)
+    {
+        return explicit.isPresent() ? explicit : signingService.getTagSigner();
+    }
+
+    private static void signObjectIfPresent(
+            Repository repository,
+            ObjectBuilder builder,
+            PersonIdent identity,
+            Optional<Signer> signer,
+            GitSigningService signingService,
+            String objectKind)
+    {
+        if (signer.isEmpty()) {
+            return;
+        }
+        try {
+            signer.orElseThrow().signObject(
+                    repository,
+                    signingService.createSigningGpgConfig(repository),
+                    builder,
+                    identity,
+                    null,
+                    signingService.createSigningCredentialsProvider());
+        }
+        catch (CanceledException | UnsupportedSigningFormatException | IOException | RuntimeException e) {
+            log.warn(e, "Failed to sign %s", objectKind);
+            throw new TrinoException(GIT_OPEN_ERROR, "Failed to sign %s (%s)".formatted(objectKind, e.getClass().getSimpleName()));
+        }
+    }
+
+    private static GcResult runRepositoryGc(FileRepository fileRepository, boolean pruneNow)
+            throws IOException
+    {
+        FileBasedConfig repoConfig = fileRepository.getConfig();
+        String previousWriteCommitGraph = repoConfig.getString("gc", null, "writeCommitGraph");
+        String previousWriteChangedPaths = repoConfig.getString("gc", null, "writeChangedPaths");
+        String previousCoreCommitGraph = repoConfig.getString("core", null, "commitGraph");
+        // enable commit-graph and changed-path bloom filters in memory without mutating on-disk config
+        repoConfig.setBoolean("gc", null, "writeCommitGraph", true);
+        repoConfig.setBoolean("gc", null, "writeChangedPaths", true);
+        repoConfig.setBoolean("core", null, "commitGraph", true);
+        try {
+            GC gc = new GC(fileRepository);
+            gc.setAuto(false);
+            PackConfig packConfig = new PackConfig(fileRepository);
+            packConfig.setBuildBitmaps(true);
+            gc.setPackConfig(packConfig);
+            if (pruneNow) {
+                gc.setExpireAgeMillis(0L);
+                gc.setPackExpireAgeMillis(0L);
+            }
+            try {
+                Collection<?> packs = gc.gc().join();
+                GC.RepoStatistics stats = gc.getStatistics();
+                return new GcResult(
+                        stats.numberOfPackedObjects,
+                        stats.numberOfLooseObjects,
+                        packs.size());
+            }
+            catch (CompletionException e) {
+                Throwable cause = e.getCause() != null ? e.getCause() : e;
+                throw new TrinoException(GIT_OPEN_ERROR, "Garbage collection failed (%s)".formatted(cause.getClass().getSimpleName()), cause);
+            }
+            catch (ParseException | GitAPIException e) {
+                throw new TrinoException(GIT_OPEN_ERROR, "Garbage collection failed (%s)".formatted(e.getClass().getSimpleName()), e);
+            }
+        }
+        finally {
+            restoreConfigValue(repoConfig, "gc", "writeCommitGraph", previousWriteCommitGraph);
+            restoreConfigValue(repoConfig, "gc", "writeChangedPaths", previousWriteChangedPaths);
+            restoreConfigValue(repoConfig, "core", "commitGraph", previousCoreCommitGraph);
+        }
+    }
+
+    private static void restoreConfigValue(FileBasedConfig config, String section, String key, String previousValue)
+    {
+        if (previousValue == null) {
+            config.unset(section, null, key);
+        }
+        else {
+            config.setString(section, null, key, previousValue);
         }
     }
 
@@ -1718,159 +2589,247 @@ public final class GitWriter
         }
     }
 
-    private static PushBatchOutcome executeAtomicPush(WriteContext context, List<PlannedPush> plannedPushes)
+    private PushBatchOutcome executeAtomicPush(WriteContext context, List<PlannedPush> plannedPushes)
     {
         Repository stagingRepository = context.stagingRepository();
-        try (Transport transport = context.openPushTransport();
-                PushConnection connection = transport.openPush()) {
-            if (!(connection instanceof BasePackPushConnection)) {
-                throw new TrinoException(
-                        NOT_SUPPORTED,
-                        "Remote transport does not support Git pack-protocol atomic compare-and-swap pushes");
-            }
-
-            Map<String, Ref> advertised = connection.getRefsMap();
-            Map<String, RemoteRefUpdate> toSend = new LinkedHashMap<>();
-            Map<String, PlannedPush> byRef = new LinkedHashMap<>();
-            List<PlannedPush> alreadySatisfied = new ArrayList<>();
-            boolean hasDelete = false;
-            boolean hasNonDelete = false;
-
-            // validate every target, lease, and fast-forward requirement against advertised remote refs before sending any command
-            for (PlannedPush planned : plannedPushes) {
-                Ref remoteRef = advertised.get(planned.fullRefName());
-                if (remoteRef != null && remoteRef.isSymbolic()) {
-                    return new PushBatchOutcome(
-                            List.of(),
-                            new TrinoException(
-                                    GIT_CONFLICT,
-                                    "Cannot mutate symbolic remote ref '%s'".formatted(planned.fullRefName())));
+        try (GitTracing.TraceScope span = tracing.startSpan("git.push", context.spec().schemaName(), Map.of("git.mode", context.spec().mode().configValue()))) {
+            try (Transport transport = context.openPushTransport();
+                    PushConnection connection = transport.openPush()) {
+                span.setAttribute("git.ref_count", plannedPushes.size());
+                if (!(connection instanceof BasePackPushConnection)) {
+                    throw new TrinoException(
+                            NOT_SUPPORTED,
+                            "Remote transport does not support Git pack-protocol atomic compare-and-swap pushes");
                 }
-                ObjectId actualRemoteOid = (remoteRef == null || remoteRef.getObjectId() == null)
-                        ? ObjectId.zeroId()
-                        : remoteRef.getObjectId();
-                if (planned.remoteAccepted()) {
+
+                Map<String, Ref> advertised = connection.getRefsMap();
+                Map<String, RemoteRefUpdate> toSend = new LinkedHashMap<>();
+                Map<String, PlannedPush> byRef = new LinkedHashMap<>();
+                List<PlannedPush> alreadySatisfied = new ArrayList<>();
+                boolean hasDelete = false;
+                boolean hasNonDelete = false;
+
+                // validate every target, lease, and fast-forward requirement against advertised remote refs before sending any command
+                for (PlannedPush planned : plannedPushes) {
+                    Ref remoteRef = advertised.get(planned.fullRefName());
+                    if (remoteRef != null && remoteRef.isSymbolic()) {
+                        TrinoException error = new TrinoException(
+                                GIT_CONFLICT,
+                                "Cannot mutate symbolic remote ref '%s'".formatted(planned.fullRefName()));
+                        span.recordFailure(error);
+                        return new PushBatchOutcome(List.of(), error);
+                    }
+                    ObjectId actualRemoteOid = (remoteRef == null || remoteRef.getObjectId() == null)
+                            ? ObjectId.zeroId()
+                            : remoteRef.getObjectId();
+                    if (planned.remoteAccepted()) {
+                        if (actualRemoteOid.equals(planned.newOid())) {
+                            alreadySatisfied.add(planned);
+                            continue;
+                        }
+                        TrinoException error = new TrinoException(
+                                GIT_NON_FAST_FORWARD,
+                                "Remote ref '%s' diverged after prior accepted push (expected %s, actual %s)".formatted(
+                                        planned.fullRefName(),
+                                        planned.newOid().getName(),
+                                        actualRemoteOid.getName()));
+                        span.recordFailure(error);
+                        return new PushBatchOutcome(List.of(), error);
+                    }
+                    if (planned.allowRecoveryMatch() && !planned.isDelete() && actualRemoteOid.equals(planned.newOid())) {
+                        // pending-push recovery: remote already has this exact target object (for example after an interrupted prior push cleanup)
+                        alreadySatisfied.add(planned);
+                        continue;
+                    }
+                    if (!actualRemoteOid.equals(planned.expectedRemoteOid())) {
+                        TrinoException error = new TrinoException(
+                                GIT_NON_FAST_FORWARD,
+                                "Remote ref '%s' changed (expected %s, actual %s)".formatted(
+                                        planned.fullRefName(),
+                                        planned.expectedRemoteOid().getName(),
+                                        actualRemoteOid.getName()));
+                        span.recordFailure(error);
+                        return new PushBatchOutcome(List.of(), error);
+                    }
                     if (actualRemoteOid.equals(planned.newOid())) {
                         alreadySatisfied.add(planned);
                         continue;
                     }
-                    return new PushBatchOutcome(
-                            List.of(),
-                            new TrinoException(
-                                    GIT_NON_FAST_FORWARD,
-                                    "Remote ref '%s' diverged after prior accepted push (expected %s, actual %s)".formatted(
-                                            planned.fullRefName(),
-                                            planned.newOid().getName(),
-                                            actualRemoteOid.getName())));
-                }
-                if (planned.allowRecoveryMatch() && !planned.isDelete() && actualRemoteOid.equals(planned.newOid())) {
-                    // pending-push recovery: remote already has this exact target object (for example after an interrupted prior push cleanup)
-                    alreadySatisfied.add(planned);
-                    continue;
-                }
-                if (!actualRemoteOid.equals(planned.expectedRemoteOid())) {
-                    return new PushBatchOutcome(
-                            List.of(),
-                            new TrinoException(
-                                    GIT_NON_FAST_FORWARD,
-                                    "Remote ref '%s' changed (expected %s, actual %s)".formatted(
-                                            planned.fullRefName(),
-                                            planned.expectedRemoteOid().getName(),
-                                            actualRemoteOid.getName())));
-                }
-                if (actualRemoteOid.equals(planned.newOid())) {
-                    alreadySatisfied.add(planned);
-                    continue;
-                }
-                if (!planned.isDelete() && !planned.force() && !actualRemoteOid.equals(ObjectId.zeroId())) {
-                    if (!isFastForwardLocally(stagingRepository, actualRemoteOid, planned.newOid())) {
-                        return new PushBatchOutcome(
-                                List.of(),
-                                new TrinoException(
+                    if (planned.validatedHead().isPresent()) {
+                        ValidatedHead expectedHead = planned.validatedHead().orElseThrow();
+                        Ref advertisedHead = advertised.get(HEAD);
+                        if (advertisedHead != null) {
+                            if (!expectedHead.commitId().equals(advertisedHead.getObjectId())) {
+                                TrinoException error = new TrinoException(
                                         GIT_NON_FAST_FORWARD,
-                                        "Remote push for ref '%s' is not a fast-forward".formatted(planned.fullRefName())));
+                                        "Remote HEAD changed before deleting '%s'; retry deletion".formatted(planned.fullRefName()));
+                                span.recordFailure(error);
+                                return new PushBatchOutcome(List.of(), error);
+                            }
+                            if (advertisedHead.isSymbolic()) {
+                                String advertisedTarget = advertisedHead.getTarget().getName();
+                                if (expectedHead.refName().isEmpty() || !expectedHead.refName().orElseThrow().equals(advertisedTarget)) {
+                                    TrinoException error = new TrinoException(
+                                            GIT_NON_FAST_FORWARD,
+                                            "Remote HEAD target changed to '%s' before deleting '%s'; retry deletion".formatted(
+                                                    advertisedTarget,
+                                                    planned.fullRefName()));
+                                    span.recordFailure(error);
+                                    return new PushBatchOutcome(List.of(), error);
+                                }
+                            }
+                        }
+                        if (expectedHead.refName().isPresent()) {
+                            Ref advertisedHeadTarget = advertised.get(expectedHead.refName().orElseThrow());
+                            if (advertisedHeadTarget == null || !expectedHead.commitId().equals(advertisedHeadTarget.getObjectId())) {
+                                TrinoException error = new TrinoException(
+                                        GIT_NON_FAST_FORWARD,
+                                        "Remote HEAD branch '%s' changed before deleting '%s'; retry deletion".formatted(
+                                                expectedHead.refName().orElseThrow(),
+                                                planned.fullRefName()));
+                                span.recordFailure(error);
+                                return new PushBatchOutcome(List.of(), error);
+                            }
+                        }
+                        else if (advertisedHead == null) {
+                            // fail closed when detached HEAD cannot be verified from the push transport advertisement
+                            TrinoException error = new TrinoException(
+                                    GIT_NON_FAST_FORWARD,
+                                    "Remote push transport did not advertise detached HEAD to verify non-forced deletion of '%s'; retry with force=true"
+                                            .formatted(planned.fullRefName()));
+                            span.recordFailure(error);
+                            return new PushBatchOutcome(List.of(), error);
+                        }
+                    }
+                    if (!planned.isDelete() && !planned.force() && !actualRemoteOid.equals(ObjectId.zeroId())) {
+                        if (!isFastForwardLocally(stagingRepository, actualRemoteOid, planned.newOid())) {
+                            TrinoException error = new TrinoException(
+                                    GIT_NON_FAST_FORWARD,
+                                    "Remote push for ref '%s' is not a fast-forward".formatted(planned.fullRefName()));
+                            span.recordFailure(error);
+                            return new PushBatchOutcome(List.of(), error);
+                        }
+                    }
+                    if (planned.isDelete()) {
+                        hasDelete = true;
+                    }
+                    else {
+                        hasNonDelete = true;
+                    }
+                    RemoteRefUpdate update = new RemoteRefUpdate(
+                            stagingRepository,
+                            planned.srcRefName(),
+                            planned.newOid(),
+                            planned.fullRefName(),
+                            planned.force(),
+                            null,
+                            planned.expectedRemoteOid());
+                    toSend.put(planned.fullRefName(), update);
+                    byRef.put(planned.fullRefName(), planned);
+                }
+
+                if (hasDelete && hasNonDelete) {
+                    TrinoException error = new TrinoException(
+                            NOT_SUPPORTED,
+                            "Atomic push batches cannot mix ref deletions with ref creates or updates; push deletions separately");
+                    span.recordFailure(error);
+                    return new PushBatchOutcome(List.of(), error);
+                }
+                if (toSend.isEmpty()) {
+                    return new PushBatchOutcome(ImmutableList.copyOf(alreadySatisfied), null);
+                }
+
+                connection.push(NullProgressMonitor.INSTANCE, toSend);
+
+                List<PlannedPush> succeeded = new ArrayList<>(alreadySatisfied);
+                RemoteRefUpdate nonFastForwardFailure = null;
+                RemoteRefUpdate otherFailure = null;
+                for (Map.Entry<String, RemoteRefUpdate> entry : toSend.entrySet()) {
+                    RemoteRefUpdate update = entry.getValue();
+                    RemoteRefUpdate.Status status = update.getStatus();
+                    if (status == RemoteRefUpdate.Status.OK || status == RemoteRefUpdate.Status.UP_TO_DATE) {
+                        succeeded.add(byRef.get(entry.getKey()));
+                    }
+                    else if (status == RemoteRefUpdate.Status.REJECTED_NONFASTFORWARD || status == RemoteRefUpdate.Status.REJECTED_REMOTE_CHANGED) {
+                        if (nonFastForwardFailure == null) {
+                            nonFastForwardFailure = update;
+                        }
+                    }
+                    else if (otherFailure == null) {
+                        otherFailure = update;
                     }
                 }
-                if (planned.isDelete()) {
-                    hasDelete = true;
-                }
-                else {
-                    hasNonDelete = true;
-                }
-                RemoteRefUpdate update = new RemoteRefUpdate(
-                        stagingRepository,
-                        planned.srcRefName(),
-                        planned.newOid(),
-                        planned.fullRefName(),
-                        planned.force(),
-                        null,
-                        planned.expectedRemoteOid());
-                toSend.put(planned.fullRefName(), update);
-                byRef.put(planned.fullRefName(), planned);
-            }
 
-            if (hasDelete && hasNonDelete) {
-                return new PushBatchOutcome(
-                        List.of(),
-                        new TrinoException(
-                                NOT_SUPPORTED,
-                                "Atomic push batches cannot mix ref deletions with ref creates or updates; push deletions separately"));
-            }
-            if (toSend.isEmpty()) {
-                return new PushBatchOutcome(ImmutableList.copyOf(alreadySatisfied), null);
-            }
-
-            connection.push(NullProgressMonitor.INSTANCE, toSend);
-
-            List<PlannedPush> succeeded = new ArrayList<>(alreadySatisfied);
-            RemoteRefUpdate nonFastForwardFailure = null;
-            RemoteRefUpdate otherFailure = null;
-            for (Map.Entry<String, RemoteRefUpdate> entry : toSend.entrySet()) {
-                RemoteRefUpdate update = entry.getValue();
-                RemoteRefUpdate.Status status = update.getStatus();
-                if (status == RemoteRefUpdate.Status.OK || status == RemoteRefUpdate.Status.UP_TO_DATE) {
-                    succeeded.add(byRef.get(entry.getKey()));
+                if (nonFastForwardFailure != null) {
+                    TrinoException error = new TrinoException(
+                            GIT_NON_FAST_FORWARD,
+                            "Remote rejected push for ref '%s': %s".formatted(
+                                    nonFastForwardFailure.getRemoteName(),
+                                    nonFastForwardFailure.getStatus()));
+                    span.recordFailure(error);
+                    return new PushBatchOutcome(ImmutableList.copyOf(succeeded), error);
                 }
-                else if (status == RemoteRefUpdate.Status.REJECTED_NONFASTFORWARD || status == RemoteRefUpdate.Status.REJECTED_REMOTE_CHANGED) {
-                    if (nonFastForwardFailure == null) {
-                        nonFastForwardFailure = update;
-                    }
+                if (otherFailure != null) {
+                    TrinoException error = new TrinoException(
+                            GIT_PUSH_ERROR,
+                            "Remote rejected push for ref '%s': %s".formatted(
+                                    otherFailure.getRemoteName(),
+                                    otherFailure.getStatus()));
+                    span.recordFailure(error);
+                    return new PushBatchOutcome(ImmutableList.copyOf(succeeded), error);
                 }
-                else if (otherFailure == null) {
-                    otherFailure = update;
-                }
+                return new PushBatchOutcome(ImmutableList.copyOf(succeeded), null);
             }
+            catch (TrinoException e) {
+                span.recordFailure(e);
+                throw e;
+            }
+            catch (NotSupportedException e) {
+                log.warn(e, "Remote transport does not support atomic pack push");
+                TrinoException error = new TrinoException(NOT_SUPPORTED, "Remote transport does not support Git pack-protocol atomic pushes");
+                span.recordFailure(error);
+                throw error;
+            }
+            catch (Exception e) {
+                TrinoException error = context.translatePushError(e);
+                span.recordFailure(error);
+                throw error;
+            }
+        }
+    }
 
-            if (nonFastForwardFailure != null) {
-                return new PushBatchOutcome(
-                        ImmutableList.copyOf(succeeded),
-                        new TrinoException(
-                                GIT_NON_FAST_FORWARD,
-                                "Remote rejected push for ref '%s': %s".formatted(
-                                        nonFastForwardFailure.getRemoteName(),
-                                        nonFastForwardFailure.getStatus())));
+    private static ValidatedHead verifyBranchMergedIntoHead(
+            Repository publishedRepository,
+            Repository objectRepository,
+            Map<String, PendingRefState> pending,
+            String fullRefName,
+            ObjectId branchOid,
+            String schemaName)
+            throws IOException
+    {
+        List<Ref> effectiveRefs = buildEffectiveRefs(publishedRepository, pending);
+        Ref headRef = effectiveRefs.stream()
+                .filter(ref -> HEAD.equals(ref.getName()))
+                .findFirst()
+                .orElse(null);
+        Optional<String> headTargetRef = Optional.empty();
+        if (headRef != null && headRef.isSymbolic()) {
+            String leafName = headRef.getLeaf().getName();
+            headTargetRef = Optional.of(leafName);
+            if (fullRefName.equals(leafName)) {
+                throw new TrinoException(
+                        GIT_NON_FAST_FORWARD,
+                        "Cannot delete default branch '%s' without force=true".formatted(fullRefName));
             }
-            if (otherFailure != null) {
-                return new PushBatchOutcome(
-                        ImmutableList.copyOf(succeeded),
-                        new TrinoException(
-                                GIT_PUSH_ERROR,
-                                "Remote rejected push for ref '%s': %s".formatted(
-                                        otherFailure.getRemoteName(),
-                                        otherFailure.getStatus())));
-            }
-            return new PushBatchOutcome(ImmutableList.copyOf(succeeded), null);
         }
-        catch (TrinoException e) {
-            throw e;
+        ObjectId headCommitId = headRef == null ? null : headRef.getObjectId();
+        if (headCommitId == null || !isFastForwardLocally(objectRepository, branchOid, headCommitId)) {
+            throw new TrinoException(
+                    GIT_NON_FAST_FORWARD,
+                    "Branch '%s' is not fully merged into HEAD in repository '%s'; pass force=true to delete it"
+                            .formatted(fullRefName, schemaName));
         }
-        catch (NotSupportedException e) {
-            log.warn(e, "Remote transport does not support atomic pack push");
-            throw new TrinoException(NOT_SUPPORTED, "Remote transport does not support Git pack-protocol atomic pushes");
-        }
-        catch (Exception e) {
-            throw context.translatePushError(e);
-        }
+        return new ValidatedHead(headTargetRef, headCommitId);
     }
 
     private static boolean isFastForwardLocally(Repository repository, ObjectId oldOid, ObjectId newOid)
@@ -1922,13 +2881,34 @@ public final class GitWriter
         }
     }
 
+    public interface PendingRefAuthorizer
+    {
+        void checkEmptyPush(String schemaName, Optional<String> targetRef);
+
+        void checkRef(String schemaName, String fullRefName, ObjectId expectedRemoteOid, boolean isDelete);
+    }
+
+    private record ValidatedHead(Optional<String> refName, ObjectId commitId) {}
+
     private record PlannedRefMutation(
             String fullRefName,
             ObjectId actualOldOid,
             ObjectId newOid,
             boolean force,
+            boolean requireMergedIntoHead,
+            Optional<ValidatedHead> validatedHead,
             String refLogMessage)
     {
+        private PlannedRefMutation(
+                String fullRefName,
+                ObjectId actualOldOid,
+                ObjectId newOid,
+                boolean force,
+                String refLogMessage)
+        {
+            this(fullRefName, actualOldOid, newOid, force, false, Optional.empty(), refLogMessage);
+        }
+
         boolean isDelete()
         {
             return newOid.equals(ObjectId.zeroId());
@@ -1953,7 +2933,8 @@ public final class GitWriter
             ObjectId newOid,
             boolean force,
             boolean remoteAccepted,
-            boolean allowRecoveryMatch)
+            boolean allowRecoveryMatch,
+            Optional<ValidatedHead> validatedHead)
     {
         boolean isDelete()
         {
@@ -2105,6 +3086,7 @@ public final class GitWriter
         private final RetryMode retryMode;
         private final Optional<Signer> signer;
         private final Optional<Instant> timestamp;
+        private final Optional<String> expectedRegistrationId;
 
         private CommitRequest(Builder builder)
         {
@@ -2123,6 +3105,7 @@ public final class GitWriter
             this.retryMode = builder.retryMode;
             this.signer = builder.signer;
             this.timestamp = builder.timestamp;
+            this.expectedRegistrationId = builder.expectedRegistrationId;
         }
 
         public static Builder builder(String schemaName, ConnectorSession session)
@@ -2205,6 +3188,11 @@ public final class GitWriter
             return timestamp;
         }
 
+        public Optional<String> expectedRegistrationId()
+        {
+            return expectedRegistrationId;
+        }
+
         public static final class Builder
         {
             private final String schemaName;
@@ -2222,6 +3210,7 @@ public final class GitWriter
             private RetryMode retryMode = RetryMode.NO_RETRIES;
             private Optional<Signer> signer = Optional.empty();
             private Optional<Instant> timestamp = Optional.empty();
+            private Optional<String> expectedRegistrationId = Optional.empty();
 
             private Builder(String schemaName, ConnectorSession session)
             {
@@ -2312,6 +3301,12 @@ public final class GitWriter
             public Builder setTimestamp(Instant timestamp)
             {
                 this.timestamp = Optional.ofNullable(timestamp);
+                return this;
+            }
+
+            public Builder setExpectedRegistrationId(String expectedRegistrationId)
+            {
+                this.expectedRegistrationId = Optional.ofNullable(expectedRegistrationId);
                 return this;
             }
 
@@ -2612,6 +3607,7 @@ public final class GitWriter
         private final List<RefBatchEntry> entries;
         private final Optional<Boolean> push;
         private final RetryMode retryMode;
+        private final Optional<String> expectedRegistrationId;
 
         private RefBatchRequest(Builder builder)
         {
@@ -2620,6 +3616,7 @@ public final class GitWriter
             this.entries = ImmutableList.copyOf(builder.entries);
             this.push = builder.push;
             this.retryMode = builder.retryMode;
+            this.expectedRegistrationId = builder.expectedRegistrationId;
         }
 
         public static Builder builder(String schemaName, ConnectorSession session)
@@ -2652,6 +3649,11 @@ public final class GitWriter
             return retryMode;
         }
 
+        public Optional<String> expectedRegistrationId()
+        {
+            return expectedRegistrationId;
+        }
+
         public static final class Builder
         {
             private final String schemaName;
@@ -2659,6 +3661,7 @@ public final class GitWriter
             private List<RefBatchEntry> entries = List.of();
             private Optional<Boolean> push = Optional.empty();
             private RetryMode retryMode = RetryMode.NO_RETRIES;
+            private Optional<String> expectedRegistrationId = Optional.empty();
 
             private Builder(String schemaName, ConnectorSession session)
             {
@@ -2681,6 +3684,12 @@ public final class GitWriter
             public Builder setRetryMode(RetryMode retryMode)
             {
                 this.retryMode = requireNonNull(retryMode, "retryMode is null");
+                return this;
+            }
+
+            public Builder setExpectedRegistrationId(String expectedRegistrationId)
+            {
+                this.expectedRegistrationId = Optional.ofNullable(expectedRegistrationId);
                 return this;
             }
 
@@ -2883,6 +3892,7 @@ public final class GitWriter
         private final Optional<Boolean> push;
         private final RetryMode retryMode;
         private final Optional<Instant> timestamp;
+        private final Optional<String> expectedRegistrationId;
 
         private TagBatchRequest(Builder builder)
         {
@@ -2892,6 +3902,7 @@ public final class GitWriter
             this.push = builder.push;
             this.retryMode = builder.retryMode;
             this.timestamp = builder.timestamp;
+            this.expectedRegistrationId = builder.expectedRegistrationId;
         }
 
         public static Builder builder(String schemaName, ConnectorSession session)
@@ -2929,6 +3940,11 @@ public final class GitWriter
             return timestamp;
         }
 
+        public Optional<String> expectedRegistrationId()
+        {
+            return expectedRegistrationId;
+        }
+
         public static final class Builder
         {
             private final String schemaName;
@@ -2937,6 +3953,7 @@ public final class GitWriter
             private Optional<Boolean> push = Optional.empty();
             private RetryMode retryMode = RetryMode.NO_RETRIES;
             private Optional<Instant> timestamp = Optional.empty();
+            private Optional<String> expectedRegistrationId = Optional.empty();
 
             private Builder(String schemaName, ConnectorSession session)
             {
@@ -2965,6 +3982,12 @@ public final class GitWriter
             public Builder setTimestamp(Instant timestamp)
             {
                 this.timestamp = Optional.ofNullable(timestamp);
+                return this;
+            }
+
+            public Builder setExpectedRegistrationId(String expectedRegistrationId)
+            {
+                this.expectedRegistrationId = Optional.ofNullable(expectedRegistrationId);
                 return this;
             }
 
@@ -3075,6 +4098,7 @@ public final class GitWriter
         private final Optional<Boolean> push;
         private final RetryMode retryMode;
         private final Optional<Instant> timestamp;
+        private final Optional<String> expectedRegistrationId;
 
         private NoteBatchRequest(Builder builder)
         {
@@ -3085,6 +4109,7 @@ public final class GitWriter
             this.push = builder.push;
             this.retryMode = builder.retryMode;
             this.timestamp = builder.timestamp;
+            this.expectedRegistrationId = builder.expectedRegistrationId;
         }
 
         public static Builder builder(String schemaName, ConnectorSession session)
@@ -3127,6 +4152,11 @@ public final class GitWriter
             return timestamp;
         }
 
+        public Optional<String> expectedRegistrationId()
+        {
+            return expectedRegistrationId;
+        }
+
         public static final class Builder
         {
             private final String schemaName;
@@ -3136,6 +4166,7 @@ public final class GitWriter
             private Optional<Boolean> push = Optional.empty();
             private RetryMode retryMode = RetryMode.NO_RETRIES;
             private Optional<Instant> timestamp = Optional.empty();
+            private Optional<String> expectedRegistrationId = Optional.empty();
 
             private Builder(String schemaName, ConnectorSession session)
             {
@@ -3173,6 +4204,12 @@ public final class GitWriter
                 return this;
             }
 
+            public Builder setExpectedRegistrationId(String expectedRegistrationId)
+            {
+                this.expectedRegistrationId = Optional.ofNullable(expectedRegistrationId);
+                return this;
+            }
+
             public NoteBatchRequest build()
             {
                 return new NoteBatchRequest(this);
@@ -3187,6 +4224,7 @@ public final class GitWriter
         private final List<byte[]> blobs;
         private final Optional<Boolean> push;
         private final RetryMode retryMode;
+        private final Optional<String> expectedRegistrationId;
 
         private ObjectInsertRequest(Builder builder)
         {
@@ -3197,6 +4235,7 @@ public final class GitWriter
                     .collect(toImmutableList());
             this.push = builder.push;
             this.retryMode = builder.retryMode;
+            this.expectedRegistrationId = builder.expectedRegistrationId;
         }
 
         public static Builder builder(String schemaName, ConnectorSession session)
@@ -3229,6 +4268,11 @@ public final class GitWriter
             return retryMode;
         }
 
+        public Optional<String> expectedRegistrationId()
+        {
+            return expectedRegistrationId;
+        }
+
         public static final class Builder
         {
             private final String schemaName;
@@ -3236,6 +4280,7 @@ public final class GitWriter
             private List<byte[]> blobs = List.of();
             private Optional<Boolean> push = Optional.empty();
             private RetryMode retryMode = RetryMode.NO_RETRIES;
+            private Optional<String> expectedRegistrationId = Optional.empty();
 
             private Builder(String schemaName, ConnectorSession session)
             {
@@ -3258,6 +4303,12 @@ public final class GitWriter
             public Builder setRetryMode(RetryMode retryMode)
             {
                 this.retryMode = requireNonNull(retryMode, "retryMode is null");
+                return this;
+            }
+
+            public Builder setExpectedRegistrationId(String expectedRegistrationId)
+            {
+                this.expectedRegistrationId = Optional.ofNullable(expectedRegistrationId);
                 return this;
             }
 
@@ -3448,6 +4499,7 @@ public final class GitWriter
         private final Optional<Boolean> push;
         private final RetryMode retryMode;
         private final Optional<Instant> timestamp;
+        private final Optional<String> expectedRegistrationId;
 
         private CommitInsertRequest(Builder builder)
         {
@@ -3457,6 +4509,7 @@ public final class GitWriter
             this.push = builder.push;
             this.retryMode = builder.retryMode;
             this.timestamp = builder.timestamp;
+            this.expectedRegistrationId = builder.expectedRegistrationId;
         }
 
         public static Builder builder(String schemaName, ConnectorSession session)
@@ -3494,6 +4547,11 @@ public final class GitWriter
             return timestamp;
         }
 
+        public Optional<String> expectedRegistrationId()
+        {
+            return expectedRegistrationId;
+        }
+
         public static final class Builder
         {
             private final String schemaName;
@@ -3502,6 +4560,7 @@ public final class GitWriter
             private Optional<Boolean> push = Optional.empty();
             private RetryMode retryMode = RetryMode.NO_RETRIES;
             private Optional<Instant> timestamp = Optional.empty();
+            private Optional<String> expectedRegistrationId = Optional.empty();
 
             private Builder(String schemaName, ConnectorSession session)
             {
@@ -3533,9 +4592,968 @@ public final class GitWriter
                 return this;
             }
 
+            public Builder setExpectedRegistrationId(String expectedRegistrationId)
+            {
+                this.expectedRegistrationId = Optional.ofNullable(expectedRegistrationId);
+                return this;
+            }
+
             public CommitInsertRequest build()
             {
                 return new CommitInsertRequest(this);
+            }
+        }
+    }
+
+    public enum MergeStrategyKind
+    {
+        RECURSIVE,
+        RESOLVE,
+        OURS,
+        THEIRS;
+
+        public static MergeStrategyKind fromName(String raw)
+        {
+            requireNonNull(raw, "strategy is null");
+            return switch (raw.strip().toLowerCase(ENGLISH)) {
+                case "recursive" -> RECURSIVE;
+                case "resolve" -> RESOLVE;
+                case "ours" -> OURS;
+                case "theirs" -> THEIRS;
+                default -> throw new TrinoException(
+                        INVALID_ARGUMENTS,
+                        "Unsupported merge strategy '%s' (expected recursive, resolve, ours, or theirs)".formatted(raw));
+            };
+        }
+    }
+
+    public enum FastForwardMode
+    {
+        ALLOW,
+        ONLY,
+        NO;
+
+        public static FastForwardMode fromName(String raw)
+        {
+            requireNonNull(raw, "fast_forward is null");
+            return switch (raw.strip().toLowerCase(ENGLISH)) {
+                case "allow" -> ALLOW;
+                case "only" -> ONLY;
+                case "no" -> NO;
+                default -> throw new TrinoException(
+                        INVALID_ARGUMENTS,
+                        "Unsupported fast_forward mode '%s' (expected allow, only, or no)".formatted(raw));
+            };
+        }
+    }
+
+    public record GcResult(long packedObjects, long looseObjects, int packCount) {}
+
+    public static final class BranchCreateRequest
+    {
+        private final String schemaName;
+        private final ConnectorSession session;
+        private final String branch;
+        private final String fromRef;
+        private final Optional<Boolean> push;
+        private final RetryMode retryMode;
+        private final Optional<Instant> timestamp;
+
+        private BranchCreateRequest(Builder builder)
+        {
+            this.schemaName = builder.schemaName;
+            this.session = builder.session;
+            this.branch = builder.branch;
+            this.fromRef = builder.fromRef;
+            this.push = builder.push;
+            this.retryMode = builder.retryMode;
+            this.timestamp = builder.timestamp;
+        }
+
+        public static Builder builder(String schemaName, ConnectorSession session, String branch)
+        {
+            return new Builder(schemaName, session, branch);
+        }
+
+        public String schemaName()
+        {
+            return schemaName;
+        }
+
+        public ConnectorSession session()
+        {
+            return session;
+        }
+
+        public String branch()
+        {
+            return branch;
+        }
+
+        public String fromRef()
+        {
+            return fromRef;
+        }
+
+        public Optional<Boolean> push()
+        {
+            return push;
+        }
+
+        public RetryMode retryMode()
+        {
+            return retryMode;
+        }
+
+        public Optional<Instant> timestamp()
+        {
+            return timestamp;
+        }
+
+        public static final class Builder
+        {
+            private final String schemaName;
+            private final ConnectorSession session;
+            private final String branch;
+            private String fromRef = HEAD;
+            private Optional<Boolean> push = Optional.empty();
+            private RetryMode retryMode = RetryMode.NO_RETRIES;
+            private Optional<Instant> timestamp = Optional.empty();
+
+            private Builder(String schemaName, ConnectorSession session, String branch)
+            {
+                this.schemaName = requireNonNull(schemaName, "schemaName is null");
+                this.session = requireNonNull(session, "session is null");
+                this.branch = requireNonNull(branch, "branch is null");
+            }
+
+            public Builder setFromRef(String fromRef)
+            {
+                this.fromRef = requireNonNull(fromRef, "fromRef is null");
+                return this;
+            }
+
+            public Builder setPush(Optional<Boolean> push)
+            {
+                this.push = requireNonNull(push, "push is null");
+                return this;
+            }
+
+            public Builder setPush(boolean push)
+            {
+                this.push = Optional.of(push);
+                return this;
+            }
+
+            public Builder setRetryMode(RetryMode retryMode)
+            {
+                this.retryMode = requireNonNull(retryMode, "retryMode is null");
+                return this;
+            }
+
+            public Builder setTimestamp(Instant timestamp)
+            {
+                this.timestamp = Optional.ofNullable(timestamp);
+                return this;
+            }
+
+            public BranchCreateRequest build()
+            {
+                return new BranchCreateRequest(this);
+            }
+        }
+    }
+
+    public static final class BranchDeleteRequest
+    {
+        private final String schemaName;
+        private final ConnectorSession session;
+        private final String branch;
+        private final boolean force;
+        private final Optional<Boolean> push;
+        private final RetryMode retryMode;
+        private final Optional<Instant> timestamp;
+
+        private BranchDeleteRequest(Builder builder)
+        {
+            this.schemaName = builder.schemaName;
+            this.session = builder.session;
+            this.branch = builder.branch;
+            this.force = builder.force;
+            this.push = builder.push;
+            this.retryMode = builder.retryMode;
+            this.timestamp = builder.timestamp;
+        }
+
+        public static Builder builder(String schemaName, ConnectorSession session, String branch)
+        {
+            return new Builder(schemaName, session, branch);
+        }
+
+        public String schemaName()
+        {
+            return schemaName;
+        }
+
+        public ConnectorSession session()
+        {
+            return session;
+        }
+
+        public String branch()
+        {
+            return branch;
+        }
+
+        public boolean force()
+        {
+            return force;
+        }
+
+        public Optional<Boolean> push()
+        {
+            return push;
+        }
+
+        public RetryMode retryMode()
+        {
+            return retryMode;
+        }
+
+        public Optional<Instant> timestamp()
+        {
+            return timestamp;
+        }
+
+        public static final class Builder
+        {
+            private final String schemaName;
+            private final ConnectorSession session;
+            private final String branch;
+            private boolean force;
+            private Optional<Boolean> push = Optional.empty();
+            private RetryMode retryMode = RetryMode.NO_RETRIES;
+            private Optional<Instant> timestamp = Optional.empty();
+
+            private Builder(String schemaName, ConnectorSession session, String branch)
+            {
+                this.schemaName = requireNonNull(schemaName, "schemaName is null");
+                this.session = requireNonNull(session, "session is null");
+                this.branch = requireNonNull(branch, "branch is null");
+            }
+
+            public Builder setForce(boolean force)
+            {
+                this.force = force;
+                return this;
+            }
+
+            public Builder setPush(Optional<Boolean> push)
+            {
+                this.push = requireNonNull(push, "push is null");
+                return this;
+            }
+
+            public Builder setPush(boolean push)
+            {
+                this.push = Optional.of(push);
+                return this;
+            }
+
+            public Builder setRetryMode(RetryMode retryMode)
+            {
+                this.retryMode = requireNonNull(retryMode, "retryMode is null");
+                return this;
+            }
+
+            public Builder setTimestamp(Instant timestamp)
+            {
+                this.timestamp = Optional.ofNullable(timestamp);
+                return this;
+            }
+
+            public BranchDeleteRequest build()
+            {
+                return new BranchDeleteRequest(this);
+            }
+        }
+    }
+
+    public static final class TagCreateRequest
+    {
+        private final String schemaName;
+        private final ConnectorSession session;
+        private final String tag;
+        private final String targetRef;
+        private final Optional<String> message;
+        private final Optional<Boolean> push;
+        private final RetryMode retryMode;
+        private final Optional<Instant> timestamp;
+        private final Optional<Signer> signer;
+
+        private TagCreateRequest(Builder builder)
+        {
+            this.schemaName = builder.schemaName;
+            this.session = builder.session;
+            this.tag = builder.tag;
+            this.targetRef = builder.targetRef;
+            this.message = builder.message;
+            this.push = builder.push;
+            this.retryMode = builder.retryMode;
+            this.timestamp = builder.timestamp;
+            this.signer = builder.signer;
+        }
+
+        public static Builder builder(String schemaName, ConnectorSession session, String tag)
+        {
+            return new Builder(schemaName, session, tag);
+        }
+
+        public String schemaName()
+        {
+            return schemaName;
+        }
+
+        public ConnectorSession session()
+        {
+            return session;
+        }
+
+        public String tag()
+        {
+            return tag;
+        }
+
+        public String targetRef()
+        {
+            return targetRef;
+        }
+
+        public Optional<String> message()
+        {
+            return message;
+        }
+
+        public Optional<Boolean> push()
+        {
+            return push;
+        }
+
+        public RetryMode retryMode()
+        {
+            return retryMode;
+        }
+
+        public Optional<Instant> timestamp()
+        {
+            return timestamp;
+        }
+
+        public Optional<Signer> signer()
+        {
+            return signer;
+        }
+
+        public static final class Builder
+        {
+            private final String schemaName;
+            private final ConnectorSession session;
+            private final String tag;
+            private String targetRef = HEAD;
+            private Optional<String> message = Optional.empty();
+            private Optional<Boolean> push = Optional.empty();
+            private RetryMode retryMode = RetryMode.NO_RETRIES;
+            private Optional<Instant> timestamp = Optional.empty();
+            private Optional<Signer> signer = Optional.empty();
+
+            private Builder(String schemaName, ConnectorSession session, String tag)
+            {
+                this.schemaName = requireNonNull(schemaName, "schemaName is null");
+                this.session = requireNonNull(session, "session is null");
+                this.tag = requireNonNull(tag, "tag is null");
+            }
+
+            public Builder setTargetRef(String targetRef)
+            {
+                this.targetRef = requireNonNull(targetRef, "targetRef is null");
+                return this;
+            }
+
+            public Builder setMessage(Optional<String> message)
+            {
+                this.message = requireNonNull(message, "message is null");
+                return this;
+            }
+
+            public Builder setPush(Optional<Boolean> push)
+            {
+                this.push = requireNonNull(push, "push is null");
+                return this;
+            }
+
+            public Builder setPush(boolean push)
+            {
+                this.push = Optional.of(push);
+                return this;
+            }
+
+            public Builder setRetryMode(RetryMode retryMode)
+            {
+                this.retryMode = requireNonNull(retryMode, "retryMode is null");
+                return this;
+            }
+
+            public Builder setTimestamp(Instant timestamp)
+            {
+                this.timestamp = Optional.ofNullable(timestamp);
+                return this;
+            }
+
+            public Builder setSigner(Optional<Signer> signer)
+            {
+                this.signer = requireNonNull(signer, "signer is null");
+                return this;
+            }
+
+            public TagCreateRequest build()
+            {
+                return new TagCreateRequest(this);
+            }
+        }
+    }
+
+    public static final class MergeRequest
+    {
+        private final String schemaName;
+        private final ConnectorSession session;
+        private final String sourceRef;
+        private final String targetBranch;
+        private final MergeStrategyKind strategy;
+        private final FastForwardMode fastForwardMode;
+        private final Optional<String> message;
+        private final Optional<Boolean> push;
+        private final RetryMode retryMode;
+        private final Optional<Instant> timestamp;
+        private final Optional<Signer> signer;
+
+        private MergeRequest(Builder builder)
+        {
+            this.schemaName = builder.schemaName;
+            this.session = builder.session;
+            this.sourceRef = builder.sourceRef;
+            this.targetBranch = builder.targetBranch;
+            this.strategy = builder.strategy;
+            this.fastForwardMode = builder.fastForwardMode;
+            this.message = builder.message;
+            this.push = builder.push;
+            this.retryMode = builder.retryMode;
+            this.timestamp = builder.timestamp;
+            this.signer = builder.signer;
+        }
+
+        public static Builder builder(String schemaName, ConnectorSession session)
+        {
+            return new Builder(schemaName, session);
+        }
+
+        public String schemaName()
+        {
+            return schemaName;
+        }
+
+        public ConnectorSession session()
+        {
+            return session;
+        }
+
+        public String sourceRef()
+        {
+            return sourceRef;
+        }
+
+        public String targetBranch()
+        {
+            return targetBranch;
+        }
+
+        public MergeStrategyKind strategy()
+        {
+            return strategy;
+        }
+
+        public FastForwardMode fastForwardMode()
+        {
+            return fastForwardMode;
+        }
+
+        public Optional<String> message()
+        {
+            return message;
+        }
+
+        public Optional<Boolean> push()
+        {
+            return push;
+        }
+
+        public RetryMode retryMode()
+        {
+            return retryMode;
+        }
+
+        public Optional<Instant> timestamp()
+        {
+            return timestamp;
+        }
+
+        public Optional<Signer> signer()
+        {
+            return signer;
+        }
+
+        public static final class Builder
+        {
+            private final String schemaName;
+            private final ConnectorSession session;
+            private String sourceRef;
+            private String targetBranch;
+            private MergeStrategyKind strategy = MergeStrategyKind.RECURSIVE;
+            private FastForwardMode fastForwardMode = FastForwardMode.ALLOW;
+            private Optional<String> message = Optional.empty();
+            private Optional<Boolean> push = Optional.empty();
+            private RetryMode retryMode = RetryMode.NO_RETRIES;
+            private Optional<Instant> timestamp = Optional.empty();
+            private Optional<Signer> signer = Optional.empty();
+
+            private Builder(String schemaName, ConnectorSession session)
+            {
+                this.schemaName = requireNonNull(schemaName, "schemaName is null");
+                this.session = requireNonNull(session, "session is null");
+            }
+
+            public Builder setSourceRef(String sourceRef)
+            {
+                this.sourceRef = requireNonNull(sourceRef, "sourceRef is null");
+                return this;
+            }
+
+            public Builder setTargetBranch(String targetBranch)
+            {
+                this.targetBranch = requireNonNull(targetBranch, "targetBranch is null");
+                return this;
+            }
+
+            public Builder setStrategy(MergeStrategyKind strategy)
+            {
+                this.strategy = requireNonNull(strategy, "strategy is null");
+                return this;
+            }
+
+            public Builder setFastForwardMode(FastForwardMode fastForwardMode)
+            {
+                this.fastForwardMode = requireNonNull(fastForwardMode, "fastForwardMode is null");
+                return this;
+            }
+
+            public Builder setMessage(Optional<String> message)
+            {
+                this.message = requireNonNull(message, "message is null");
+                return this;
+            }
+
+            public Builder setPush(Optional<Boolean> push)
+            {
+                this.push = requireNonNull(push, "push is null");
+                return this;
+            }
+
+            public Builder setPush(boolean push)
+            {
+                this.push = Optional.of(push);
+                return this;
+            }
+
+            public Builder setRetryMode(RetryMode retryMode)
+            {
+                this.retryMode = requireNonNull(retryMode, "retryMode is null");
+                return this;
+            }
+
+            public Builder setTimestamp(Instant timestamp)
+            {
+                this.timestamp = Optional.ofNullable(timestamp);
+                return this;
+            }
+
+            public Builder setSigner(Optional<Signer> signer)
+            {
+                this.signer = requireNonNull(signer, "signer is null");
+                return this;
+            }
+
+            public MergeRequest build()
+            {
+                requireNonNull(sourceRef, "sourceRef is null");
+                requireNonNull(targetBranch, "targetBranch is null");
+                return new MergeRequest(this);
+            }
+        }
+    }
+
+    public static final class CherryPickRequest
+    {
+        private final String schemaName;
+        private final ConnectorSession session;
+        private final String commitId;
+        private final String targetBranch;
+        private final Optional<Boolean> push;
+        private final Optional<Boolean> allowEmptyCommit;
+        private final RetryMode retryMode;
+        private final Optional<Instant> timestamp;
+        private final Optional<Signer> signer;
+
+        private CherryPickRequest(Builder builder)
+        {
+            this.schemaName = builder.schemaName;
+            this.session = builder.session;
+            this.commitId = builder.commitId;
+            this.targetBranch = builder.targetBranch;
+            this.push = builder.push;
+            this.allowEmptyCommit = builder.allowEmptyCommit;
+            this.retryMode = builder.retryMode;
+            this.timestamp = builder.timestamp;
+            this.signer = builder.signer;
+        }
+
+        public static Builder builder(String schemaName, ConnectorSession session)
+        {
+            return new Builder(schemaName, session);
+        }
+
+        public String schemaName()
+        {
+            return schemaName;
+        }
+
+        public ConnectorSession session()
+        {
+            return session;
+        }
+
+        public String commitId()
+        {
+            return commitId;
+        }
+
+        public String targetBranch()
+        {
+            return targetBranch;
+        }
+
+        public Optional<Boolean> push()
+        {
+            return push;
+        }
+
+        public Optional<Boolean> allowEmptyCommit()
+        {
+            return allowEmptyCommit;
+        }
+
+        public RetryMode retryMode()
+        {
+            return retryMode;
+        }
+
+        public Optional<Instant> timestamp()
+        {
+            return timestamp;
+        }
+
+        public Optional<Signer> signer()
+        {
+            return signer;
+        }
+
+        public static final class Builder
+        {
+            private final String schemaName;
+            private final ConnectorSession session;
+            private String commitId;
+            private String targetBranch;
+            private Optional<Boolean> push = Optional.empty();
+            private Optional<Boolean> allowEmptyCommit = Optional.empty();
+            private RetryMode retryMode = RetryMode.NO_RETRIES;
+            private Optional<Instant> timestamp = Optional.empty();
+            private Optional<Signer> signer = Optional.empty();
+
+            private Builder(String schemaName, ConnectorSession session)
+            {
+                this.schemaName = requireNonNull(schemaName, "schemaName is null");
+                this.session = requireNonNull(session, "session is null");
+            }
+
+            public Builder setCommitId(String commitId)
+            {
+                this.commitId = requireNonNull(commitId, "commitId is null");
+                return this;
+            }
+
+            public Builder setTargetBranch(String targetBranch)
+            {
+                this.targetBranch = requireNonNull(targetBranch, "targetBranch is null");
+                return this;
+            }
+
+            public Builder setPush(Optional<Boolean> push)
+            {
+                this.push = requireNonNull(push, "push is null");
+                return this;
+            }
+
+            public Builder setPush(boolean push)
+            {
+                this.push = Optional.of(push);
+                return this;
+            }
+
+            public Builder setAllowEmptyCommit(boolean allowEmptyCommit)
+            {
+                this.allowEmptyCommit = Optional.of(allowEmptyCommit);
+                return this;
+            }
+
+            public Builder setRetryMode(RetryMode retryMode)
+            {
+                this.retryMode = requireNonNull(retryMode, "retryMode is null");
+                return this;
+            }
+
+            public Builder setTimestamp(Instant timestamp)
+            {
+                this.timestamp = Optional.ofNullable(timestamp);
+                return this;
+            }
+
+            public Builder setSigner(Optional<Signer> signer)
+            {
+                this.signer = requireNonNull(signer, "signer is null");
+                return this;
+            }
+
+            public CherryPickRequest build()
+            {
+                requireNonNull(commitId, "commitId is null");
+                requireNonNull(targetBranch, "targetBranch is null");
+                return new CherryPickRequest(this);
+            }
+        }
+    }
+
+    public static final class RevertRequest
+    {
+        private final String schemaName;
+        private final ConnectorSession session;
+        private final String commitId;
+        private final String targetBranch;
+        private final Optional<Boolean> push;
+        private final Optional<Boolean> allowEmptyCommit;
+        private final RetryMode retryMode;
+        private final Optional<Instant> timestamp;
+        private final Optional<Signer> signer;
+
+        private RevertRequest(Builder builder)
+        {
+            this.schemaName = builder.schemaName;
+            this.session = builder.session;
+            this.commitId = builder.commitId;
+            this.targetBranch = builder.targetBranch;
+            this.push = builder.push;
+            this.allowEmptyCommit = builder.allowEmptyCommit;
+            this.retryMode = builder.retryMode;
+            this.timestamp = builder.timestamp;
+            this.signer = builder.signer;
+        }
+
+        public static Builder builder(String schemaName, ConnectorSession session)
+        {
+            return new Builder(schemaName, session);
+        }
+
+        public String schemaName()
+        {
+            return schemaName;
+        }
+
+        public ConnectorSession session()
+        {
+            return session;
+        }
+
+        public String commitId()
+        {
+            return commitId;
+        }
+
+        public String targetBranch()
+        {
+            return targetBranch;
+        }
+
+        public Optional<Boolean> push()
+        {
+            return push;
+        }
+
+        public Optional<Boolean> allowEmptyCommit()
+        {
+            return allowEmptyCommit;
+        }
+
+        public RetryMode retryMode()
+        {
+            return retryMode;
+        }
+
+        public Optional<Instant> timestamp()
+        {
+            return timestamp;
+        }
+
+        public Optional<Signer> signer()
+        {
+            return signer;
+        }
+
+        public static final class Builder
+        {
+            private final String schemaName;
+            private final ConnectorSession session;
+            private String commitId;
+            private String targetBranch;
+            private Optional<Boolean> push = Optional.empty();
+            private Optional<Boolean> allowEmptyCommit = Optional.empty();
+            private RetryMode retryMode = RetryMode.NO_RETRIES;
+            private Optional<Instant> timestamp = Optional.empty();
+            private Optional<Signer> signer = Optional.empty();
+
+            private Builder(String schemaName, ConnectorSession session)
+            {
+                this.schemaName = requireNonNull(schemaName, "schemaName is null");
+                this.session = requireNonNull(session, "session is null");
+            }
+
+            public Builder setCommitId(String commitId)
+            {
+                this.commitId = requireNonNull(commitId, "commitId is null");
+                return this;
+            }
+
+            public Builder setTargetBranch(String targetBranch)
+            {
+                this.targetBranch = requireNonNull(targetBranch, "targetBranch is null");
+                return this;
+            }
+
+            public Builder setPush(Optional<Boolean> push)
+            {
+                this.push = requireNonNull(push, "push is null");
+                return this;
+            }
+
+            public Builder setPush(boolean push)
+            {
+                this.push = Optional.of(push);
+                return this;
+            }
+
+            public Builder setAllowEmptyCommit(boolean allowEmptyCommit)
+            {
+                this.allowEmptyCommit = Optional.of(allowEmptyCommit);
+                return this;
+            }
+
+            public Builder setRetryMode(RetryMode retryMode)
+            {
+                this.retryMode = requireNonNull(retryMode, "retryMode is null");
+                return this;
+            }
+
+            public Builder setTimestamp(Instant timestamp)
+            {
+                this.timestamp = Optional.ofNullable(timestamp);
+                return this;
+            }
+
+            public Builder setSigner(Optional<Signer> signer)
+            {
+                this.signer = requireNonNull(signer, "signer is null");
+                return this;
+            }
+
+            public RevertRequest build()
+            {
+                requireNonNull(commitId, "commitId is null");
+                requireNonNull(targetBranch, "targetBranch is null");
+                return new RevertRequest(this);
+            }
+        }
+    }
+
+    public static final class GcRequest
+    {
+        private final String schemaName;
+        private final ConnectorSession session;
+        private final boolean pruneNow;
+
+        private GcRequest(Builder builder)
+        {
+            this.schemaName = builder.schemaName;
+            this.session = builder.session;
+            this.pruneNow = builder.pruneNow;
+        }
+
+        public static Builder builder(String schemaName, ConnectorSession session)
+        {
+            return new Builder(schemaName, session);
+        }
+
+        public String schemaName()
+        {
+            return schemaName;
+        }
+
+        public ConnectorSession session()
+        {
+            return session;
+        }
+
+        public boolean pruneNow()
+        {
+            return pruneNow;
+        }
+
+        public static final class Builder
+        {
+            private final String schemaName;
+            private final ConnectorSession session;
+            private boolean pruneNow;
+
+            private Builder(String schemaName, ConnectorSession session)
+            {
+                this.schemaName = requireNonNull(schemaName, "schemaName is null");
+                this.session = requireNonNull(session, "session is null");
+            }
+
+            public Builder setPruneNow(boolean pruneNow)
+            {
+                this.pruneNow = pruneNow;
+                return this;
+            }
+
+            public GcRequest build()
+            {
+                return new GcRequest(this);
             }
         }
     }

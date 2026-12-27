@@ -42,6 +42,7 @@ import org.eclipse.jgit.lib.TreeFormatter;
 import org.eclipse.jgit.revwalk.RevCommit;
 import org.junit.jupiter.api.Test;
 
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
@@ -817,7 +818,10 @@ public class TestGitTableFunctions
     @Test
     public void testTableFunctionAccessControl()
     {
-        Set<ConnectorTableFunction> functions = GitTableFunctions.createTableFunctions(Set.of("local"), TESTING_TYPE_MANAGER);
+        RepositorySpec localSpec = RepositorySpec.builder("local", URI.create("file:///tmp/local")).build();
+        Set<ConnectorTableFunction> functions = GitTableFunctions.createTableFunctions(
+                schema -> "local".equals(schema) ? Optional.of(localSpec) : Optional.empty(),
+                TESTING_TYPE_MANAGER);
         GitTransactionHandle tx = new GitTransactionHandle(UUID.randomUUID());
         Map<String, Map<String, Argument>> sampleArgs = Map.of(
                 "log", Map.of("SCHEMA", new ScalarArgument(VARCHAR, utf8Slice("local")), "TO_REF", new ScalarArgument(VARCHAR, utf8Slice("HEAD"))),

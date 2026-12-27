@@ -48,6 +48,7 @@ public class GitConnectorFactory
                 new JsonModule(),
                 new TypeDeserializerModule(),
                 new ConnectorContextModule(catalogName, context),
+                new GitSecurityModule(),
                 new GitModule());
 
         Injector injector = app

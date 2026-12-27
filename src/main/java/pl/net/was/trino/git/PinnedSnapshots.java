@@ -13,9 +13,11 @@
  */
 package pl.net.was.trino.git;
 
+import com.google.common.util.concurrent.Striped;
 import com.google.inject.Inject;
 import io.trino.spi.TrinoException;
 
+import java.io.IOException;
 import java.util.HashSet;
 import java.util.Optional;
 import java.util.Set;
@@ -23,10 +25,13 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReadWriteLock;
 import java.util.function.Supplier;
 
 import static io.trino.spi.StandardErrorCode.TRANSACTION_ALREADY_ABORTED;
 import static java.util.Objects.requireNonNull;
+import static pl.net.was.trino.git.GitErrorCode.GIT_CONFLICT;
 
 /**
  * Pins the refs of every repository read in a transaction to the commits they pointed to when it was first read,
@@ -34,6 +39,9 @@ import static java.util.Objects.requireNonNull;
  */
 public class PinnedSnapshots
 {
+    // coordinates snapshot registration and GC exclusivity per physical repository without holding locks over network I/O
+    private static final Striped<ReadWriteLock> GC_BARRIER_LOCKS = Striped.readWriteLock(64);
+
     private final GitRepositoryManager repositoryManager;
     private final RefreshGenerations refreshGenerations;
     private final ConcurrentMap<GitTransactionHandle, TransactionSnapshots> snapshots = new ConcurrentHashMap<>();
@@ -54,12 +62,60 @@ public class PinnedSnapshots
 
     public Snapshot get(GitTransactionHandle transaction, String schemaName)
     {
+        return get(transaction, repositoryManager.getRepositorySpec(schemaName));
+    }
+
+    public Snapshot get(GitTransactionHandle transaction, RepositorySpec spec)
+    {
+        requireNonNull(spec, "spec is null");
         TransactionSnapshots transactionSnapshots = snapshots.get(transaction);
         if (transactionSnapshots == null) {
             throw new TrinoException(TRANSACTION_ALREADY_ABORTED, "Transaction is not active: " + transaction);
         }
-        String repositoryKey = repositoryManager.getRepositoryKey(schemaName);
-        return transactionSnapshots.getOrCompute(repositoryKey, () -> pin(schemaName));
+        String physicalId = repositoryManager.resolvePhysicalRepositoryId(spec);
+        return transactionSnapshots.getOrCompute(spec.repositoryKey(), physicalId, () -> pin(spec, physicalId)).snapshot();
+    }
+
+    public boolean hasActiveSnapshots(String repositoryKey, String physicalRepositoryId)
+    {
+        requireNonNull(repositoryKey, "repositoryKey is null");
+        requireNonNull(physicalRepositoryId, "physicalRepositoryId is null");
+        for (TransactionSnapshots tx : snapshots.values()) {
+            if (!tx.isReleased() && tx.containsRepositoryOrPhysicalId(repositoryKey, physicalRepositoryId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @FunctionalInterface
+    interface GcAction<T>
+    {
+        T execute()
+                throws IOException;
+    }
+
+    <T> T runExclusiveForGc(String schemaName, String repositoryKey, String physicalRepositoryId, GcAction<T> action)
+            throws IOException
+    {
+        requireNonNull(schemaName, "schemaName is null");
+        requireNonNull(repositoryKey, "repositoryKey is null");
+        requireNonNull(physicalRepositoryId, "physicalRepositoryId is null");
+        requireNonNull(action, "action is null");
+        Lock gcLock = GC_BARRIER_LOCKS.get(physicalRepositoryId).writeLock();
+        gcLock.lock();
+        try {
+            if (hasActiveSnapshots(repositoryKey, physicalRepositoryId)) {
+                throw new TrinoException(
+                        GIT_CONFLICT,
+                        "Cannot run gc while repository '%s' has active pinned transaction snapshots; retry after active queries complete"
+                                .formatted(schemaName));
+            }
+            return action.execute();
+        }
+        finally {
+            gcLock.unlock();
+        }
     }
 
     public void bindQuery(String queryId, GitTransactionHandle transaction)
@@ -93,7 +149,7 @@ public class PinnedSnapshots
         return scalarFunctionQueries.contains(queryId);
     }
 
-    public Optional<Snapshot> findForQuery(String queryId, String schemaName)
+    public Optional<PinnedEntry> findForQuery(String queryId, String schemaName)
     {
         GitTransactionHandle transaction = queryTransactions.get(queryId);
         if (transaction == null) {
@@ -103,8 +159,9 @@ public class PinnedSnapshots
         if (transactionSnapshots == null || transactionSnapshots.isReleased()) {
             return Optional.empty();
         }
-        String repositoryKey = repositoryManager.getRepositoryKey(schemaName);
-        return Optional.of(transactionSnapshots.getOrCompute(repositoryKey, () -> pin(schemaName)));
+        RepositorySpec spec = repositoryManager.getRepositorySpec(schemaName);
+        String physicalId = repositoryManager.resolvePhysicalRepositoryId(spec);
+        return Optional.of(transactionSnapshots.getOrCompute(spec.repositoryKey(), physicalId, () -> pin(spec, physicalId)));
     }
 
     public void release(GitTransactionHandle transaction)
@@ -115,15 +172,20 @@ public class PinnedSnapshots
         }
     }
 
-    private Snapshot pin(String schemaName)
+    private PinnedEntry pin(RepositorySpec spec, String physicalId)
     {
-        long refreshGeneration = refreshGenerations.get(schemaName);
-        return repositoryManager.pinSnapshot(schemaName, refreshGeneration);
+        long refreshGeneration = refreshGenerations.getByKey(spec.repositoryKey());
+        Snapshot snapshot = repositoryManager.pinSnapshot(spec, refreshGeneration);
+        return new PinnedEntry(spec, physicalId, snapshot);
     }
+
+    public record PinnedEntry(RepositorySpec spec, String physicalRepositoryId, Snapshot snapshot) {}
+
+    private record ActivePin(String physicalRepositoryId, CompletableFuture<PinnedEntry> future) {}
 
     private static final class TransactionSnapshots
     {
-        private final ConcurrentMap<String, CompletableFuture<Snapshot>> byRepository = new ConcurrentHashMap<>();
+        private final ConcurrentMap<String, ActivePin> byRepository = new ConcurrentHashMap<>();
         private final Set<String> queryIds = new HashSet<>();
         private volatile boolean released;
 
@@ -161,37 +223,61 @@ public class PinnedSnapshots
             return released;
         }
 
-        Snapshot getOrCompute(String repositoryKey, Supplier<Snapshot> loader)
+        boolean containsRepositoryOrPhysicalId(String repositoryKey, String physicalRepositoryId)
+        {
+            if (byRepository.containsKey(repositoryKey)) {
+                return true;
+            }
+            for (ActivePin pin : byRepository.values()) {
+                if (physicalRepositoryId.equals(pin.physicalRepositoryId())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        PinnedEntry getOrCompute(String repositoryKey, String physicalRepositoryId, Supplier<PinnedEntry> loader)
         {
             if (released) {
                 throw new TrinoException(TRANSACTION_ALREADY_ABORTED, "Transaction has already ended");
             }
-            CompletableFuture<Snapshot> existing = byRepository.get(repositoryKey);
+            ActivePin existing = byRepository.get(repositoryKey);
             if (existing != null) {
-                return join(existing);
+                return join(existing.future());
             }
-            CompletableFuture<Snapshot> created = new CompletableFuture<>();
-            existing = byRepository.putIfAbsent(repositoryKey, created);
+            CompletableFuture<PinnedEntry> created = new CompletableFuture<>();
+            ActivePin activePin = new ActivePin(physicalRepositoryId, created);
+            Lock pinLock = GC_BARRIER_LOCKS.get(physicalRepositoryId).readLock();
+            pinLock.lock();
+            try {
+                if (released) {
+                    throw new TrinoException(TRANSACTION_ALREADY_ABORTED, "Transaction has already ended");
+                }
+                existing = byRepository.putIfAbsent(repositoryKey, activePin);
+            }
+            finally {
+                pinLock.unlock();
+            }
             if (existing != null) {
-                return join(existing);
+                return join(existing.future());
             }
             try {
-                // perform blocking repository I/O outside map bucket locks while deduplicating concurrent callers
-                Snapshot computed = loader.get();
+                // perform blocking repository I/O outside map bucket and GC barrier locks while deduplicating concurrent callers
+                PinnedEntry computed = loader.get();
                 created.complete(computed);
                 if (released) {
-                    byRepository.remove(repositoryKey, created);
+                    byRepository.remove(repositoryKey, activePin);
                 }
                 return computed;
             }
             catch (Throwable t) {
-                byRepository.remove(repositoryKey, created);
+                byRepository.remove(repositoryKey, activePin);
                 created.completeExceptionally(t);
                 throw t;
             }
         }
 
-        private static Snapshot join(CompletableFuture<Snapshot> future)
+        private static PinnedEntry join(CompletableFuture<PinnedEntry> future)
         {
             try {
                 return future.join();

@@ -14,7 +14,6 @@
 package pl.net.was.trino.git;
 
 import com.google.common.collect.ImmutableMap;
-import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
 import io.trino.spi.type.TypeManager;
 
@@ -95,7 +94,7 @@ public class GitClient
         }
     }
 
-    private final Set<String> schemaNames;
+    private final RepositoryRegistry registry;
     private final TypeManager typeManager;
     private final long maxBlobBytes;
     private final long maxPatchBytes;
@@ -103,13 +102,13 @@ public class GitClient
     private final Map<String, GitTable> tables;
 
     @Inject
-    public GitClient(GitConfig config, TypeManager typeManager)
+    public GitClient(GitConfig config, RepositoryRegistry registry, TypeManager typeManager)
     {
         requireNonNull(config, "config is null");
+        this.registry = requireNonNull(registry, "registry is null");
         this.typeManager = requireNonNull(typeManager, "typeManager is null");
         this.maxBlobBytes = config.getMaxBlobSize().toBytes();
         this.maxPatchBytes = config.getMaxPatchBytes().toBytes();
-        this.schemaNames = ImmutableSet.copyOf(config.getAllRepositories().keySet());
 
         EnumMap<Table, GitTableReader<?>> readerMap = new EnumMap<>(Table.class);
         for (Table table : Table.values()) {
@@ -127,15 +126,25 @@ public class GitClient
         this.tables = tableBuilder.buildOrThrow();
     }
 
+    GitClient(GitConfig config, TypeManager typeManager)
+    {
+        this(config, new RepositoryRegistry(requireNonNull(config, "config is null")), typeManager);
+    }
+
     public Set<String> getSchemaNames()
     {
-        return schemaNames;
+        return registry.getSchemaNames();
+    }
+
+    public boolean hasSchema(String schemaName)
+    {
+        return registry.hasSchema(schemaName);
     }
 
     public Set<String> getTableNames(String schema)
     {
         requireNonNull(schema, "schema is null");
-        if (!schemaNames.contains(schema)) {
+        if (!registry.hasSchema(schema)) {
             return Set.of();
         }
         return tables.keySet();
@@ -145,7 +154,7 @@ public class GitClient
     {
         requireNonNull(schema, "schema is null");
         requireNonNull(tableName, "tableName is null");
-        if (!schemaNames.contains(schema)) {
+        if (!registry.hasSchema(schema)) {
             return null;
         }
         return tables.get(tableName);

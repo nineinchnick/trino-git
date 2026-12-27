@@ -21,6 +21,7 @@ import io.airlift.json.JsonCodecFactory;
 import io.airlift.json.JsonModule;
 import io.trino.block.BlockJsonSerde;
 import io.trino.plugin.base.TypeDeserializerModule;
+import io.trino.spi.HostAddress;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockEncodingSerde;
 import io.trino.spi.connector.SchemaTableName;
@@ -169,7 +170,8 @@ public class TestGitJsonSerialization
         assertThat(codec.fromJson(codec.toJson(versionedTimeHandle))).isEqualTo(versionedTimeHandle);
 
         GitTableHandle pinnedFilesHandle = new GitTableHandle("default", "files", TupleDomain.all())
-                .withPinnedCommitId(Optional.of("0123456789abcdef0123456789abcdef01234567"));
+                .withPinnedCommitId(Optional.of("0123456789abcdef0123456789abcdef01234567"))
+                .withRegistrationId(Optional.of("dyn:reg-123"));
         assertThat(codec.fromJson(codec.toJson(pinnedFilesHandle))).isEqualTo(pinnedFilesHandle);
 
         JsonCodec<GitInsertTableHandle> insertCodec = codecFactory.jsonCodec(GitInsertTableHandle.class);
@@ -180,6 +182,7 @@ public class TestGitJsonSerialization
                 .setTargetBranchRef(Optional.of("refs/heads/feature"))
                 .setExpectedOldOid(Optional.of("0123456789abcdef0123456789abcdef01234567"))
                 .setMaxWritePayloadBytes(1024 * 1024)
+                .setRegistrationId(Optional.of("dyn:reg-123"))
                 .build();
         assertThat(insertCodec.fromJson(insertCodec.toJson(insertHandle))).isEqualTo(insertHandle);
 
@@ -214,14 +217,35 @@ public class TestGitJsonSerialization
         assertThat(ptfCodec.fromJson(ptfCodec.toJson(ptfHandle))).isEqualTo(ptfHandle);
 
         JsonCodec<GitSplit> splitCodec = codecFactory.jsonCodec(GitSplit.class);
-        GitSplit grepSplit = GitSplit.builder(new SchemaTableName("default", GitTableFunctionSpec.Kind.GREP.syntheticTableName()), Snapshot.latest(3))
+        DynamicRepositorySpec dynamicSpec = DynamicRepositorySpec.builder("dynamic_repo", "https://example.com/dynamic.git", RepositoryMode.PARTIAL_CLONE)
+                .setRegistrationId("dyn:test-1")
+                .setCredentialProfileName(Optional.of("gh"))
+                .setFetchRefspecs(List.of("+refs/heads/*:refs/heads/*"))
+                .setFetchIntervalMillis(30_000L)
+                .setCloneDepth(OptionalInt.of(10))
+                .setFilter(Optional.of("blob:none"))
+                .setManaged(false)
+                .build();
+        GitSplit grepSplit = GitSplit.builder(new SchemaTableName("dynamic_repo", GitTableFunctionSpec.Kind.GREP.syntheticTableName()), Snapshot.latest(3))
                 .setCommitIds(Optional.of(List.of("0123456789abcdef0123456789abcdef01234567")))
                 .setPaths(Optional.of(List.of("README.md", "docs/guide.md")))
                 .setObjectIds(Optional.of(List.of(
                         "1111111111111111111111111111111111111111",
                         "2222222222222222222222222222222222222222")))
                 .setSplitAffinity(false)
+                .setRepositorySpec(Optional.of(dynamicSpec))
                 .build();
-        assertThat(splitCodec.fromJson(splitCodec.toJson(grepSplit))).isEqualTo(grepSplit);
+        String splitJson = splitCodec.toJson(grepSplit);
+        assertThat(splitJson).doesNotContain("retainedSizeInBytes");
+        assertThat(splitCodec.fromJson(splitJson)).isEqualTo(grepSplit);
+
+        // coordinator-pinned managed split reports isRemotelyAccessible() == false and omits affinity key
+        GitSplit localSplit = GitSplit.builder(new SchemaTableName("managed_repo", "files"), Snapshot.latest(1))
+                .setSplitAffinity(true)
+                .setAddresses(List.of(HostAddress.fromParts("127.0.0.1", 8080)))
+                .build();
+        assertThat(localSplit.isRemotelyAccessible()).isFalse();
+        assertThat(localSplit.getAffinityKey()).isEmpty();
+        assertThat(splitCodec.fromJson(splitCodec.toJson(localSplit))).isEqualTo(localSplit);
     }
 }

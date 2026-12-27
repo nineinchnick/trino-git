@@ -48,15 +48,37 @@ final class RepositoriesConfigFile
 
     private RepositoriesConfigFile() {}
 
+    record LoadedConfig(
+            Map<String, RepositorySpec> specs,
+            Map<String, RepositoryCredentials> profiles,
+            Map<String, List<String>> profileAllowedUrlPrefixes) {}
+
     static Map<String, RepositorySpec> load(
             Path file,
             GitConfig defaults,
             RepositoryCredentials defaultCredentials)
     {
-        return load(file, defaults, defaultCredentials, System::getenv);
+        return loadWithProfiles(file, defaults, defaultCredentials, System::getenv).specs();
     }
 
     static Map<String, RepositorySpec> load(
+            Path file,
+            GitConfig defaults,
+            RepositoryCredentials defaultCredentials,
+            Function<String, String> envLookup)
+    {
+        return loadWithProfiles(file, defaults, defaultCredentials, envLookup).specs();
+    }
+
+    static LoadedConfig loadWithProfiles(
+            Path file,
+            GitConfig defaults,
+            RepositoryCredentials defaultCredentials)
+    {
+        return loadWithProfiles(file, defaults, defaultCredentials, System::getenv);
+    }
+
+    static LoadedConfig loadWithProfiles(
             Path file,
             GitConfig defaults,
             RepositoryCredentials defaultCredentials,
@@ -79,14 +101,31 @@ final class RepositoriesConfigFile
         checkArgument(document != null, "git.repositories-file must contain a JSON object: %s", file);
 
         ImmutableMap.Builder<String, RepositoryCredentials> profilesBuilder = ImmutableMap.builder();
+        ImmutableMap.Builder<String, List<String>> allowedPrefixesBuilder = ImmutableMap.builder();
         for (Map.Entry<String, CredentialProfile> entry : document.credentials().entrySet()) {
             String profileName = entry.getKey();
             checkArgument(!profileName.isBlank() && !ANONYMOUS_PROFILE.equalsIgnoreCase(profileName),
                     "Invalid credential profile name: %s",
                     profileName);
-            profilesBuilder.put(profileName, toCredentials(entry.getValue(), envLookup));
+            CredentialProfile profile = entry.getValue();
+            profilesBuilder.put(profileName, toCredentials(profile, envLookup));
+            List<String> prefixes = profile.allowedUrlPrefixes();
+            if (prefixes != null) {
+                for (String prefix : prefixes) {
+                    checkArgument(prefix != null && !prefix.isBlank(),
+                            "Credential profile '%s' allowedUrlPrefixes must not contain null or blank entries",
+                            profileName);
+                }
+                allowedPrefixesBuilder.put(profileName, prefixes.stream()
+                        .map(prefix -> resolveEnv(prefix, envLookup).strip())
+                        .toList());
+            }
+            else {
+                allowedPrefixesBuilder.put(profileName, List.of());
+            }
         }
         Map<String, RepositoryCredentials> profiles = profilesBuilder.buildOrThrow();
+        Map<String, List<String>> allowedPrefixes = allowedPrefixesBuilder.buildOrThrow();
 
         ImmutableMap.Builder<String, RepositorySpec> specs = ImmutableMap.builder();
         for (Map.Entry<String, RepositoryEntry> entry : document.repositories().entrySet()) {
@@ -145,15 +184,19 @@ final class RepositoriesConfigFile
             }
 
             RepositoryCredentials credentials;
+            Optional<String> credentialProfileName;
             if (repo.credentials() == null) {
                 credentials = defaultCredentials;
+                credentialProfileName = Optional.empty();
             }
             else if (ANONYMOUS_PROFILE.equalsIgnoreCase(repo.credentials())) {
                 credentials = RepositoryCredentials.EMPTY;
+                credentialProfileName = Optional.of(ANONYMOUS_PROFILE);
             }
             else {
                 credentials = profiles.get(repo.credentials());
                 checkArgument(credentials != null, "Unknown credentials profile '%s' referenced by repository '%s'", repo.credentials(), schemaName);
+                credentialProfileName = Optional.of(repo.credentials());
             }
 
             specs.put(schemaName, RepositorySpec.builder(schemaName, url)
@@ -165,9 +208,10 @@ final class RepositoriesConfigFile
                     .setWritable(writable)
                     .setProtectedBranches(protectedBranches)
                     .setCredentials(credentials)
+                    .setCredentialProfileName(credentialProfileName)
                     .build());
         }
-        return specs.buildOrThrow();
+        return new LoadedConfig(specs.buildOrThrow(), profiles, allowedPrefixes);
     }
 
     private static RepositoryCredentials toCredentials(CredentialProfile profile, Function<String, String> envLookup)
@@ -264,6 +308,7 @@ final class RepositoriesConfigFile
         private final Integer httpProxyPort;
         private final String httpProxyUsername;
         private final String httpProxyPassword;
+        private final List<String> allowedUrlPrefixes;
 
         @JsonCreator
         CredentialProfile(
@@ -280,7 +325,8 @@ final class RepositoriesConfigFile
                 @JsonProperty("httpProxyHost") String httpProxyHost,
                 @JsonProperty("httpProxyPort") Integer httpProxyPort,
                 @JsonProperty("httpProxyUsername") String httpProxyUsername,
-                @JsonProperty("httpProxyPassword") String httpProxyPassword)
+                @JsonProperty("httpProxyPassword") String httpProxyPassword,
+                @JsonProperty("allowedUrlPrefixes") List<String> allowedUrlPrefixes)
         {
             this.username = username;
             this.password = password;
@@ -296,6 +342,7 @@ final class RepositoriesConfigFile
             this.httpProxyPort = httpProxyPort;
             this.httpProxyUsername = httpProxyUsername;
             this.httpProxyPassword = httpProxyPassword;
+            this.allowedUrlPrefixes = allowedUrlPrefixes;
         }
 
         public String username()
@@ -366,6 +413,11 @@ final class RepositoriesConfigFile
         public String httpProxyPassword()
         {
             return httpProxyPassword;
+        }
+
+        public List<String> allowedUrlPrefixes()
+        {
+            return allowedUrlPrefixes;
         }
     }
 

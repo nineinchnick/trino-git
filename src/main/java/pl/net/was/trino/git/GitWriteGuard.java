@@ -80,9 +80,10 @@ public final class GitWriteGuard
     private final boolean allowAutoCommitMessage;
     private final boolean includeQueryIdTrailer;
     private final long maxWritePayloadBytes;
+    private final GitBranchAccessControl branchAccessControl;
 
     @Inject
-    public GitWriteGuard(GitConfig config)
+    public GitWriteGuard(GitConfig config, GitBranchAccessControl branchAccessControl)
     {
         requireNonNull(config, "config is null");
         this.allowWrites = config.isAllowWrites();
@@ -92,6 +93,12 @@ public final class GitWriteGuard
         this.allowAutoCommitMessage = config.isAllowAutoCommitMessage();
         this.includeQueryIdTrailer = config.isIncludeQueryIdTrailer();
         this.maxWritePayloadBytes = config.getMaxWritePayloadBytes().toBytes();
+        this.branchAccessControl = requireNonNull(branchAccessControl, "branchAccessControl is null");
+    }
+
+    GitWriteGuard(GitConfig config)
+    {
+        this(config, new GitBranchAccessControl(requireNonNull(config, "config is null")));
     }
 
     public void requireWritable(RepositorySpec spec)
@@ -154,6 +161,20 @@ public final class GitWriteGuard
                     NOT_SUPPORTED,
                     "Write operations are not supported on shallow or partial-clone repository '%s'".formatted(spec.schemaName()));
         }
+    }
+
+    public void checkBranchAccess(
+            ConnectorSession session,
+            RepositorySpec spec,
+            String fullRefName,
+            boolean isDelete,
+            boolean isForce)
+    {
+        requireNonNull(session, "session is null");
+        requireNonNull(spec, "spec is null");
+        validateFullRefName(fullRefName);
+        branchAccessControl.checkCanMutateBranch(session, spec.schemaName(), fullRefName, isDelete, isForce);
+        checkProtectedBranch(spec, fullRefName, isDelete, isForce);
     }
 
     public void checkProtectedBranch(RepositorySpec spec, String fullRefName, boolean isDelete, boolean isForce)
@@ -377,6 +398,49 @@ public final class GitWriteGuard
             return normalized + "\n" + trailerLine + "\n";
         }
         return normalized + "\n\n" + trailerLine + "\n";
+    }
+
+    static String stripQueryIdTrailers(String message)
+    {
+        if (message == null || message.isEmpty()) {
+            return "";
+        }
+        String normalized = message.replace("\r\n", "\n").replace('\r', '\n');
+        List<FooterLine> footers = FooterLine.fromMessage(normalized.endsWith("\n") ? normalized : normalized + "\n");
+        boolean hasQueryIdFooter = footers.stream()
+                .anyMatch(footer -> QUERY_ID_TRAILER_KEY.equalsIgnoreCase(footer.getKey()));
+        if (!hasQueryIdFooter) {
+            return normalized.stripTrailing();
+        }
+        String[] lines = normalized.split("\n", -1);
+        int end = lines.length;
+        while (end > 0 && lines[end - 1].isEmpty()) {
+            end--;
+        }
+        // walk backwards over the footer block only
+        int footerStart = end;
+        while (footerStart > 0 && !lines[footerStart - 1].isEmpty()) {
+            footerStart--;
+        }
+        StringBuilder result = new StringBuilder();
+        for (int i = 0; i < footerStart; i++) {
+            if (i > 0) {
+                result.append('\n');
+            }
+            result.append(lines[i]);
+        }
+        for (int i = footerStart; i < end; i++) {
+            String line = lines[i];
+            int colon = line.indexOf(':');
+            if (colon > 0 && QUERY_ID_TRAILER_KEY.equalsIgnoreCase(line.substring(0, colon).strip())) {
+                continue;
+            }
+            if (!result.isEmpty()) {
+                result.append('\n');
+            }
+            result.append(line);
+        }
+        return result.toString().stripTrailing();
     }
 
     public static void validatePath(String path)

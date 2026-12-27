@@ -109,7 +109,8 @@ Unknown or duplicate JSON keys are rejected. Set `"credentials": "none"` on a re
   "credentials": {
     "github": {
       "username": "x-access-token",
-      "password": "${ENV:GITHUB_TOKEN}"
+      "password": "${ENV:GITHUB_TOKEN}",
+      "allowedUrlPrefixes": ["https://github.com/org/"]
     },
     "corp_ssh": {
       "sshPrivateKeyPath": "/etc/trino/id_ed25519",
@@ -537,9 +538,81 @@ When both `git.allow-writes=true` and repository `writable=true` are enabled, th
 
 # Procedures
 
-* `CALL git.system.refresh()` - makes every node fetch new commits the next time it reads a repository,
+* `CALL git.system.refresh([schema_name])` - makes every node fetch new commits the next time it reads a repository,
   without waiting for `git.fetch-interval`. Pass a schema name, like `CALL git.system.refresh('default')`,
   to refresh only that repository.
+
+When `git.allow-writes=true` and repository `writable=true` are enabled, the connector also exposes high-level in-core Git workflow procedures on the coordinator under the repository lock:
+
+* `CALL git.system.commit_file(schema, branch, path, content, message[, mode => '100644', push => ...])` - upserts a file on `branch` in a single atomic commit.
+* `CALL git.system.delete_file(schema, branch, path, message[, push => ...])` - deletes an existing file on `branch` in a single atomic commit.
+* `CALL git.system.create_branch(schema, branch[, from_ref => 'HEAD', push => ...])` - creates a new branch pointing to `from_ref`.
+* `CALL git.system.delete_branch(schema, branch[, force => false, push => ...])` - deletes a branch (requires `force => true` if unmerged into `HEAD`; always enforces protected branches).
+* `CALL git.system.create_tag(schema, tag[, target_ref => 'HEAD', message => NULL, push => ...])` - creates a lightweight (`message IS NULL`) or annotated tag.
+* `CALL git.system.merge(schema, source_ref, target_branch[, strategy => 'recursive', fast_forward => 'allow', message => NULL, push => ...])` - performs an in-core fast-forward or 3-way merge (`recursive`, `resolve`, `ours`, `theirs`; `fast_forward` in `allow`, `only`, `no`). Conflicts fail with `GIT_MERGE_CONFLICT` listing the unmerged paths.
+* `CALL git.system.cherry_pick(schema, commit_id, target_branch[, push => ...])` - applies a non-merge commit onto `target_branch` via in-core 3-way merge.
+* `CALL git.system.revert(schema, commit_id, target_branch[, push => ...])` - reverts a non-merge commit onto `target_branch` via in-core 3-way merge.
+* `CALL git.system.push(schema[, ref => NULL, force_with_lease => false])` - atomically pushes staged (`push => false`) refs to the remote with compare-and-swap expected-OID leases (`force_with_lease => true` requires `git.allow-force-push=true` and `SET SESSION git.allow_force_update = true`).
+* `CALL git.system.gc(schema[, prune_now => false])` - runs repository garbage collection under the repository lock and builds commit-graph and pack bitmap indexes (rejected while unpushed pending writes, staging refs, or active pinned transaction snapshots exist).
+
+When `push` is omitted (or `NULL`), procedures default to the `git.push` session property (`true` on `remote_clone`, `false` on `local_direct`). Remember that Trino SQL `CALL` statements do not mix positional and named arguments; use all positional or all named (`arg => value`) arguments. Each procedure also enforces the corresponding table privileges on the target schema (`commit_file`: `INSERT` + `UPDATE` on `files`; `delete_file`: `DELETE` on `files`; `create_branch`: `INSERT` on `branches`; `delete_branch`: `DELETE` on `branches`; `create_tag`: `INSERT` on `tags`; `merge`/`cherry_pick`/`revert`: `UPDATE` on `branches`; `push`: `INSERT`/`UPDATE`/`DELETE` on each pending ref's table; `gc`: `OWNERSHIP` on `objects`).
+
+# Dynamic Repository DDL (`CREATE SCHEMA` / `DROP SCHEMA`)
+
+When `git.allow-writes=true` is enabled, operators can register and remove repository schemas at runtime without restarting Trino:
+
+```sql
+-- Initialize a new managed bare repository under <git.cache-directory>/catalogs/<catalog>/managed/
+CREATE SCHEMA git.sandbox WITH (default_branch = 'main', protected_branches = ARRAY['release/*']);
+
+-- Register an external remote repository referencing a named credential profile from git.repositories-file
+CREATE SCHEMA git.service_a WITH (
+  url = 'https://github.com/org/service-a.git',
+  credential_profile = 'github',
+  clone_mode = 'remote_clone',
+  writable = true
+);
+
+-- Inspect reproducible registration properties
+SHOW CREATE SCHEMA git.service_a;
+
+-- Unregister a dynamic schema (static catalog schemas cannot be dropped)
+DROP SCHEMA git.sandbox CASCADE;
+```
+
+Supported schema properties: `url` (query strings and fragments are rejected for dynamic registrations), `local_path` (requires `file` in `git.allowed-schemes`), `writable`, `clone_mode`, `default_branch` (managed repositories only), `credential_profile` (defaults to `'none'` / anonymous; named profiles from `git.repositories-file` must declare non-empty `allowedUrlPrefixes` matching the target URL; raw secrets are never accepted in SQL DDL), `protected_branches`, `fetch_refspecs`, `fetch_interval`, `clone_depth`, and `filter`. Dynamic schemas persist atomically per catalog to `git.registry-file` (default `<git.cache-directory>/catalogs/<catalog>/.trino-repositories.json`) and propagate non-secret repository metadata to workers inside `GitSplit`.
+
+Managed repositories are stored locally on the coordinator and pin read splits to the coordinator node (`isRemotelyAccessible() == false`). On multi-node clusters where `node-scheduler.include-coordinator=false`, either enable `node-scheduler.include-coordinator=true` or mount a shared filesystem at `git.cache-directory` across all nodes and set `git.shared-managed-storage=true`.
+
+# Governance, Signing, and Tracing
+
+* **Access control:** Set `git.security` to `system` (default), `allow-all`, `read-only`, or `file` (standard Trino `security.config-file`). Set `git.branch-access-control-file` to enforce first-match user/group/schema/branch rules for `write`, `force_push`, and `delete` branch operations (default-deny when configured; omitting `privileges` matches all three privileges, while an explicit empty `privileges` array is rejected):
+  ```json
+  {
+    "rules": [
+      {
+        "group": "release-engineers",
+        "schema": ".*",
+        "branch": "main",
+        "privileges": ["write"],
+        "allow": true
+      },
+      {
+        "user": ".*",
+        "branch": "feature/*",
+        "privileges": ["write", "force_push", "delete"],
+        "allow": true
+      },
+      {
+        "user": ".*",
+        "branch": "*",
+        "allow": false
+      }
+    ]
+  }
+  ```
+* **SSH commit/tag signing & verification:** Configure `git.signing-format=ssh`, `git.signing-key-path`, optional `git.signing-key-passphrase`, `git.sign-commits=true`, and/or `git.sign-tags=true` to sign commits and annotated tags (lightweight tags have no tag object to sign) with JGit's built-in Apache SSHD signer. Configure `git.allowed-signers-file` (and optional `git.revoked-signers-file`) to verify commit and annotated tag signatures with `SELECT git.system.verify_signature(schema, ref_or_oid)` (returns `'good'`, `'bad'`, `'expired'`, `'unsigned'`, `'unconfigured'`, `'unsupported_format'`, or `'unsupported_object'`; missing or unreadable configured signer/revocation policy files fail closed).
+* **OpenTelemetry tracing:** Uses Trino's injected `Tracer` to emit `git.clone`, `git.fetch`, `git.push`, `git.gc`, `git.walk`, and `git.diff` spans with non-secret attributes (`git.schema`, `git.mode`, operation counts) and sanitized error status on failure.
 
 # Limitations
 

@@ -17,6 +17,9 @@ import com.google.common.collect.AbstractIterator;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterators;
 import com.google.inject.Inject;
+import io.trino.spi.HostAddress;
+import io.trino.spi.Node;
+import io.trino.spi.NodeManager;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ConnectorSession;
@@ -40,6 +43,7 @@ import org.eclipse.jgit.treewalk.TreeWalk;
 import java.io.IOException;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -69,14 +73,49 @@ public class GitSplitManager
 
     private final PinnedSnapshots pinnedSnapshots;
     private final GitRepositoryManager repositoryManager;
+    private final GitTracing tracing;
+    private final Optional<NodeManager> nodeManager;
+    private final Optional<Node> currentNode;
+    private final boolean sharedManagedStorage;
     private final int commitsPerSplit;
     private final boolean splitAffinity;
 
     @Inject
-    public GitSplitManager(PinnedSnapshots pinnedSnapshots, GitRepositoryManager repositoryManager, GitConfig config)
+    public GitSplitManager(
+            PinnedSnapshots pinnedSnapshots,
+            GitRepositoryManager repositoryManager,
+            GitConfig config,
+            GitTracing tracing,
+            NodeManager nodeManager,
+            Node currentNode)
+    {
+        this(pinnedSnapshots,
+                repositoryManager,
+                config,
+                tracing,
+                Optional.of(requireNonNull(nodeManager, "nodeManager is null")),
+                Optional.of(requireNonNull(currentNode, "currentNode is null")));
+    }
+
+    GitSplitManager(PinnedSnapshots pinnedSnapshots, GitRepositoryManager repositoryManager, GitConfig config)
+    {
+        this(pinnedSnapshots, repositoryManager, config, GitTracing.noop(), Optional.empty(), Optional.empty());
+    }
+
+    private GitSplitManager(
+            PinnedSnapshots pinnedSnapshots,
+            GitRepositoryManager repositoryManager,
+            GitConfig config,
+            GitTracing tracing,
+            Optional<NodeManager> nodeManager,
+            Optional<Node> currentNode)
     {
         this.pinnedSnapshots = requireNonNull(pinnedSnapshots, "pinnedSnapshots is null");
         this.repositoryManager = requireNonNull(repositoryManager, "repositoryManager is null");
+        this.tracing = requireNonNull(tracing, "tracing is null");
+        this.nodeManager = requireNonNull(nodeManager, "nodeManager is null");
+        this.currentNode = requireNonNull(currentNode, "currentNode is null");
+        this.sharedManagedStorage = config.isSharedManagedStorage();
         this.commitsPerSplit = config.getCommitsPerSplit();
         this.splitAffinity = config.isSplitAffinity();
     }
@@ -90,25 +129,44 @@ public class GitSplitManager
             Constraint constraint)
     {
         GitTableHandle table = (GitTableHandle) connectorTableHandle;
-        RepositorySpec spec = repositoryManager.getRepositorySpec(table.schemaName());
+        RepositorySpec spec = repositoryManager.requireCurrentRegistration(table.schemaName(), table.registrationId());
+        List<HostAddress> splitAddresses = resolveSplitAddresses(spec);
         boolean includePinnedRefsInSplits = pinnedSnapshots.usesScalarFunctions(session.getQueryId());
         if (table.tableFunction().isPresent()) {
             GitTableFunctionSpec functionSpec = table.tableFunction().orElseThrow();
             validateTableFunctionPartialCloneSupport(spec, new GitRepositoryManager.RepositoryCapabilities(spec.filter(), spec.cloneDepth().isPresent()), functionSpec, List.of());
-            Snapshot snapshot = pinnedSnapshots.get((GitTransactionHandle) transaction, table.schemaName());
-            return getTableFunctionSplitSource(table, functionSpec, spec, snapshot, includePinnedRefsInSplits);
+            Snapshot snapshot = pinnedSnapshots.get((GitTransactionHandle) transaction, spec);
+            return getTableFunctionSplitSource(table, functionSpec, spec, splitAddresses, snapshot, includePinnedRefsInSplits);
         }
         GitClient.Table gitTable = GitClient.Table.fromName(table.tableName());
         validatePartialCloneSupport(spec, new GitRepositoryManager.RepositoryCapabilities(spec.filter(), spec.cloneDepth().isPresent()), gitTable, List.of());
-        Snapshot snapshot = pinnedSnapshots.get((GitTransactionHandle) transaction, table.schemaName());
+        Snapshot snapshot = pinnedSnapshots.get((GitTransactionHandle) transaction, spec);
         if (spec.mode() == RepositoryMode.LOCAL_DIRECT) {
-            Repository repository = repositoryManager.getRepository(table.schemaName(), snapshot).getRepository();
-            validatePartialCloneSupport(spec, GitRepositoryManager.inspectRepository(repository, spec), gitTable, List.of());
+            try (GitRepositoryManager.RepositoryLease lease = repositoryManager.openRepositoryLease(spec, snapshot, Optional.empty())) {
+                validatePartialCloneSupport(spec, GitRepositoryManager.inspectRepository(lease.repository(), spec), gitTable, List.of());
+            }
         }
         if (!usesDynamicFilter(gitTable, dynamicFilterColumns)) {
-            return getSplitSource(table, snapshot, DynamicFilterSnapshot.EMPTY, includePinnedRefsInSplits);
+            return getSplitSource(table, spec, splitAddresses, snapshot, DynamicFilterSnapshot.EMPTY, includePinnedRefsInSplits);
         }
-        return new GitDynamicFilteringSplitSource(dynamicFilterSnapshot -> getSplitSource(table, snapshot, dynamicFilterSnapshot, includePinnedRefsInSplits));
+        return new GitDynamicFilteringSplitSource(dynamicFilterSnapshot -> getSplitSource(table, spec, splitAddresses, snapshot, dynamicFilterSnapshot, includePinnedRefsInSplits));
+    }
+
+    private List<HostAddress> resolveSplitAddresses(RepositorySpec spec)
+    {
+        if (!spec.managed() || sharedManagedStorage || nodeManager.isEmpty() || currentNode.isEmpty()) {
+            return List.of();
+        }
+        Node coordinator = currentNode.orElseThrow();
+        boolean coordinatorIsWorker = nodeManager.orElseThrow().getWorkerNodes().stream()
+                .anyMatch(node -> node.getNodeIdentifier().equals(coordinator.getNodeIdentifier()));
+        if (!coordinatorIsWorker) {
+            throw new TrinoException(
+                    NOT_SUPPORTED,
+                    "Managed repository schema '%s' is stored locally on the coordinator and cannot be read by remote workers; enable node-scheduler.include-coordinator=true or configure shared storage with git.shared-managed-storage=true"
+                            .formatted(spec.schemaName()));
+        }
+        return List.of(coordinator.getHostAndPort());
     }
 
     private static final int GREP_PATHS_PER_SPLIT = 256;
@@ -169,16 +227,19 @@ public class GitSplitManager
             GitTableHandle table,
             GitTableFunctionSpec functionSpec,
             RepositorySpec spec,
+            List<HostAddress> splitAddresses,
             Snapshot snapshot,
             boolean includePinnedRefsInSplits)
     {
         if (table.constraint().isNone()) {
             return new FixedSplitSource(List.of());
         }
-        Repository repository = repositoryManager.getRepository(table.schemaName(), snapshot).getRepository();
-        validateTableFunctionPartialCloneSupport(spec, GitRepositoryManager.inspectRepository(repository, spec), functionSpec, List.of());
-        Snapshot singleSplitSnapshot = includePinnedRefsInSplits ? snapshot : Snapshot.latest(snapshot.refreshGeneration());
+        GitRepositoryManager.RepositoryLease lease = repositoryManager.openRepositoryLease(spec, snapshot, Optional.empty());
+        boolean transferredLease = false;
         try {
+            Repository repository = lease.repository();
+            validateTableFunctionPartialCloneSupport(spec, GitRepositoryManager.inspectRepository(repository, spec), functionSpec, List.of());
+            Snapshot singleSplitSnapshot = includePinnedRefsInSplits ? snapshot : Snapshot.latest(snapshot.refreshGeneration());
             List<Ref> refs = snapshot.getRefs(repository);
             return switch (functionSpec.kind()) {
                 case LOG -> {
@@ -190,7 +251,7 @@ public class GitSplitManager
                     if (functionSpec.fromRef().isPresent()) {
                         ids.add(resolveCommitExpression(repository, refs, functionSpec.fromRef().orElseThrow()));
                     }
-                    yield new FixedSplitSource(List.of(newSplit(table, Optional.of(ids.build()), Optional.empty(), singleSplitSnapshot)));
+                    yield new FixedSplitSource(List.of(newSplit(table, spec, splitAddresses, Optional.of(ids.build()), Optional.empty(), singleSplitSnapshot)));
                 }
                 case DIFF -> {
                     String toCommit = resolveCommitExpression(repository, refs, functionSpec.toRef().orElseThrow());
@@ -205,26 +266,33 @@ public class GitSplitManager
                     else {
                         oldCommit = resolveCommitExpression(repository, refs, fromRef);
                     }
-                    yield new FixedSplitSource(List.of(newSplit(table, Optional.of(List.of(toCommit, oldCommit)), Optional.empty(), singleSplitSnapshot)));
+                    yield new FixedSplitSource(List.of(newSplit(table, spec, splitAddresses, Optional.of(List.of(toCommit, oldCommit)), Optional.empty(), singleSplitSnapshot)));
                 }
                 case BLAME, TREE -> {
                     Optional<String> targetCommit = resolveOptionalCommit(repository, refs, functionSpec.toRef().orElseThrow());
                     if (targetCommit.isEmpty()) {
                         yield new FixedSplitSource(List.of());
                     }
-                    yield new FixedSplitSource(List.of(newSplit(table, Optional.of(List.of(targetCommit.orElseThrow())), Optional.empty(), singleSplitSnapshot)));
+                    yield new FixedSplitSource(List.of(newSplit(table, spec, splitAddresses, Optional.of(List.of(targetCommit.orElseThrow())), Optional.empty(), singleSplitSnapshot)));
                 }
                 case GREP -> {
                     Optional<String> targetCommit = resolveOptionalCommit(repository, refs, functionSpec.toRef().orElseThrow());
                     if (targetCommit.isEmpty()) {
                         yield new FixedSplitSource(List.of());
                     }
-                    yield buildGrepSplits(table, functionSpec, repository, targetCommit.orElseThrow(), singleSplitSnapshot);
+                    ConnectorSplitSource source = buildGrepSplits(table, spec, splitAddresses, functionSpec, lease, targetCommit.orElseThrow(), singleSplitSnapshot);
+                    transferredLease = true;
+                    yield source;
                 }
             };
         }
         catch (IOException e) {
             throw new TrinoException(GIT_READ_ERROR, "Failed to plan table function " + functionSpec.kind(), e);
+        }
+        finally {
+            if (!transferredLease) {
+                lease.close();
+            }
         }
     }
 
@@ -232,15 +300,20 @@ public class GitSplitManager
 
     private ConnectorSplitSource buildGrepSplits(
             GitTableHandle table,
+            RepositorySpec spec,
+            List<HostAddress> splitAddresses,
             GitTableFunctionSpec functionSpec,
-            Repository repository,
+            GitRepositoryManager.RepositoryLease lease,
             String targetCommitId,
             Snapshot splitSnapshot)
             throws IOException
     {
+        Repository repository = lease.repository();
+        Optional<DynamicRepositorySpec> dynamicSpec = toDynamicSplitSpec(spec);
         Optional<GlobMatcher> globMatcher = functionSpec.pathGlob().map(GlobMatcher::compile);
         Optional<Set<String>> discretePaths = getPaths(table.constraint(), "path").map(Set::copyOf);
         Optional<String> pathPrefix = GitMetadata.getPathPrefix(table.constraint(), "path");
+        GitTracing.AsyncSpan span = tracing.startAsyncSpan("git.walk", spec.schemaName(), Map.of("git.table", table.tableName()));
         RevWalk walk = new RevWalk(repository);
         TreeWalk treeWalk = null;
         try {
@@ -294,18 +367,27 @@ public class GitSplitManager
                                 .setPaths(Optional.of(paths.build()))
                                 .setObjectIds(Optional.of(objectIds.build()))
                                 .setSplitAffinity(splitAffinity)
+                                .setRepositorySpec(dynamicSpec)
+                                .setAddresses(splitAddresses)
                                 .build();
                     });
-            return new LazySplitSource(splits, () -> {
+            return new LazySplitSource(splits, span, () -> {
                 try {
                     activeTreeWalk.close();
                 }
                 finally {
-                    walk.close();
+                    try {
+                        walk.close();
+                    }
+                    finally {
+                        lease.close();
+                    }
                 }
             });
         }
         catch (Throwable t) {
+            span.recordFailure(t);
+            span.close();
             if (treeWalk != null) {
                 treeWalk.close();
             }
@@ -405,13 +487,15 @@ public class GitSplitManager
 
     private ConnectorSplitSource getSplitSource(
             GitTableHandle table,
+            RepositorySpec spec,
+            List<HostAddress> splitAddresses,
             Snapshot snapshot,
             DynamicFilterSnapshot dynamicFilterSnapshot,
             boolean includePinnedRefsInSplits)
     {
         GitClient.Table gitTable = GitClient.Table.fromName(table.tableName());
         if (gitTable.getIdColumn().isEmpty() && gitTable.getPathColumn().isEmpty()) {
-            return new FixedSplitSource(List.of(newSplit(table, Optional.empty(), Optional.empty(), snapshot)));
+            return new FixedSplitSource(List.of(newSplit(table, spec, splitAddresses, Optional.empty(), Optional.empty(), snapshot)));
         }
 
         TupleDomain<GitColumnHandle> dynamicPredicate = dynamicFilterSnapshot.currentPredicate().transformKeys(GitColumnHandle.class::cast);
@@ -432,12 +516,14 @@ public class GitSplitManager
             if (requestedIds.isEmpty()) {
                 return new FixedSplitSource(List.of());
             }
-            Repository repository = repositoryManager.getRepository(table.schemaName(), snapshot).getRepository();
-            List<String> existingIds = filterExistingObjects(repository, requestedIds);
+            List<String> existingIds;
+            try (GitRepositoryManager.RepositoryLease lease = repositoryManager.openRepositoryLease(spec, snapshot, Optional.empty())) {
+                existingIds = filterExistingObjects(lease.repository(), requestedIds);
+            }
             if (existingIds.isEmpty()) {
                 return new FixedSplitSource(List.of());
             }
-            return new LazySplitSource(splits(table, compactSplitSnapshot, Optional.empty(), existingIds.iterator()), () -> {});
+            return new LazySplitSource(splits(table, spec, splitAddresses, compactSplitSnapshot, Optional.empty(), existingIds.iterator()), null, () -> {});
         }
         if (gitTable == GitClient.Table.FILES) {
             if (table.pinnedCommitId().isPresent()) {
@@ -445,17 +531,19 @@ public class GitSplitManager
                 if (pinnedId.equals(ObjectId.zeroId().getName())) {
                     return new FixedSplitSource(List.of());
                 }
-                return new FixedSplitSource(List.of(newSplit(table, Optional.of(List.of(pinnedId)), dynamicPaths, compactSplitSnapshot)));
+                return new FixedSplitSource(List.of(newSplit(table, spec, splitAddresses, Optional.of(List.of(pinnedId)), dynamicPaths, compactSplitSnapshot)));
             }
-            Repository repository = repositoryManager.getRepository(table.schemaName(), snapshot).getRepository();
-            Optional<String> commitId = resolveFilesCommit(table.schemaName(), repository, snapshot, table.version());
+            Optional<String> commitId;
+            try (GitRepositoryManager.RepositoryLease lease = repositoryManager.openRepositoryLease(spec, snapshot, Optional.empty())) {
+                commitId = resolveFilesCommit(table.schemaName(), lease.repository(), snapshot, table.version());
+            }
             if (commitId.isEmpty()) {
                 return new FixedSplitSource(List.of());
             }
-            return new FixedSplitSource(List.of(newSplit(table, Optional.of(List.of(commitId.orElseThrow())), dynamicPaths, compactSplitSnapshot)));
+            return new FixedSplitSource(List.of(newSplit(table, spec, splitAddresses, Optional.of(List.of(commitId.orElseThrow())), dynamicPaths, compactSplitSnapshot)));
         }
         if (!gitTable.isSplitByCommits()) {
-            return new FixedSplitSource(List.of(newSplit(table, ids, dynamicPaths, snapshot)));
+            return new FixedSplitSource(List.of(newSplit(table, spec, splitAddresses, ids, dynamicPaths, snapshot)));
         }
         // commit-chunked splits carry explicit commit ids, so omit the full refs map unless the query also calls scalar functions
         if (ids.isPresent()) {
@@ -463,36 +551,72 @@ public class GitSplitManager
             if (requestedIds.isEmpty()) {
                 return new FixedSplitSource(List.of());
             }
-            Repository repository = repositoryManager.getRepository(table.schemaName(), snapshot).getRepository();
-            try (RevWalk revWalk = new RevWalk(repository)) {
-                revWalk.setRetainBody(false);
-                List<String> reachableIds = filterReachableCommits(revWalk, snapshot.getRefs(repository), requestedIds);
-                return new LazySplitSource(splits(table, compactSplitSnapshot, dynamicPaths, reachableIds.iterator()), () -> {});
-            }
-            catch (IOException e) {
-                throw new TrinoException(GIT_READ_ERROR, "Failed to read refs", e);
+            try (GitTracing.TraceScope span = tracing.startSpan("git.walk", spec.schemaName(), Map.of("git.table", table.tableName()))) {
+                try (GitRepositoryManager.RepositoryLease lease = repositoryManager.openRepositoryLease(spec, snapshot, Optional.empty());
+                        RevWalk revWalk = new RevWalk(lease.repository())) {
+                    revWalk.setRetainBody(false);
+                    List<String> reachableIds = filterReachableCommits(revWalk, snapshot.getRefs(lease.repository()), requestedIds);
+                    span.setAttribute("git.commits_matched", reachableIds.size());
+                    return new LazySplitSource(splits(table, spec, splitAddresses, compactSplitSnapshot, dynamicPaths, reachableIds.iterator()), null, () -> {});
+                }
+                catch (IOException e) {
+                    TrinoException error = new TrinoException(GIT_READ_ERROR, "Failed to read refs", e);
+                    span.recordFailure(error);
+                    throw error;
+                }
+                catch (Throwable t) {
+                    span.recordFailure(t);
+                    throw t;
+                }
             }
         }
         // the coordinator has a clone with the pinned commits, since it read the refs from it
-        Repository repository = repositoryManager.getRepository(table.schemaName(), snapshot).getRepository();
-        RevWalk revWalk = new RevWalk(repository);
-        revWalk.setRetainBody(false);
+        GitTracing.AsyncSpan span = tracing.startAsyncSpan("git.walk", spec.schemaName(), Map.of("git.table", table.tableName()));
+        GitRepositoryManager.RepositoryLease lease = null;
+        RevWalk revWalk = null;
         try {
-            Iterator<RevCommit> commitIterator = walkCommits(revWalk, snapshot.getRefs(repository), Optional.empty());
+            lease = repositoryManager.openRepositoryLease(spec, snapshot, Optional.empty());
+            revWalk = new RevWalk(lease.repository());
+            revWalk.setRetainBody(false);
+            Iterator<RevCommit> commitIterator = walkCommits(revWalk, snapshot.getRefs(lease.repository()), Optional.empty());
             Iterator<String> allCommitIds = Iterators.transform(commitIterator, RevCommit::getName);
             if (table.limit().isPresent()
                     && (gitTable == GitClient.Table.COMMITS || gitTable == GitClient.Table.COMMIT_STATS)
                     && !GitMetadata.getCommitTimeBounds(table.constraint()).isBounded()) {
                 allCommitIds = limitIterator(allCommitIds, table.limit().orElseThrow());
             }
-            return new LazySplitSource(splits(table, compactSplitSnapshot, dynamicPaths, allCommitIds), revWalk::close);
+            RevWalk activeRevWalk = revWalk;
+            GitRepositoryManager.RepositoryLease activeLease = lease;
+            return new LazySplitSource(splits(table, spec, splitAddresses, compactSplitSnapshot, dynamicPaths, allCommitIds), span, () -> {
+                try {
+                    activeRevWalk.close();
+                }
+                finally {
+                    activeLease.close();
+                }
+            });
         }
         catch (IOException e) {
-            revWalk.close();
-            throw new TrinoException(GIT_READ_ERROR, "Failed to read refs", e);
+            TrinoException error = new TrinoException(GIT_READ_ERROR, "Failed to read refs", e);
+            span.recordFailure(error);
+            span.close();
+            if (revWalk != null) {
+                revWalk.close();
+            }
+            if (lease != null) {
+                lease.close();
+            }
+            throw error;
         }
         catch (Throwable t) {
-            revWalk.close();
+            span.recordFailure(t);
+            span.close();
+            if (revWalk != null) {
+                revWalk.close();
+            }
+            if (lease != null) {
+                lease.close();
+            }
             throw t;
         }
     }
@@ -544,20 +668,41 @@ public class GitSplitManager
         }
     }
 
-    private Iterator<GitSplit> splits(GitTableHandle table, Snapshot snapshot, Optional<List<String>> paths, Iterator<String> commitIds)
+    private Iterator<GitSplit> splits(
+            GitTableHandle table,
+            RepositorySpec spec,
+            List<HostAddress> splitAddresses,
+            Snapshot snapshot,
+            Optional<List<String>> paths,
+            Iterator<String> commitIds)
     {
         return Iterators.transform(
                 Iterators.partition(commitIds, commitsPerSplit),
-                chunk -> newSplit(table, Optional.of(chunk), paths, snapshot));
+                chunk -> newSplit(table, spec, splitAddresses, Optional.of(chunk), paths, snapshot));
     }
 
-    private GitSplit newSplit(GitTableHandle table, Optional<List<String>> commitIds, Optional<List<String>> paths, Snapshot snapshot)
+    private GitSplit newSplit(
+            GitTableHandle table,
+            RepositorySpec spec,
+            List<HostAddress> splitAddresses,
+            Optional<List<String>> commitIds,
+            Optional<List<String>> paths,
+            Snapshot snapshot)
     {
         return GitSplit.builder(table.toSchemaTableName(), snapshot)
                 .setCommitIds(commitIds)
                 .setPaths(paths)
                 .setSplitAffinity(splitAffinity)
+                .setRepositorySpec(toDynamicSplitSpec(spec))
+                .setAddresses(splitAddresses)
                 .build();
+    }
+
+    private Optional<DynamicRepositorySpec> toDynamicSplitSpec(RepositorySpec spec)
+    {
+        return spec.registrationId().startsWith("dyn:")
+                ? Optional.of(spec.toDynamicSplitSpec())
+                : Optional.empty();
     }
 
     private static <T> Iterator<T> limitIterator(Iterator<T> delegate, long limit)
@@ -608,12 +753,15 @@ public class GitSplitManager
             implements ConnectorSplitSource
     {
         private final Iterator<GitSplit> splits;
+        private final GitTracing.AsyncSpan span;
         private final Runnable onClose;
+        private long producedSplits;
         private boolean closed;
 
-        private LazySplitSource(Iterator<GitSplit> splits, Runnable onClose)
+        private LazySplitSource(Iterator<GitSplit> splits, GitTracing.AsyncSpan span, Runnable onClose)
         {
             this.splits = requireNonNull(splits, "splits is null");
+            this.span = span;
             this.onClose = requireNonNull(onClose, "onClose is null");
         }
 
@@ -627,12 +775,22 @@ public class GitSplitManager
                 close();
                 return completedFuture(List.of());
             }
-            int limit = Math.min(maxSize, MAX_SPLITS_PER_BATCH);
-            ImmutableList.Builder<ConnectorSplit> batch = ImmutableList.builder();
-            for (int i = 0; i < limit && splits.hasNext(); i++) {
-                batch.add(splits.next());
+            try {
+                int limit = Math.min(maxSize, MAX_SPLITS_PER_BATCH);
+                ImmutableList.Builder<ConnectorSplit> batch = ImmutableList.builder();
+                for (int i = 0; i < limit && splits.hasNext(); i++) {
+                    batch.add(splits.next());
+                    producedSplits++;
+                }
+                return completedFuture(batch.build());
             }
-            return completedFuture(batch.build());
+            catch (Throwable t) {
+                if (span != null) {
+                    span.recordFailure(t);
+                }
+                close();
+                throw t;
+            }
         }
 
         @Override
@@ -642,13 +800,33 @@ public class GitSplitManager
                 return;
             }
             closed = true;
-            onClose.run();
+            try {
+                onClose.run();
+            }
+            finally {
+                if (span != null) {
+                    span.setAttribute("git.splits_produced", producedSplits);
+                    span.close();
+                }
+            }
         }
 
         @Override
         public synchronized boolean isFinished()
         {
-            return closed || !splits.hasNext();
+            if (closed) {
+                return true;
+            }
+            try {
+                return !splits.hasNext();
+            }
+            catch (Throwable t) {
+                if (span != null) {
+                    span.recordFailure(t);
+                }
+                close();
+                throw t;
+            }
         }
     }
 

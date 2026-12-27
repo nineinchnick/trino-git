@@ -51,6 +51,16 @@ public class TestGitConfig
                 .setUrl(null)
                 .setRepositories(List.of())
                 .setRepositoriesFile(null)
+                .setRegistryFile(null)
+                .setSharedManagedStorage(false)
+                .setBranchAccessControlFile(null)
+                .setSigningFormat(GitSigningService.SigningFormat.NONE)
+                .setSigningKeyPath(null)
+                .setSigningKeyPassphrase(null)
+                .setSignCommits(false)
+                .setSignTags(false)
+                .setAllowedSignersFile(null)
+                .setRevokedSignersFile(null)
                 .setAllowedSchemes(Set.of("https", "ssh"))
                 .setUsername(null)
                 .setPassword(null)
@@ -97,11 +107,27 @@ public class TestGitConfig
     {
         Path reposFile = tempDir.resolve("git-repos.json");
         Files.writeString(reposFile, "{\"repositories\": {}}");
+        Path branchAclFile = tempDir.resolve("branch-acl.json");
+        Files.writeString(branchAclFile, "{\"rules\": []}");
+        Path allowedSignersFile = tempDir.resolve("allowed_signers");
+        Files.writeString(allowedSignersFile, "");
+        Path revokedSignersFile = tempDir.resolve("revoked_signers");
+        Files.writeString(revokedSignersFile, "");
 
         ImmutableMap.Builder<String, String> common = ImmutableMap.<String, String>builder()
                 .put("git.url", "https://example.com/repo.git")
                 .put("git.repositories", "trino=https://github.com/trinodb/trino.git, airlift=https://github.com/airlift/airlift.git?a=b")
                 .put("git.repositories-file", reposFile.toString())
+                .put("git.registry-file", tempDir.resolve("registry.json").toString())
+                .put("git.shared-managed-storage", "true")
+                .put("git.branch-access-control-file", branchAclFile.toString())
+                .put("git.signing-format", "ssh")
+                .put("git.signing-key-path", "/etc/trino/signing_ed25519")
+                .put("git.signing-key-passphrase", "signing-pass")
+                .put("git.sign-commits", "true")
+                .put("git.sign-tags", "true")
+                .put("git.allowed-signers-file", allowedSignersFile.toString())
+                .put("git.revoked-signers-file", revokedSignersFile.toString())
                 .put("git.allowed-schemes", "https,file")
                 .put("git.username", "user")
                 .put("git.password", "secret")
@@ -144,7 +170,7 @@ public class TestGitConfig
                 .put("git.ssh.private-key-path", "/etc/trino/id_ed25519")
                 .buildOrThrow();
 
-        GitConfig expectedWithKeyPath = expectedCommonConfig(reposFile)
+        GitConfig expectedWithKeyPath = expectedCommonConfig(reposFile, tempDir.resolve("registry.json"), branchAclFile, allowedSignersFile, revokedSignersFile)
                 .setSshPrivateKeyPath(Path.of("/etc/trino/id_ed25519").toFile());
         assertFullMapping(withKeyPath, expectedWithKeyPath, Set.of("git.ssh.private-key"));
 
@@ -153,7 +179,7 @@ public class TestGitConfig
                 .put("git.ssh.private-key", "inline-key-material")
                 .buildOrThrow();
 
-        GitConfig expectedWithInlineKey = expectedCommonConfig(reposFile)
+        GitConfig expectedWithInlineKey = expectedCommonConfig(reposFile, tempDir.resolve("registry.json"), branchAclFile, allowedSignersFile, revokedSignersFile)
                 .setSshPrivateKey("inline-key-material");
         assertFullMapping(withInlineKey, expectedWithInlineKey, Set.of("git.ssh.private-key-path"));
     }
@@ -577,14 +603,53 @@ public class TestGitConfig
                 "authorEmailTemplateValid",
                 "git.author-email-template must be non-blank and must not contain angle brackets or control characters",
                 AssertTrue.class);
+
+        // missing allowed-signers-file and revoked-signers-file fail startup validation
+        assertFailsValidation(
+                new GitConfig()
+                        .setUrl(URI.create("https://example.com/repo.git"))
+                        .setAllowedSignersFile(tempDir.resolve("does-not-exist-allowed").toFile()),
+                "allowedSignersFileValid",
+                "git.allowed-signers-file must exist and be a readable regular file",
+                AssertTrue.class);
+        assertFailsValidation(
+                new GitConfig()
+                        .setUrl(URI.create("https://example.com/repo.git"))
+                        .setRevokedSignersFile(tempDir.resolve("does-not-exist-revoked").toFile()),
+                "revokedSignersFileValid",
+                "git.revoked-signers-file must exist and be a readable regular file",
+                AssertTrue.class);
+        Path allowedSigners = tempDir.resolve("allowed_signers");
+        Path revokedSigners = tempDir.resolve("revoked_signers");
+        Files.writeString(allowedSigners, "");
+        Files.writeString(revokedSigners, "");
+        assertValidates(new GitConfig()
+                .setUrl(URI.create("https://example.com/repo.git"))
+                .setAllowedSignersFile(allowedSigners.toFile())
+                .setRevokedSignersFile(revokedSigners.toFile()));
     }
 
-    private static GitConfig expectedCommonConfig(Path reposFile)
+    private static GitConfig expectedCommonConfig(
+            Path reposFile,
+            Path registryFile,
+            Path branchAclFile,
+            Path allowedSignersFile,
+            Path revokedSignersFile)
     {
         return new GitConfig()
                 .setUrl(URI.create("https://example.com/repo.git"))
                 .setRepositories(List.of("trino=https://github.com/trinodb/trino.git", "airlift=https://github.com/airlift/airlift.git?a=b"))
                 .setRepositoriesFile(reposFile.toFile())
+                .setRegistryFile(registryFile.toFile())
+                .setSharedManagedStorage(true)
+                .setBranchAccessControlFile(branchAclFile.toFile())
+                .setSigningFormat(GitSigningService.SigningFormat.SSH)
+                .setSigningKeyPath(Path.of("/etc/trino/signing_ed25519").toFile())
+                .setSigningKeyPassphrase("signing-pass")
+                .setSignCommits(true)
+                .setSignTags(true)
+                .setAllowedSignersFile(allowedSignersFile.toFile())
+                .setRevokedSignersFile(revokedSignersFile.toFile())
                 .setAllowedSchemes(Set.of("https", "file"))
                 .setUsername("user")
                 .setPassword("secret")

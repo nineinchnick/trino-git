@@ -34,6 +34,7 @@ public final class GitInsertTableHandle
     private final Optional<String> targetBranchRef;
     private final Optional<String> expectedOldOid;
     private final long maxWritePayloadBytes;
+    private final Optional<String> registrationId;
 
     @JsonCreator
     GitInsertTableHandle(
@@ -42,7 +43,8 @@ public final class GitInsertTableHandle
             @JsonProperty("inputColumns") List<GitColumnHandle> inputColumns,
             @JsonProperty("targetBranchRef") Optional<String> targetBranchRef,
             @JsonProperty("expectedOldOid") Optional<String> expectedOldOid,
-            @JsonProperty("maxWritePayloadBytes") long maxWritePayloadBytes)
+            @JsonProperty("maxWritePayloadBytes") long maxWritePayloadBytes,
+            @JsonProperty("registrationId") Optional<String> registrationId)
     {
         this.schemaName = requireNonNull(schemaName, "schemaName is null");
         this.tableName = requireNonNull(tableName, "tableName is null");
@@ -51,6 +53,7 @@ public final class GitInsertTableHandle
         this.expectedOldOid = expectedOldOid == null ? Optional.empty() : expectedOldOid;
         checkArgument(maxWritePayloadBytes > 0, "maxWritePayloadBytes must be positive");
         this.maxWritePayloadBytes = maxWritePayloadBytes;
+        this.registrationId = registrationId == null ? Optional.empty() : registrationId;
     }
 
     public static Builder builder(String schemaName, String tableName)
@@ -94,6 +97,12 @@ public final class GitInsertTableHandle
         return maxWritePayloadBytes;
     }
 
+    @JsonProperty
+    public Optional<String> registrationId()
+    {
+        return registrationId;
+    }
+
     @Override
     public boolean equals(Object o)
     {
@@ -108,13 +117,14 @@ public final class GitInsertTableHandle
                 && tableName.equals(other.tableName)
                 && inputColumns.equals(other.inputColumns)
                 && targetBranchRef.equals(other.targetBranchRef)
-                && expectedOldOid.equals(other.expectedOldOid);
+                && expectedOldOid.equals(other.expectedOldOid)
+                && registrationId.equals(other.registrationId);
     }
 
     @Override
     public int hashCode()
     {
-        return Objects.hash(schemaName, tableName, inputColumns, targetBranchRef, expectedOldOid, maxWritePayloadBytes);
+        return Objects.hash(schemaName, tableName, inputColumns, targetBranchRef, expectedOldOid, maxWritePayloadBytes, registrationId);
     }
 
     @Override
@@ -131,6 +141,7 @@ public final class GitInsertTableHandle
         private Optional<String> targetBranchRef = Optional.empty();
         private Optional<String> expectedOldOid = Optional.empty();
         private long maxWritePayloadBytes = 64L * 1024 * 1024;
+        private Optional<String> registrationId = Optional.empty();
 
         private Builder(String schemaName, String tableName)
         {
@@ -162,6 +173,12 @@ public final class GitInsertTableHandle
             return this;
         }
 
+        public Builder setRegistrationId(Optional<String> registrationId)
+        {
+            this.registrationId = requireNonNull(registrationId, "registrationId is null");
+            return this;
+        }
+
         public GitInsertTableHandle build()
         {
             return new GitInsertTableHandle(
@@ -170,7 +187,8 @@ public final class GitInsertTableHandle
                     inputColumns,
                     targetBranchRef,
                     expectedOldOid,
-                    maxWritePayloadBytes);
+                    maxWritePayloadBytes,
+                    registrationId);
         }
     }
 }
