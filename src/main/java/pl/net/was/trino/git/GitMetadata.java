@@ -32,7 +32,6 @@ import io.trino.spi.connector.ConnectorViewDefinition;
 import io.trino.spi.connector.Constraint;
 import io.trino.spi.connector.ConstraintApplicationResult;
 import io.trino.spi.connector.RelationColumnsMetadata;
-import io.trino.spi.connector.SchemaNotFoundException;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.TableNotFoundException;
 import io.trino.spi.predicate.Domain;
@@ -106,7 +105,7 @@ public class GitMetadata
     public List<SchemaTableName> listTables(ConnectorSession session, Optional<String> optionalSchemaName)
     {
         if (optionalSchemaName.isPresent() && !gitClient.getSchemaNames().contains(optionalSchemaName.orElseThrow())) {
-            throw new SchemaNotFoundException(optionalSchemaName.orElseThrow());
+            return List.of();
         }
         Set<String> schemaNames = optionalSchemaName.map(Set::of)
                 .orElseGet(() -> Set.copyOf(gitClient.getSchemaNames()));
@@ -115,6 +114,9 @@ public class GitMetadata
         for (String schemaName : schemaNames) {
             for (String tableName : gitClient.getTableNames(schemaName)) {
                 builder.add(new SchemaTableName(schemaName, tableName));
+            }
+            for (String viewName : gitClient.getViewNames()) {
+                builder.add(new SchemaTableName(schemaName, viewName));
             }
         }
         return builder.build();
@@ -195,7 +197,7 @@ public class GitMetadata
     public List<SchemaTableName> listViews(ConnectorSession session, Optional<String> optionalSchemaName)
     {
         if (optionalSchemaName.isPresent() && !gitClient.getSchemaNames().contains(optionalSchemaName.orElseThrow())) {
-            throw new SchemaNotFoundException(optionalSchemaName.orElseThrow());
+            return List.of();
         }
         Set<String> schemaNames = optionalSchemaName.map(Set::of)
                 .orElseGet(() -> Set.copyOf(gitClient.getSchemaNames()));

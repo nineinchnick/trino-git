@@ -21,7 +21,6 @@ import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.ConnectorTableMetadata;
 import io.trino.spi.connector.Constraint;
 import io.trino.spi.connector.ConstraintApplicationResult;
-import io.trino.spi.connector.SchemaNotFoundException;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.TableNotFoundException;
 import io.trino.spi.predicate.Domain;
@@ -145,19 +144,31 @@ public class TestGitMetadata
     @Test
     public void testListTables()
     {
-        // all schemas
+        // all schemas (includes views so Trino SHOW TABLES and information_schema.tables show them)
         assertThat(Set.copyOf(metadata.listTables(SESSION, Optional.empty()))).isEqualTo(Set.of(
                 new SchemaTableName("default", "commits"),
                 new SchemaTableName("default", "branches"),
+                new SchemaTableName("default", "commit_stats"),
                 new SchemaTableName("default", "diff_stats"),
                 new SchemaTableName("default", "idents"),
                 new SchemaTableName("default", "objects"),
                 new SchemaTableName("default", "tags"),
                 new SchemaTableName("default", "trees")));
 
-        // unknown schema
-        assertThatThrownBy(() -> metadata.listTables(SESSION, Optional.of("unknown")))
-                .isInstanceOf(SchemaNotFoundException.class);
+        // unknown schema returns empty list per Trino SPI
+        assertThat(metadata.listTables(SESSION, Optional.of("unknown"))).isEmpty();
+    }
+
+    @Test
+    public void testListAndGetViews()
+    {
+        assertThat(metadata.listViews(SESSION, Optional.empty()))
+                .containsExactly(new SchemaTableName("default", "commit_stats"));
+        assertThat(metadata.listViews(SESSION, Optional.of("default")))
+                .containsExactly(new SchemaTableName("default", "commit_stats"));
+        assertThat(metadata.listViews(SESSION, Optional.of("unknown"))).isEmpty();
+        assertThat(metadata.getView(SESSION, new SchemaTableName("default", "commit_stats"))).isPresent();
+        assertThat(metadata.getView(SESSION, new SchemaTableName("unknown", "commit_stats"))).isEmpty();
     }
 
     @Test
