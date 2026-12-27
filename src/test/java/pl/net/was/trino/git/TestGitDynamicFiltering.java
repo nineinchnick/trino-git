@@ -18,7 +18,11 @@ import io.trino.testing.QueryRunner;
 import org.junit.jupiter.api.Test;
 
 import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
 
+import static com.google.common.io.MoreFiles.deleteRecursively;
+import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestGitDynamicFiltering
@@ -28,7 +32,9 @@ public class TestGitDynamicFiltering
     protected QueryRunner createQueryRunner()
             throws Exception
     {
-        URI url = TestGitClient.setupRepo(URI.create("dynamic-filtering.invalid"));
+        Path sourceDirectory = Files.createTempDirectory("trino-git-dynamic-");
+        closeAfterClass(() -> deleteRecursively(sourceDirectory, ALLOW_INSECURE));
+        URI url = TestGitClient.setupRepo(sourceDirectory);
         return GitQueryRunner.builder(url).build();
     }
 

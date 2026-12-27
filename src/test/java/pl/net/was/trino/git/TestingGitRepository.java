@@ -16,12 +16,10 @@ package pl.net.was.trino.git;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.api.MergeCommand.FastForwardMode;
 import org.eclipse.jgit.api.errors.GitAPIException;
-import org.eclipse.jgit.errors.ConfigInvalidException;
 import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.PersonIdent;
 import org.eclipse.jgit.revwalk.RevCommit;
 import org.eclipse.jgit.treewalk.TreeWalk;
-import org.eclipse.jgit.util.SystemReader;
 
 import java.io.IOException;
 import java.net.URI;
@@ -92,7 +90,7 @@ public final class TestingGitRepository
     public TestingGitRepository()
             throws IOException, GitAPIException
     {
-        isolateFromUserConfig();
+        GitRepositoryManager.isolateFromHostGitConfig();
         directory = Files.createTempDirectory("trino-git-");
         git = Git.init()
                 .setDirectory(directory.toFile())
@@ -267,17 +265,5 @@ public final class TestingGitRepository
         Path file = directory.resolve(path);
         Files.createDirectories(file.getParent());
         Files.writeString(file, contents);
-    }
-
-    private static void isolateFromUserConfig()
-            throws IOException
-    {
-        try {
-            SystemReader.getInstance().getUserConfig().clear();
-            SystemReader.getInstance().getSystemConfig().clear();
-        }
-        catch (ConfigInvalidException e) {
-            throw new IOException(e);
-        }
     }
 }
