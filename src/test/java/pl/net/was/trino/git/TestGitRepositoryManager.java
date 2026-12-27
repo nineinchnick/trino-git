@@ -22,6 +22,8 @@ import org.eclipse.jgit.revwalk.RevCommit;
 import org.eclipse.jgit.transport.CredentialItem;
 import org.eclipse.jgit.transport.URIish;
 import org.eclipse.jgit.transport.UsernamePasswordCredentialsProvider;
+import org.eclipse.jgit.util.FS;
+import org.eclipse.jgit.util.SystemReader;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -325,6 +327,29 @@ public class TestGitRepositoryManager
             Repository first = repositoryManager.getRepository("default", Snapshot.latest(0)).getRepository();
             Repository second = repositoryManager.getRepository("alias", Snapshot.latest(0)).getRepository();
             assertThat(second).isSameAs(first);
+        }
+        finally {
+            repositoryManager.close();
+        }
+    }
+
+    @Test
+    public void testClonesSingleSlashFileUriAndIsolatedConfigSave(@TempDir Path tempDir)
+            throws Exception
+    {
+        Path source = tempDir.resolve("source.git");
+        try (Git git = Git.init().setDirectory(source.toFile()).setInitialBranch("main").call()) {
+            git.commit().setMessage("first").setAllowEmpty(true).setSign(false).call();
+        }
+        // File.toURI() produces file:/path (single slash), which JGit URIish normalizes to file:///path
+        URI fileUri = source.toFile().toURI();
+        GitRepositoryManager repositoryManager = new GitRepositoryManager(new GitConfig()
+                .setUrl(fileUri)
+                .setCacheDirectory(tempDir.resolve("cache").toFile()));
+        try {
+            assertThat(repositoryManager.getRepository("default", Snapshot.latest(0)).log().all().call()).hasSize(1);
+            // saving the isolated JGit config must be a no-op instead of failing with NPE
+            SystemReader.getInstance().openJGitConfig(null, FS.DETECTED).save();
         }
         finally {
             repositoryManager.close();

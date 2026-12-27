@@ -303,7 +303,8 @@ public class GitRepositoryManager
         catch (IOException _) {
             return Optional.empty();
         }
-        if (!url.toString().equals(repository.getConfig().getString("remote", REMOTE, "url"))) {
+        String configuredUrl = repository.getConfig().getString("remote", REMOTE, "url");
+        if (!matchesRemoteUrl(url, configuredUrl)) {
             repository.close();
             return Optional.empty();
         }
@@ -443,6 +444,22 @@ public class GitRepositoryManager
         }
     }
 
+    private static boolean matchesRemoteUrl(URI url, String configuredUrl)
+    {
+        if (configuredUrl == null) {
+            return false;
+        }
+        if (url.toString().equals(configuredUrl)) {
+            return true;
+        }
+        try {
+            return new URIish(url.toString()).toPrivateString().equals(configuredUrl);
+        }
+        catch (URISyntaxException _) {
+            return false;
+        }
+    }
+
     private static void isolateFromHostGitConfig()
     {
         synchronized (GitRepositoryManager.class) {
@@ -485,6 +502,9 @@ public class GitRepositoryManager
             {
                 @Override
                 public void load() {}
+
+                @Override
+                public void save() {}
 
                 @Override
                 public boolean isOutdated()
