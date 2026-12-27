@@ -13,10 +13,17 @@
  */
 package pl.net.was.trino.git;
 
+import org.eclipse.jgit.api.Git;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import pl.net.was.trino.git.Mailmap.Identity;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 public class TestMailmap
 {
@@ -63,5 +70,51 @@ public class TestMailmap
         Identity identity = new Identity("Unknown", "unknown@example.com");
         assertThat(MAILMAP.map(identity)).isEqualTo(identity);
         assertThat(Mailmap.EMPTY.map(identity)).isEqualTo(identity);
+    }
+
+    @Test
+    public void testIgnoresBareEmailAndMergesSplitRules()
+    {
+        Mailmap mailmap = Mailmap.parse(
+                """
+                <old@example.com>
+                Proper Name <old@example.com>
+                <new@example.com> <old@example.com>
+                """);
+        assertThat(mailmap.map(new Identity("raw", "old@example.com")))
+                .isEqualTo(new Identity("Proper Name", "new@example.com"));
+    }
+
+    @Test
+    public void testParsesPathologicalInputInLinearTime()
+    {
+        String evil = "<a@b>" + " ".repeat(20_000) + "x";
+        assertTimeoutPreemptively(Duration.ofSeconds(1), () -> assertThat(Mailmap.parse(evil).map(new Identity("a", "a@b")))
+                .isEqualTo(new Identity("a", "a@b")));
+    }
+
+    @Test
+    public void testReadIgnoresDirectoryAndSymlinkMailmap(@TempDir Path tempDir)
+            throws Exception
+    {
+        Path dirRepo = tempDir.resolve("dir-repo");
+        try (Git git = Git.init().setDirectory(dirRepo.toFile()).setInitialBranch("main").call()) {
+            Files.createDirectory(dirRepo.resolve(".mailmap"));
+            Files.writeString(dirRepo.resolve(".mailmap/inside.txt"), "Proper <a@b>");
+            git.add().addFilepattern(".mailmap/inside.txt").call();
+            git.commit().setMessage("dir mailmap").setSign(false).call();
+            assertThat(Mailmap.read(git.getRepository(), git.getRepository().getRefDatabase().getRefs()).map(new Identity("raw", "a@b")))
+                    .isEqualTo(new Identity("raw", "a@b"));
+        }
+
+        Path symlinkRepo = tempDir.resolve("symlink-repo");
+        try (Git git = Git.init().setDirectory(symlinkRepo.toFile()).setInitialBranch("main").call()) {
+            Files.writeString(symlinkRepo.resolve("target.txt"), "Proper <a@b>");
+            Files.createSymbolicLink(symlinkRepo.resolve(".mailmap"), Path.of("target.txt"));
+            git.add().addFilepattern("target.txt").addFilepattern(".mailmap").call();
+            git.commit().setMessage("symlink mailmap").setSign(false).call();
+            assertThat(Mailmap.read(git.getRepository(), git.getRepository().getRefDatabase().getRefs()).map(new Identity("raw", "a@b")))
+                    .isEqualTo(new Identity("raw", "a@b"));
+        }
     }
 }

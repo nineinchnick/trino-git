@@ -16,12 +16,16 @@ package pl.net.was.trino.git;
 import com.google.common.collect.ImmutableMap;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.QueryRunner;
+import org.eclipse.jgit.api.Git;
+import org.eclipse.jgit.lib.PersonIdent;
 import org.eclipse.jgit.revwalk.RevCommit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.List;
 
 import static java.util.Locale.ENGLISH;
@@ -101,6 +105,24 @@ final class TestGitConnectorQueries
                 .matches("VALUES BIGINT '30'");
         assertThat(query("SELECT author_time FROM commits WHERE object_id = '%s'".formatted(id(repository.getInitialCommit()))))
                 .matches("VALUES TIMESTAMP '2024-01-01 15:00:00 +05:30'");
+    }
+
+    @Test
+    void testOutOfRangeTimezoneOffsetClampedToUtc(@TempDir Path tempDir)
+            throws Exception
+    {
+        Path repoDir = tempDir.resolve("tz-repo");
+        try (Git git = Git.init().setDirectory(repoDir.toFile()).setInitialBranch("main").call()) {
+            PersonIdent plus15 = new PersonIdent("Alice", "alice@example.com", Instant.parse("2024-01-01T10:00:00Z"), ZoneOffset.ofHours(15));
+            PersonIdent minus16 = new PersonIdent("Alice", "alice@example.com", Instant.parse("2024-01-01T11:00:00Z"), ZoneOffset.ofHours(-16));
+            git.commit().setMessage("out of range tz").setAllowEmpty(true).setAuthor(plus15).setCommitter(minus16).setSign(false).call();
+        }
+        getQueryRunner().createCatalog("git_tz", "git", ImmutableMap.of(
+                "git.url", repoDir.toUri().toString(),
+                "git.allowed-schemes", "file",
+                "git.cache-directory", tempDir.resolve("cache").toString()));
+        assertThat(query("SELECT author_time, commit_time FROM git_tz.default.commits"))
+                .matches("VALUES (TIMESTAMP '2024-01-01 10:00:00 UTC', TIMESTAMP '2024-01-01 11:00:00 UTC')");
     }
 
     @Test
