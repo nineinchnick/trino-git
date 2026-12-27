@@ -70,6 +70,21 @@ public class TestGitBranches
                 Arrays.asList(blob.getName(), "refs/heads/blob", null));
     }
 
+    @Test
+    public void testDetachedHeadRemote(@TempDir Path tempDir)
+            throws Exception
+    {
+        Path source = tempDir.resolve("source");
+        RevCommit commit;
+        try (Git git = Git.init().setDirectory(source.toFile()).setInitialBranch("main").call()) {
+            commit = git.commit().setMessage("first").setAllowEmpty(true).setSign(false).call();
+            git.checkout().setName(commit.getName()).call();
+        }
+
+        assertThat(readBranches(source, tempDir)).containsExactly(
+                Arrays.asList(commit.getName(), "refs/heads/main", true));
+    }
+
     private static List<List<Object>> readBranches(Path source, Path tempDir)
     {
         GitRepositoryManager repositoryManager = new GitRepositoryManager(new GitConfig()

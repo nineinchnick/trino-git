@@ -34,6 +34,8 @@ import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
@@ -297,8 +299,35 @@ public class TestGitRepositoryManager
 
             GitRepositoryManager fetchingManager = new GitRepositoryManager(config.setFetchInterval(new Duration(0, SECONDS)));
             assertThat(fetchingManager.getRepository("default", Snapshot.latest(0)).getRepository().resolve("refs/heads/main")).isEqualTo(second);
+            // pinned snapshots already present locally must not trigger redundant fetches even with fetch-interval=0s
+            Snapshot pinned = new Snapshot(0, Optional.of(Map.of("refs/heads/main", second.getName())));
+            deleteRecursively(source, ALLOW_INSECURE);
+            assertThat(fetchingManager.getRepository("default", pinned).getRepository().resolve("refs/heads/main")).isEqualTo(second);
             cachingManager.close();
             fetchingManager.close();
+        }
+    }
+
+    @Test
+    public void testSharedRepositoryHandleAcrossAliasedSchemas(@TempDir Path tempDir)
+            throws Exception
+    {
+        Path source = tempDir.resolve("source");
+        try (Git git = Git.init().setDirectory(source.toFile()).setInitialBranch("main").call()) {
+            git.commit().setMessage("first").setAllowEmpty(true).setSign(false).call();
+        }
+        GitRepositoryManager repositoryManager = new GitRepositoryManager(new GitConfig()
+                .setUrl(source.toUri())
+                .setRepositories(List.of("alias=" + source.toUri()))
+                .setCacheDirectory(tempDir.resolve("cache").toFile())
+                .setFetchInterval(new Duration(1, HOURS)));
+        try {
+            Repository first = repositoryManager.getRepository("default", Snapshot.latest(0)).getRepository();
+            Repository second = repositoryManager.getRepository("alias", Snapshot.latest(0)).getRepository();
+            assertThat(second).isSameAs(first);
+        }
+        finally {
+            repositoryManager.close();
         }
     }
 

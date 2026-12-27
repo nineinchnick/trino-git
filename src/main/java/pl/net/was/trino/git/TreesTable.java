@@ -21,6 +21,7 @@ import io.trino.spi.TrinoException;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.TypeOperators;
 import org.eclipse.jgit.api.Git;
+import org.eclipse.jgit.api.errors.JGitInternalException;
 import org.eclipse.jgit.attributes.Attribute;
 import org.eclipse.jgit.attributes.AttributesNode;
 import org.eclipse.jgit.attributes.AttributesNodeProvider;
@@ -110,18 +111,25 @@ public class TreesTable
         private TreesIterator(Repository repository, List<Ref> refs, Optional<List<String>> commitIds, Optional<List<String>> paths)
         {
             revWalk = new RevWalk(repository);
-            commits = walkCommits(revWalk, refs, commitIds);
             // subtrees are entered explicitly, to return directories before their contents
             treeWalk = new TreeWalk(repository);
-            treeWalk.setAttributesNodeProvider(NO_HOST_ATTRIBUTES);
-            // directories containing these paths are returned too, so the filter is not enforced
-            paths.map(TreesIterator::getValidPaths).ifPresent(validPaths -> {
-                if (validPaths.isEmpty()) {
-                    commits = Iterators.forArray();
-                    return;
-                }
-                treeWalk.setFilter(PathFilterGroup.createFromStrings(validPaths));
-            });
+            try {
+                commits = walkCommits(revWalk, refs, commitIds);
+                treeWalk.setAttributesNodeProvider(NO_HOST_ATTRIBUTES);
+                // directories containing these paths are returned too, so the filter is not enforced
+                paths.map(TreesIterator::getValidPaths).ifPresent(validPaths -> {
+                    if (validPaths.isEmpty()) {
+                        commits = Iterators.forArray();
+                        return;
+                    }
+                    treeWalk.setFilter(PathFilterGroup.createFromStrings(validPaths));
+                });
+            }
+            catch (Throwable t) {
+                treeWalk.close();
+                revWalk.close();
+                throw t;
+            }
         }
 
         @Override
@@ -157,14 +165,19 @@ public class TreesTable
         private Map<String, String> readAttributes()
         {
             ImmutableMap.Builder<String, String> attributes = ImmutableMap.builder();
-            for (Attribute attribute : treeWalk.getAttributes().getAll()) {
-                attributes.put(attribute.getKey(), switch (attribute.getState()) {
-                    case SET -> "true";
-                    case UNSET -> "false";
-                    case CUSTOM -> attribute.getValue();
-                    // unspecified attributes are not returned by getAll()
-                    case UNSPECIFIED -> throw new IllegalStateException("Unexpected unspecified attribute " + attribute.getKey());
-                });
+            try {
+                for (Attribute attribute : treeWalk.getAttributes().getAll()) {
+                    attributes.put(attribute.getKey(), switch (attribute.getState()) {
+                        case SET -> "true";
+                        case UNSET -> "false";
+                        case CUSTOM -> attribute.getValue();
+                        // unspecified attributes are not returned by getAll()
+                        case UNSPECIFIED -> throw new IllegalStateException("Unexpected unspecified attribute " + attribute.getKey());
+                    });
+                }
+            }
+            catch (JGitInternalException e) {
+                throw new TrinoException(GIT_READ_ERROR, "Failed to read attributes of commit " + commit.getName(), e);
             }
             return attributes.buildOrThrow();
         }

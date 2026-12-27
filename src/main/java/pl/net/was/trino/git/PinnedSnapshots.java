@@ -23,6 +23,7 @@ import java.io.IOException;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.function.Function;
 
 import static java.util.Objects.requireNonNull;
 import static pl.net.was.trino.git.GitErrorCode.GIT_READ_ERROR;
@@ -35,7 +36,7 @@ public class PinnedSnapshots
 {
     private final GitRepositoryManager repositoryManager;
     private final RefreshGenerations refreshGenerations;
-    private final ConcurrentMap<GitTransactionHandle, ConcurrentMap<String, Snapshot>> snapshots = new ConcurrentHashMap<>();
+    private final ConcurrentMap<GitTransactionHandle, TransactionSnapshots> snapshots = new ConcurrentHashMap<>();
 
     @Inject
     public PinnedSnapshots(GitRepositoryManager repositoryManager, RefreshGenerations refreshGenerations)
@@ -46,13 +47,52 @@ public class PinnedSnapshots
 
     public Snapshot get(GitTransactionHandle transaction, String schemaName)
     {
-        return snapshots.computeIfAbsent(transaction, _ -> new ConcurrentHashMap<>())
-                .computeIfAbsent(schemaName, this::pin);
+        TransactionSnapshots transactionSnapshots = snapshots.computeIfAbsent(transaction, _ -> new TransactionSnapshots());
+        Snapshot snapshot = transactionSnapshots.getOrCompute(schemaName, this::pin);
+        if (transactionSnapshots.isReleased()) {
+            snapshots.remove(transaction, transactionSnapshots);
+        }
+        return snapshot;
     }
 
     public void release(GitTransactionHandle transaction)
     {
-        snapshots.remove(transaction);
+        TransactionSnapshots removed = snapshots.remove(transaction);
+        if (removed != null) {
+            removed.markReleased();
+        }
+    }
+
+    private static final class TransactionSnapshots
+    {
+        private final ConcurrentMap<String, Snapshot> bySchema = new ConcurrentHashMap<>();
+        private volatile boolean released;
+
+        Snapshot getOrCompute(String schemaName, Function<String, Snapshot> loader)
+        {
+            Snapshot existing = bySchema.get(schemaName);
+            if (existing != null) {
+                return existing;
+            }
+            // avoid performing blocking network I/O inside ConcurrentHashMap.computeIfAbsent bucket locks
+            Snapshot computed = loader.apply(schemaName);
+            if (released) {
+                return computed;
+            }
+            Snapshot previous = bySchema.putIfAbsent(schemaName, computed);
+            return previous != null ? previous : computed;
+        }
+
+        void markReleased()
+        {
+            released = true;
+            bySchema.clear();
+        }
+
+        boolean isReleased()
+        {
+            return released;
+        }
     }
 
     private Snapshot pin(String schemaName)
