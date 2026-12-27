@@ -53,7 +53,34 @@ final class TestGitConnectorQueries
     {
         assertThat(query("SHOW TABLES"))
                 .skippingTypesCheck()
-                .matches("VALUES 'branches', 'commits', 'diff_stats', 'idents', 'objects', 'tags', 'trees'");
+                .matches("VALUES 'branches', 'commit_stats', 'commits', 'diff_stats', 'idents', 'objects', 'tags', 'trees'");
+    }
+
+    @Test
+    void testInformationSchemaQueries()
+    {
+        assertThat(query("SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'default'"))
+                .skippingTypesCheck()
+                .matches(
+                        """
+                        VALUES
+                            ('branches', 'BASE TABLE'),
+                            ('commit_stats', 'VIEW'),
+                            ('commits', 'BASE TABLE'),
+                            ('diff_stats', 'BASE TABLE'),
+                            ('idents', 'BASE TABLE'),
+                            ('objects', 'BASE TABLE'),
+                            ('tags', 'BASE TABLE'),
+                            ('trees', 'BASE TABLE')
+                        """);
+        assertThat(query("SELECT table_name FROM information_schema.tables WHERE table_schema = 'nonexistent'"))
+                .returnsEmptyResult();
+        assertThat(query("SELECT table_name FROM information_schema.tables WHERE table_schema = 'system'"))
+                .returnsEmptyResult();
+        assertThat(query("SELECT table_name FROM information_schema.views WHERE table_schema = 'nonexistent'"))
+                .returnsEmptyResult();
+        assertThat(query("SELECT column_name FROM information_schema.columns WHERE table_schema = 'system'"))
+                .returnsEmptyResult();
     }
 
     @Test

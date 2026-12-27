@@ -176,7 +176,7 @@ public class GitClient
 
     public ConnectorViewDefinition getView(String catalog, String schema, String viewName)
     {
-        if (!viewColumns.containsKey(viewName)) {
+        if (!schemaNames.contains(schema) || !viewColumns.containsKey(viewName)) {
             return null;
         }
         String query;

@@ -162,6 +162,10 @@ public class TestGitConfig
                 .hasMessageNotContaining("secret");
         assertThatThrownBy(() -> new GitConfig().setRepositories(List.of("Trino=https://github.com/trinodb/trino.git")))
                 .hasMessage("Invalid schema name, it can contain only lowercase letters, digits and underscores: Trino");
+        assertThatThrownBy(() -> new GitConfig().setRepositories(List.of("information_schema=https://github.com/trinodb/trino.git")))
+                .hasMessage("Reserved schema name cannot be used: information_schema");
+        assertThatThrownBy(() -> new GitConfig().setRepositories(List.of("system=https://github.com/trinodb/trino.git")))
+                .hasMessage("Reserved schema name cannot be used: system");
     }
 
     @Test

@@ -44,6 +44,7 @@ public class GitConfig
     public static final String DEFAULT_SCHEMA = "default";
 
     private static final Pattern SCHEMA_NAME = Pattern.compile("[a-z0-9_]+");
+    private static final Set<String> RESERVED_SCHEMA_NAMES = Set.of("information_schema", "system");
     private static final Set<String> DEFAULT_ALLOWED_SCHEMES = Set.of("https", "ssh");
     private static final Set<String> SENSITIVE_QUERY_KEYS = Set.of(
             "token",
@@ -99,6 +100,7 @@ public class GitConfig
             checkArgument(separator > 0, "Invalid repository, expected schema=url: %s", redactEntry(entry));
             String schemaName = entry.substring(0, separator).strip();
             checkArgument(SCHEMA_NAME.matcher(schemaName).matches(), "Invalid schema name, it can contain only lowercase letters, digits and underscores: %s", schemaName);
+            checkArgument(!RESERVED_SCHEMA_NAMES.contains(schemaName), "Reserved schema name cannot be used: %s", schemaName);
             builder.put(schemaName, URI.create(entry.substring(separator + 1).strip()));
         }
         this.repositories = builder.buildOrThrow();
