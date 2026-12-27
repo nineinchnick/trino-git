@@ -427,9 +427,14 @@ public class GitMetadata
             commonLength++;
         }
         String prefix;
-        // Trino represents LIKE 'dir/%' as [dir/, dir0) because '0' == '/' + 1 in ASCII
-        if (commonLength > 0 && commonLength < low.length() && commonLength < high.length()
-                && low.charAt(commonLength) == '/' && high.charAt(commonLength) == '0') {
+        // Trino represents LIKE 'dir/%' as [dir/, dir0) because '0' == '/' + 1 in ASCII;
+        // require the exact exclusive upper bound so ranges like <= 'dir0' or < 'dir0z' are not narrowed
+        if (commonLength > 0
+                && commonLength < low.length()
+                && high.length() == commonLength + 1
+                && !span.isHighInclusive()
+                && low.charAt(commonLength) == '/'
+                && high.charAt(commonLength) == '0') {
             prefix = low.substring(0, commonLength);
         }
         else {

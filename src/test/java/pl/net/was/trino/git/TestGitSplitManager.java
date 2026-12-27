@@ -146,6 +146,46 @@ public class TestGitSplitManager
         assertThat(splits.getFirst().getAffinityKey()).isEmpty();
     }
 
+    @Test
+    public void testSplitSourceCloseStopsBatches()
+    {
+        GitTransactionHandle transaction = new GitTransactionHandle(randomUUID());
+        pinnedSnapshots.begin(transaction);
+        try (ConnectorSplitSource lazy = splitManager.getSplits(
+                transaction,
+                SESSION,
+                new GitTableHandle("default", "commits", TupleDomain.all()),
+                Set.of(),
+                Constraint.alwaysTrue())) {
+            assertThat(lazy.getNextBatch(1, DynamicFilterSnapshot.EMPTY).join()).hasSize(1);
+            lazy.close();
+            // idempotent close and empty post-close batch
+            lazy.close();
+            assertThat(lazy.isFinished()).isTrue();
+            assertThat(lazy.getNextBatch(1, DynamicFilterSnapshot.EMPTY).join()).isEmpty();
+        }
+        finally {
+            pinnedSnapshots.release(transaction);
+        }
+
+        // closing dynamic-filtering wrapper before first batch must not create delegate later
+        GitTransactionHandle dfTx = new GitTransactionHandle(randomUUID());
+        pinnedSnapshots.begin(dfTx);
+        try (ConnectorSplitSource dynamic = splitManager.getSplits(
+                dfTx,
+                SESSION,
+                new GitTableHandle("default", "trees", TupleDomain.all()),
+                Set.of(new GitColumnHandle("commit_id", VARCHAR, 0)),
+                Constraint.alwaysTrue())) {
+            dynamic.close();
+            assertThat(dynamic.isFinished()).isTrue();
+            assertThat(dynamic.getNextBatch(1, DynamicFilterSnapshot.EMPTY).join()).isEmpty();
+        }
+        finally {
+            pinnedSnapshots.release(dfTx);
+        }
+    }
+
     private List<GitSplit> getSplits(GitTableHandle table)
     {
         GitTransactionHandle transaction = new GitTransactionHandle(randomUUID());

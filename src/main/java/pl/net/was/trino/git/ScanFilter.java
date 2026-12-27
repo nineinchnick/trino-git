@@ -111,7 +111,12 @@ final class ScanFilter
         return limit;
     }
 
-    boolean matchesCommitTime(int epochSeconds)
+    boolean hasCommitTimeBounds()
+    {
+        return minCommitEpochSeconds.isPresent() || maxCommitEpochSeconds.isPresent();
+    }
+
+    boolean matchesCommitTime(long epochSeconds)
     {
         if (minCommitEpochSeconds.isPresent() && epochSeconds < minCommitEpochSeconds.orElseThrow()) {
             return false;

@@ -29,6 +29,7 @@ import org.eclipse.jgit.treewalk.TreeWalk;
 import java.io.IOException;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 
@@ -38,17 +39,19 @@ import static org.eclipse.jgit.lib.Constants.R_HEADS;
 import static org.eclipse.jgit.lib.Constants.R_TAGS;
 
 /**
- * Computes lightweight, refresh-cached table row-count estimates so Trino's optimizer can reorder joins
+ * Computes lightweight, revision-cached table and column row-count estimates so Trino's optimizer can reorder joins
  * (for example placing commits on the build side when joined with trees or diff_stats).
  */
 public class GitTableStatistics
 {
     private static final int MAX_COUNTED_COMMITS = 50_000;
+    private static final int MAX_COUNTED_TREE_ENTRIES = 100_000;
     private static final double ESTIMATED_FILES_PER_COMMIT = 4.0;
 
     private final GitRepositoryManager repositoryManager;
     private final RefreshGenerations refreshGenerations;
     private final ConcurrentMap<String, CachedStats> cache = new ConcurrentHashMap<>();
+    private final ConcurrentMap<StatsKey, CompletableFuture<RepoStats>> inFlight = new ConcurrentHashMap<>();
 
     @Inject
     public GitTableStatistics(GitRepositoryManager repositoryManager, RefreshGenerations refreshGenerations)
@@ -117,12 +120,28 @@ public class GitTableStatistics
     {
         double distinctValues = estimateDistinctValues(table, column.getName(), rowCount, commitsEstimate, stats);
         ColumnStatistics.Builder builder = ColumnStatistics.builder()
-                .setNullsFraction(Estimate.zero())
                 .setDistinctValuesCount(Estimate.of(distinctValues));
+        if (rowCount == 0.0 || isNonNullColumn(table, column.getName())) {
+            builder.setNullsFraction(Estimate.zero());
+        }
         if (!(column.getType() instanceof FixedWidthType)) {
             builder.setDataSize(Estimate.of(rowCount * averageBytes(column.getName())));
         }
         return builder.build();
+    }
+
+    private static boolean isNonNullColumn(GitClient.Table table, String columnName)
+    {
+        return switch (table) {
+            case COMMITS -> true;
+            case COMMIT_STATS -> !columnName.equals("similarity_score");
+            case TREES -> true;
+            case BRANCHES -> !columnName.equals("is_merged");
+            case TAGS -> columnName.equals("object_id") || columnName.equals("name");
+            case DIFF_STATS -> columnName.equals("commit_id") || columnName.equals("change_type") || columnName.equals("similarity_score");
+            case OBJECTS -> columnName.equals("object_id");
+            case IDENTS -> true;
+        };
     }
 
     private static double estimateDistinctValues(
@@ -142,8 +161,8 @@ public class GitTableStatistics
                     : rowCount;
             case "path_name", "old_path_name", "file_name" -> Math.min(rowCount, Math.max(1.0, (double) stats.headTreeEntries()));
             case "author_name", "author_email", "committer_name", "committer_email", "email" -> Math.min(rowCount, Math.max(1.0, Math.ceil(commitsEstimate / 10.0)));
-            case "change_type", "mode", "type" -> Math.min(rowCount, 6.0);
-            case "is_merged", "is_annotated" -> Math.min(rowCount, 2.0);
+            case "change_type", "file_mode", "mode" -> Math.min(rowCount, 5.0);
+            case "is_merged" -> Math.min(rowCount, 2.0);
             case "depth" -> Math.min(rowCount, 10.0);
             default -> rowCount;
         };
@@ -173,18 +192,53 @@ public class GitTableStatistics
     private RepoStats getRepoStats(String schemaName)
     {
         long generation = refreshGenerations.get(schemaName);
-        CachedStats cached = cache.get(schemaName);
-        if (cached != null && cached.generation() == generation) {
+        String repositoryKey = repositoryManager.getRepositoryKey(schemaName);
+        long revision = repositoryManager.getRepositoryRevision(schemaName);
+        CachedStats cached = cache.get(repositoryKey);
+        if (cached != null
+                && revision != 0L
+                && cached.generation() == generation
+                && cached.revision() == revision
+                && repositoryManager.isFreshForLatest(schemaName, generation)) {
             return cached.stats();
+        }
+        StatsKey key = new StatsKey(repositoryKey, generation);
+        CompletableFuture<RepoStats> existing = inFlight.get(key);
+        if (existing != null) {
+            return existing.join();
+        }
+        CompletableFuture<RepoStats> created = new CompletableFuture<>();
+        existing = inFlight.putIfAbsent(key, created);
+        if (existing != null) {
+            return existing.join();
         }
         try {
             Repository repository = repositoryManager.getRepository(schemaName, Snapshot.latest(generation)).getRepository();
+            long updatedRevision = repositoryManager.getRepositoryRevision(schemaName);
+            CachedStats refreshed = cache.get(repositoryKey);
+            if (refreshed != null && updatedRevision != 0L && refreshed.generation() == generation && refreshed.revision() == updatedRevision) {
+                created.complete(refreshed.stats());
+                return refreshed.stats();
+            }
             RepoStats computed = computeRepoStats(repository);
-            cache.put(schemaName, new CachedStats(generation, computed));
+            CachedStats next = new CachedStats(generation, updatedRevision, computed);
+            cache.compute(repositoryKey, (_, current) ->
+                    current != null && (current.generation() > next.generation() || (current.generation() == next.generation() && current.revision() > next.revision()))
+                            ? current
+                            : next);
+            created.complete(computed);
             return computed;
         }
         catch (RuntimeException | IOException _) {
+            created.complete(null);
             return null;
+        }
+        catch (Throwable t) {
+            created.completeExceptionally(t);
+            throw t;
+        }
+        finally {
+            inFlight.remove(key, created);
         }
     }
 
@@ -230,7 +284,7 @@ public class GitTableStatistics
                     try (TreeWalk treeWalk = new TreeWalk(repository)) {
                         treeWalk.reset(headCommit.getTree());
                         treeWalk.setRecursive(false);
-                        while (treeWalk.next()) {
+                        while (headTreeEntries < MAX_COUNTED_TREE_ENTRIES && treeWalk.next()) {
                             headTreeEntries++;
                             if (treeWalk.isSubtree()) {
                                 treeWalk.enterSubtree();
@@ -243,7 +297,9 @@ public class GitTableStatistics
         return new RepoStats(branchCount, tagCount, commitCount, headTreeEntries);
     }
 
-    private record CachedStats(long generation, RepoStats stats) {}
+    private record StatsKey(String repositoryKey, long generation) {}
+
+    private record CachedStats(long generation, long revision, RepoStats stats) {}
 
     private record RepoStats(long branchCount, long tagCount, long commitCount, long headTreeEntries) {}
 }
