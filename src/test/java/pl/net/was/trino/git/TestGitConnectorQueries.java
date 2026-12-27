@@ -86,12 +86,12 @@ final class TestGitConnectorQueries
                         """);
         assertThat(query("SELECT table_name FROM information_schema.tables WHERE table_schema = 'nonexistent'"))
                 .returnsEmptyResult();
-        assertThat(query("SELECT table_name FROM information_schema.tables WHERE table_schema = 'system'"))
-                .returnsEmptyResult();
+        assertThat(query("SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'system'"))
+                .matches("VALUES (VARCHAR 'repositories', VARCHAR 'BASE TABLE')");
         assertThat(query("SELECT table_name FROM information_schema.views WHERE table_schema = 'nonexistent'"))
                 .returnsEmptyResult();
-        assertThat(query("SELECT column_name FROM information_schema.columns WHERE table_schema = 'system'"))
-                .returnsEmptyResult();
+        assertThat(query("SELECT count(*) FROM information_schema.columns WHERE table_schema = 'system' AND table_name = 'repositories'"))
+                .matches("VALUES BIGINT '14'");
     }
 
     @Test

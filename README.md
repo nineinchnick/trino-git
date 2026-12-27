@@ -51,24 +51,84 @@ git.url=https://github.com/nineinchnick/trino-git.git
 
 The catalog supports these properties:
 
-| Property                    | Description                                                                                                                                                                     | Default                       |
-|-----------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-------------------------------|
-| `git.url`                   | URL of the repository, available as the `default` schema. Must not contain credentials. Previously called `metadata-uri`.                                                       |                               |
-| `git.repositories`          | More repositories, as comma separated `schema=url` pairs, each available as a schema with the same tables. Reserved names `information_schema` and `system` cannot be used.     |                               |
-| `git.allowed-schemes`       | Comma-separated list of allowed URL schemes. Add `file` to allow local repositories. SSH requires an external SSH command configured via `GIT_SSH`.                             | `https,ssh`                   |
-| `git.username`              | Username used to authenticate to the repository. Required when `git.password` is set.                                                                                           |                               |
-| `git.password`              | Password or access token used to authenticate to the repository. Rejected with non-loopback plaintext `http` URLs.                                                              |                               |
-| `git.cache-directory`       | Directory where every node clones the repository. Must be a real directory owned by and accessible only by the user running Trino.                                              | `${java.io.tmpdir}/trino-git` |
-| `git.fetch-interval`        | Minimum time between fetching new commits from a repository, on every node. Set to `0s` to always fetch.                                                                        | `1m`                          |
-| `git.timeout`               | Timeout for network operations when cloning or fetching a repository.                                                                                                           | `5m`                          |
-| `git.commits-per-split`     | Maximum number of commits or selected objects read by one split of the `commits`, `commit_stats`, `trees`, `diff_stats`, and filtered `objects` tables.                         | `1000`                        |
-| `git.split-affinity`        | Hint the scheduler to prefer the same worker for splits of a repository to reuse its local clone. Set to `false` to spread splits across workers.                               | `true`                        |
-| `git.pack-cache-size`       | Total JVM-wide size of the JGit pack window cache (`WindowCacheConfig.packedGitLimit`).                                                                                         | `64MB`                        |
-| `git.delta-base-cache-size` | Maximum size of each JGit `WindowCursor` delta base cache (`WindowCacheConfig.deltaBaseCacheLimit`).                                                                            | `10MB`                        |
-| `git.pack-window-size`      | Window size for JGit packfile reads, must be a power of 2 (`WindowCacheConfig.packedGitWindowSize`).                                                                            | `64kB`                        |
+| Property                        | Description                                                                                                                                                                     | Default                                               |
+|---------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------|
+| `git.url`                       | URL of the repository, available as the `default` schema. Must not contain credentials. Previously called `metadata-uri`.                                                       |                                                       |
+| `git.repositories`              | More repositories, as comma separated `schema=url` pairs, each available as a schema with the same tables. Reserved names `information_schema` and `system` cannot be used.     |                                                       |
+| `git.repositories-file`         | Path to a JSON file defining named `credentials` profiles and per-repository settings (`url`, `credentials`, `mode`, `fetchInterval`, `fetchRefspecs`, `cloneDepth`, `filter`, `writable`, `protectedBranches`), with `${ENV:VAR}` expansion. | |
+| `git.allowed-schemes`           | Comma-separated list of allowed URL schemes. Add `file` to allow local repositories.                                                                                            | `https,ssh`                                           |
+| `git.username`                  | Default username used to authenticate to HTTP/HTTPS repositories. Required when `git.password` is set.                                                                          |                                                       |
+| `git.password`                  | Default password or access token used to authenticate to HTTP/HTTPS repositories. Rejected with non-loopback plaintext `http` URLs.                                             |                                                       |
+| `git.ssh.private-key-path`      | Path to an SSH private key file for `ssh://` repositories. Cannot be combined with `git.ssh.private-key`.                                                                       |                                                       |
+| `git.ssh.private-key`           | Inline PEM/OpenSSH private key content (for example `${ENV:GIT_SSH_KEY}`) for `ssh://` repositories.                                                                            |                                                       |
+| `git.ssh.passphrase`            | Passphrase for an encrypted SSH private key.                                                                                                                                    |                                                       |
+| `git.ssh.known-hosts-path`      | Path to an OpenSSH `known_hosts` file used to verify SSH server host keys.                                                                                                      |                                                       |
+| `git.ssh.strict-host-key-checking` | Reject SSH connections whose server host key is not matched in `git.ssh.known-hosts-path`. Mismatched or `@revoked` keys are always rejected.                               | `true`                                                |
+| `git.http.ssl-verify`           | Verify TLS certificates for `https://` repositories.                                                                                                                            | `true`                                                |
+| `git.http.ssl-truststore-path`  | Path to a JKS or PKCS12 truststore containing custom CA certificates for `https://` repositories.                                                                               |                                                       |
+| `git.http.ssl-truststore-password` | Password for `git.http.ssl-truststore-path`.                                                                                                                                 |                                                       |
+| `git.http.proxy-host`           | Hostname of an HTTP proxy for `http://` and `https://` repositories. Requires `git.http.proxy-port`.                                                                            |                                                       |
+| `git.http.proxy-port`           | Port of the HTTP proxy (`1`-`65535`).                                                                                                                                           |                                                       |
+| `git.http.proxy-username`       | Username for HTTP proxy Basic authentication.                                                                                                                                   |                                                       |
+| `git.http.proxy-password`       | Password for HTTP proxy Basic authentication. Requires `git.http.proxy-username`.                                                                                               |                                                       |
+| `git.clone-mode`                | Repository storage mode: `remote_clone` (bare clone in `git.cache-directory`), `local_direct` (read local `file://` repo in place without cloning), or `partial_clone` (requires `git.clone-depth` or `git.filter`). | `remote_clone` |
+| `git.clone-depth`               | Maximum commit depth for shallow fetches (minimum `1`).                                                                                                                         |                                                       |
+| `git.filter`                    | Git partial clone filter spec, such as `blob:none` or `blob:limit=1m`.                                                                                                          |                                                       |
+| `git.fetch-refspecs`            | Comma-separated Git refspecs fetched into cached bare clones.                                                                                                                   | `+refs/heads/*:refs/heads/*,+refs/tags/*:refs/tags/*` |
+| `git.writable`                  | Configuration flag reserved for upcoming write support (`#330`-`#332`). Exposed in `git.system.repositories`; the connector is currently read-only.                              | `false`                                               |
+| `git.protected-branches`        | Comma-separated branch ref patterns reserved for upcoming write support (`#330`-`#332`).                                                                                         |                                                       |
+| `git.cache-directory`           | Directory where every node clones `remote_clone` / `partial_clone` repositories. Must be a real directory owned by and accessible only by the user running Trino.               | `${java.io.tmpdir}/trino-git`                         |
+| `git.fetch-interval`            | Minimum time between fetching new commits from a repository, on every node. Set to `0s` to always fetch.                                                                        | `1m`                                                  |
+| `git.timeout`                   | Timeout for network operations when cloning or fetching a repository.                                                                                                           | `5m`                                                  |
+| `git.commits-per-split`         | Maximum number of commits or selected objects read by one split of the `commits`, `commit_stats`, `trees`, `diff_stats`, and filtered `objects` tables.                         | `1000`                                                |
+| `git.split-affinity`            | Hint the scheduler to prefer the same worker for splits of a repository to reuse its local clone. Set to `false` to spread splits across workers.                               | `true`                                                |
+| `git.pack-cache-size`           | Total JVM-wide size of the JGit pack window cache (`WindowCacheConfig.packedGitLimit`).                                                                                         | `64MB`                                                |
+| `git.delta-base-cache-size`     | Maximum size of each JGit `WindowCursor` delta base cache (`WindowCacheConfig.deltaBaseCacheLimit`).                                                                            | `10MB`                                                |
+| `git.pack-window-size`          | Window size for JGit packfile reads, must be a power of 2 (`WindowCacheConfig.packedGitWindowSize`).                                                                            | `64kB`                                                |
 
 Keep credentials out of the catalog file by reading them from environment variables, for example
 `git.password=${ENV:GIT_TOKEN}`. For GitHub, use a token as the password and any non-empty username.
+
+## `git.repositories-file` JSON format
+
+Use `git.repositories-file` to configure multiple repositories with isolated credential profiles and per-repository storage settings.
+`${ENV:VAR}` expansion is supported in `url`, `username`, `password`, `sshPrivateKeyPath`, `sshPrivateKey`, `sshPassphrase`, `sshKnownHostsPath`, `httpSslTruststorePath`, `httpSslTruststorePassword`, `httpProxyHost`, `httpProxyUsername`, and `httpProxyPassword`.
+Unknown or duplicate JSON keys are rejected. Set `"credentials": "none"` on a repository to force anonymous access instead of inheriting catalog-level credentials.
+
+```json
+{
+  "credentials": {
+    "github": {
+      "username": "x-access-token",
+      "password": "${ENV:GITHUB_TOKEN}"
+    },
+    "corp_ssh": {
+      "sshPrivateKeyPath": "/etc/trino/id_ed25519",
+      "sshPassphrase": "${ENV:SSH_KEY_PASSPHRASE}",
+      "sshKnownHostsPath": "/etc/trino/known_hosts",
+      "sshStrictHostKeyChecking": true
+    }
+  },
+  "repositories": {
+    "service_a": {
+      "url": "https://github.com/org/service-a.git",
+      "credentials": "github",
+      "mode": "partial_clone",
+      "cloneDepth": 50,
+      "filter": "blob:limit=1m",
+      "fetchInterval": "30s"
+    },
+    "corp_repo": {
+      "url": "ssh://git@git.corp.example/team/repo.git",
+      "credentials": "corp_ssh"
+    },
+    "public_repo": {
+      "url": "https://github.com/trinodb/trino.git",
+      "credentials": "none"
+    }
+  }
+}
+```
 
 After restarting Trino, the `git` catalog has the tables described below in the `default` schema.
 
@@ -209,6 +269,27 @@ These filters make the connector read less data:
 
 Filters need to compare columns with constants, like `path_name = 'README.md'` or `object_id IN (...)`, or join predicates via dynamic filtering.
 
+## `system.repositories`
+
+Coordinator system table reporting live status and metadata for every configured repository schema (`SELECT * FROM git.system.repositories`):
+
+| Column               | Type                          | Description                                                                        |
+|----------------------|-------------------------------|------------------------------------------------------------------------------------|
+| `schema_name`        | `varchar`                     | Configured schema name                                                             |
+| `url`                | `varchar`                     | Sanitized repository URL                                                           |
+| `mode`               | `varchar`                     | Storage mode: `remote_clone`, `local_direct`, or `partial_clone`                   |
+| `writable`           | `boolean`                     | Configured writable flag (reserved for upcoming write support; connector is currently read-only) |
+| `head_ref`           | `varchar`                     | Symbolic `HEAD` target ref name, `NULL` if detached, unborn, or not loaded         |
+| `head_commit_id`     | `varchar`                     | Commit id pointed to by `HEAD`, `NULL` if unborn or not loaded                     |
+| `branch_count`       | `bigint`                      | Number of branches (`refs/heads/*`), `NULL` if not loaded                          |
+| `tag_count`          | `bigint`                      | Number of tags (`refs/tags/*`), `NULL` if not loaded                               |
+| `ref_count`          | `bigint`                      | Total number of refs, `NULL` if not loaded                                         |
+| `last_fetch_time`    | `timestamp(3) with time zone` | Time of the last successful fetch, `NULL` if never fetched                         |
+| `refresh_generation` | `bigint`                      | Current refresh generation for this repository                                     |
+| `cache_size_bytes`   | `bigint`                      | Disk size of the cached clone in bytes, `NULL` for `local_direct` or uncloned repos|
+| `status`             | `varchar`                     | Repository status: `ready`, `not_loaded`, or `error`                               |
+| `last_error`         | `varchar`                     | Last sanitized clone, fetch, or open error message, `NULL` if none                 |
+
 # Procedures
 
 * `CALL git.system.refresh()` - makes every node fetch new commits the next time it reads a repository,
@@ -217,15 +298,17 @@ Filters need to compare columns with constants, like `path_name = 'README.md'` o
 
 # Limitations
 
-* Every worker clones the repositories into `git.cache-directory`, and keeps them there.
-* `git.username` and `git.password` are shared across all repositories in a catalog (scoped to each repository's scheme, host, and port).
+* Every worker clones `remote_clone` and `partial_clone` repositories into `git.cache-directory`, and keeps them there (`local_direct` opens local repositories in place without cloning; symbolic links and linked worktree `.git` pointer files are rejected in `local_direct` mode).
+* Filtered `partial_clone` repositories (including `local_direct` repositories configured with a partial clone filter or promisor remote) do not fetch omitted objects on demand. Queries against `objects`, `diff_stats`, `commit_stats`, `trees.attributes`, non-blob-filtered `trees`, and `.mailmap`-dependent `idents` fail with `NOT_SUPPORTED` instead of returning incomplete results.
+* Shallow clones (`git.clone-depth` or `local_direct` repositories with a non-empty `shallow` file) reject `diff_stats` and `commit_stats` with `NOT_SUPPORTED` because boundary commits lack parent history.
+* Catalog-level credentials apply to repositories that do not select a named profile (or `"none"`) in `git.repositories-file`, and HTTP credentials are always scoped to each repository's scheme, host, and port.
 * The connector provides lightweight table and column statistics so Trino can reorder joins such as `commits JOIN trees`.
 * Queries can return data up to `git.fetch-interval` old. All tables in one query read the same commits: the coordinator
   pins the refs of every repository when a query first reads it, so the coordinator keeps a clone too.
 
 # Build
 
-Run all the tests:
+Run all the tests (requires `ssh-keygen` on `PATH` for SSH transport tests):
 
 ```bash
 ./mvnw test
