@@ -13,6 +13,7 @@
  */
 package pl.net.was.trino.git;
 
+import com.google.common.collect.ImmutableMap;
 import io.airlift.slice.Slices;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ColumnMetadata;
@@ -41,6 +42,8 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.spi.predicate.Domain.multipleValues;
 import static io.trino.spi.predicate.Domain.singleValue;
+import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.TimestampWithTimeZoneType.createTimestampWithTimeZoneType;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createUnboundedVarcharType;
@@ -87,17 +90,28 @@ public class TestGitMetadata
     public void testGetColumnHandles()
     {
         // known table
-        assertThat(metadata.getColumnHandles(SESSION, commitsTableHandle)).isEqualTo(Map.of(
-                "object_id", new GitColumnHandle("object_id", createUnboundedVarcharType(), 0),
-                "author_name", new GitColumnHandle("author_name", createUnboundedVarcharType(), 1),
-                "author_email", new GitColumnHandle("author_email", createUnboundedVarcharType(), 2),
-                "committer_name", new GitColumnHandle("committer_name", createUnboundedVarcharType(), 3),
-                "committer_email", new GitColumnHandle("committer_email", createUnboundedVarcharType(), 4),
-                "message", new GitColumnHandle("message", createUnboundedVarcharType(), 5),
-                "parents", new GitColumnHandle("parents", new ArrayType(createUnboundedVarcharType()), 6),
-                "tree_id", new GitColumnHandle("tree_id", createUnboundedVarcharType(), 7),
-                "commit_time", new GitColumnHandle("commit_time", createTimestampWithTimeZoneType(0), 8),
-                "author_time", new GitColumnHandle("author_time", createTimestampWithTimeZoneType(0), 9)));
+        assertThat(metadata.getColumnHandles(SESSION, commitsTableHandle)).isEqualTo(ImmutableMap.<String, GitColumnHandle>builder()
+                .put("object_id", new GitColumnHandle("object_id", createUnboundedVarcharType(), 0))
+                .put("author_name", new GitColumnHandle("author_name", createUnboundedVarcharType(), 1))
+                .put("author_email", new GitColumnHandle("author_email", createUnboundedVarcharType(), 2))
+                .put("committer_name", new GitColumnHandle("committer_name", createUnboundedVarcharType(), 3))
+                .put("committer_email", new GitColumnHandle("committer_email", createUnboundedVarcharType(), 4))
+                .put("message", new GitColumnHandle("message", createUnboundedVarcharType(), 5))
+                .put("parents", new GitColumnHandle("parents", new ArrayType(createUnboundedVarcharType()), 6))
+                .put("tree_id", new GitColumnHandle("tree_id", createUnboundedVarcharType(), 7))
+                .put("commit_time", new GitColumnHandle("commit_time", createTimestampWithTimeZoneType(0), 8))
+                .put("author_time", new GitColumnHandle("author_time", createTimestampWithTimeZoneType(0), 9))
+                .put("subject", new GitColumnHandle("subject", createUnboundedVarcharType(), 10))
+                .put("parent_count", new GitColumnHandle("parent_count", INTEGER, 11))
+                .put("is_merge", new GitColumnHandle("is_merge", BOOLEAN, 12))
+                .put("encoding", new GitColumnHandle("encoding", createUnboundedVarcharType(), 13))
+                .put("trailers", new GitColumnHandle("trailers", CommitsTable.TRAILERS_TYPE, 14))
+                .put("is_signed", new GitColumnHandle("is_signed", BOOLEAN, 15))
+                .put("signature_type", new GitColumnHandle("signature_type", createUnboundedVarcharType(), 16))
+                .put("signature", new GitColumnHandle("signature", createUnboundedVarcharType(), 17))
+                .put("author_tz_offset_minutes", new GitColumnHandle("author_tz_offset_minutes", INTEGER, 18))
+                .put("committer_tz_offset_minutes", new GitColumnHandle("committer_tz_offset_minutes", INTEGER, 19))
+                .buildOrThrow());
 
         // unknown table or unknown schema
         assertThatThrownBy(() -> metadata.getColumnHandles(SESSION, new GitTableHandle("unknown", "unknown", TupleDomain.all())))
@@ -124,7 +138,17 @@ public class TestGitMetadata
                         tuple("parents", new ArrayType(createUnboundedVarcharType())),
                         tuple("tree_id", createUnboundedVarcharType()),
                         tuple("commit_time", createTimestampWithTimeZoneType(0)),
-                        tuple("author_time", createTimestampWithTimeZoneType(0)));
+                        tuple("author_time", createTimestampWithTimeZoneType(0)),
+                        tuple("subject", createUnboundedVarcharType()),
+                        tuple("parent_count", INTEGER),
+                        tuple("is_merge", BOOLEAN),
+                        tuple("encoding", createUnboundedVarcharType()),
+                        tuple("trailers", CommitsTable.TRAILERS_TYPE),
+                        tuple("is_signed", BOOLEAN),
+                        tuple("signature_type", createUnboundedVarcharType()),
+                        tuple("signature", createUnboundedVarcharType()),
+                        tuple("author_tz_offset_minutes", INTEGER),
+                        tuple("committer_tz_offset_minutes", INTEGER));
         assertThat(tableMetadata.getColumns())
                 .allSatisfy(column -> assertThat(column.getComment()).isNotEmpty());
 

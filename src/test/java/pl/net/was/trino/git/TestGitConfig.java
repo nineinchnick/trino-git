@@ -79,7 +79,8 @@ public class TestGitConfig
                 .setSplitAffinity(true)
                 .setPackCacheSize(DataSize.of(64, MEGABYTE))
                 .setDeltaBaseCacheSize(DataSize.of(10, MEGABYTE))
-                .setPackWindowSize(DataSize.of(64, KILOBYTE)));
+                .setPackWindowSize(DataSize.of(64, KILOBYTE))
+                .setMaxBlobSize(DataSize.of(10, MEGABYTE)));
     }
 
     @Test
@@ -119,7 +120,8 @@ public class TestGitConfig
                 .put("git.split-affinity", "false")
                 .put("git.pack-cache-size", "256MB")
                 .put("git.delta-base-cache-size", "128MB")
-                .put("git.pack-window-size", "16kB");
+                .put("git.pack-window-size", "16kB")
+                .put("git.max-blob-size", "20MB");
 
         Map<String, String> withKeyPath = ImmutableMap.<String, String>builder()
                 .putAll(common.buildOrThrow())
@@ -559,6 +561,7 @@ public class TestGitConfig
                 .setSplitAffinity(false)
                 .setPackCacheSize(DataSize.of(256, MEGABYTE))
                 .setDeltaBaseCacheSize(DataSize.of(128, MEGABYTE))
-                .setPackWindowSize(DataSize.of(16, KILOBYTE));
+                .setPackWindowSize(DataSize.of(16, KILOBYTE))
+                .setMaxBlobSize(DataSize.of(20, MEGABYTE));
     }
 }

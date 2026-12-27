@@ -20,6 +20,7 @@ import io.trino.spi.connector.ConnectorPageSource;
 import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.BigintType;
 import io.trino.spi.type.BooleanType;
 import io.trino.spi.type.IntegerType;
 import io.trino.spi.type.MapType;
@@ -79,7 +80,7 @@ final class TestingPageSources
         if (type instanceof VarcharType || type instanceof VarbinaryType) {
             return type.getSlice(block, position).toStringUtf8();
         }
-        if (type instanceof IntegerType || type instanceof TimestampWithTimeZoneType) {
+        if (type instanceof IntegerType || type instanceof BigintType || type instanceof TimestampWithTimeZoneType) {
             return type.getLong(block, position);
         }
         if (type instanceof BooleanType) {
