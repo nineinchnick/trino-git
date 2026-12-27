@@ -40,6 +40,8 @@ public class GitPageSource<T>
     private final OptionalLong limit;
     private final PageBuilder pageBuilder;
     private boolean finished;
+    private boolean closed;
+    private long lastRowRetainedBytes;
     private long completedBytes;
     private long completedPositions;
     private long readTimeNanos;
@@ -57,6 +59,19 @@ public class GitPageSource<T>
         this.memoryContext = requireNonNull(memoryContext, "memoryContext is null");
         this.limit = requireNonNull(limit, "limit is null");
         this.pageBuilder = new PageBuilder(List.copyOf(requireNonNull(types, "types is null")));
+        try {
+            this.lastRowRetainedBytes = rows.getRetainedSizeInBytes();
+            this.memoryContext.setBytes(pageBuilder.getRetainedSizeInBytes() + lastRowRetainedBytes);
+        }
+        catch (Throwable t) {
+            try {
+                closeRows();
+            }
+            catch (Throwable closeFailure) {
+                t.addSuppressed(closeFailure);
+            }
+            throw t;
+        }
     }
 
     @Override
@@ -91,8 +106,7 @@ public class GitPageSource<T>
         }
         if (dynamicFilter.getCurrentPredicate().isNone()
                 || (limit.isPresent() && completedPositions >= limit.orElseThrow())) {
-            finished = true;
-            rows.close();
+            finishAndCloseRows();
             return null;
         }
         long remaining = limit.isPresent() ? limit.orElseThrow() - completedPositions : MAX_ROWS_PER_PAGE;
@@ -105,18 +119,24 @@ public class GitPageSource<T>
                 for (int channel = 0; channel < writers.size(); channel++) {
                     writers.get(channel).accept(row, pageBuilder.getBlockBuilder(channel));
                 }
+                long rowRetainedBytes = rows.getRetainedSizeInBytes();
+                if (rowRetainedBytes != lastRowRetainedBytes) {
+                    lastRowRetainedBytes = rowRetainedBytes;
+                    memoryContext.setBytes(pageBuilder.getRetainedSizeInBytes() + rowRetainedBytes);
+                }
             }
         }
         finally {
             readTimeNanos += System.nanoTime() - startNanos;
         }
         if (pageBuilder.isEmpty()) {
-            finished = true;
+            finishAndCloseRows();
             return null;
         }
         Page page = pageBuilder.build();
         pageBuilder.reset();
-        memoryContext.setBytes(pageBuilder.getRetainedSizeInBytes());
+        lastRowRetainedBytes = rows.getRetainedSizeInBytes();
+        memoryContext.setBytes(pageBuilder.getRetainedSizeInBytes() + lastRowRetainedBytes);
         completedBytes += page.getSizeInBytes();
         completedPositions += page.getPositionCount();
         return SourcePage.create(page);
@@ -126,7 +146,30 @@ public class GitPageSource<T>
     public void close()
     {
         finished = true;
-        memoryContext.setBytes(0);
-        rows.close();
+        try {
+            memoryContext.setBytes(0);
+        }
+        finally {
+            closeRows();
+        }
+    }
+
+    private void finishAndCloseRows()
+    {
+        finished = true;
+        try {
+            closeRows();
+        }
+        finally {
+            memoryContext.setBytes(0);
+        }
+    }
+
+    private void closeRows()
+    {
+        if (!closed) {
+            closed = true;
+            rows.close();
+        }
     }
 }

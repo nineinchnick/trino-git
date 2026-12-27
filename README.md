@@ -42,7 +42,7 @@ cp -r trino-git-$VERSION ${TRINO_HOME}/plugin/git
 
 Create a catalog properties file, for example `etc/catalog/git.properties`, that points to a remote repo.
 The catalog name is the file name, so this file creates the `git` catalog.
-You can also use a path to a local repo, if it exists on every node.
+You can also use a `file://` URL to a local repo if it exists on every node and `git.allowed-schemes` includes `file`.
 
 ```
 connector.name=git
@@ -51,21 +51,26 @@ git.url=https://github.com/nineinchnick/trino-git.git
 
 The catalog supports these properties:
 
-| Property                | Description                                                                                                                                               | Default                       |
-|-------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------|-------------------------------|
-| `git.url`               | URL of the repository, available as the `default` schema. Must not contain credentials. Previously called `metadata-uri`.                                 |                               |
-| `git.repositories`      | More repositories, as comma separated `schema=url` pairs, each available as a schema with the same tables.                                                |                               |
-| `git.username`          | Username used to authenticate to the repository.                                                                                                          |                               |
-| `git.password`          | Password or access token used to authenticate to the repository.                                                                                          |                               |
-| `git.cache-directory`   | Directory where every node clones the repository. Only the user running Trino may access it.                                                              | `${java.io.tmpdir}/trino-git` |
-| `git.fetch-interval`    | Minimum time between fetching new commits from a repository, on every node. Set to `0s` to always fetch.                                                  | `1m`                          |
-| `git.timeout`           | Timeout for network operations when cloning or fetching a repository.                                                                                     | `5m`                          |
-| `git.commits-per-split` | Maximum number of commits read by one split of the `commits`, `trees` and `diff_stats` tables, so large repositories are read by many splits in parallel. | `1000`                        |
+| Property                    | Description                                                                                                                                                                     | Default                       |
+|-----------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-------------------------------|
+| `git.url`                   | URL of the repository, available as the `default` schema. Must not contain credentials. Previously called `metadata-uri`.                                                       |                               |
+| `git.repositories`          | More repositories, as comma separated `schema=url` pairs, each available as a schema with the same tables. Reserved names `information_schema` and `system` cannot be used.     |                               |
+| `git.allowed-schemes`       | Comma-separated list of allowed URL schemes. Add `file` to allow local repositories. SSH requires an external SSH command configured via `GIT_SSH`.                             | `https,ssh`                   |
+| `git.username`              | Username used to authenticate to the repository. Required when `git.password` is set.                                                                                           |                               |
+| `git.password`              | Password or access token used to authenticate to the repository. Rejected with non-loopback plaintext `http` URLs.                                                              |                               |
+| `git.cache-directory`       | Directory where every node clones the repository. Must be a real directory owned by and accessible only by the user running Trino.                                              | `${java.io.tmpdir}/trino-git` |
+| `git.fetch-interval`        | Minimum time between fetching new commits from a repository, on every node. Set to `0s` to always fetch.                                                                        | `1m`                          |
+| `git.timeout`               | Timeout for network operations when cloning or fetching a repository.                                                                                                           | `5m`                          |
+| `git.commits-per-split`     | Maximum number of commits or selected objects read by one split of the `commits`, `commit_stats`, `trees`, `diff_stats`, and filtered `objects` tables.                         | `1000`                        |
+| `git.split-affinity`        | Hint the scheduler to prefer the same worker for splits of a repository to reuse its local clone. Set to `false` to spread splits across workers.                               | `true`                        |
+| `git.pack-cache-size`       | Total JVM-wide size of the JGit pack window cache (`WindowCacheConfig.packedGitLimit`).                                                                                         | `64MB`                        |
+| `git.delta-base-cache-size` | Maximum size of each JGit `WindowCursor` delta base cache (`WindowCacheConfig.deltaBaseCacheLimit`).                                                                            | `10MB`                        |
+| `git.pack-window-size`      | Window size for JGit packfile reads, must be a power of 2 (`WindowCacheConfig.packedGitWindowSize`).                                                                            | `64kB`                        |
 
 Keep credentials out of the catalog file by reading them from environment variables, for example
 `git.password=${ENV:GIT_TOKEN}`. For GitHub, use a token as the password and any non-empty username.
 
-After restarting Trino, the `git` catalog has the tables and views described below in the `default` schema.
+After restarting Trino, the `git` catalog has the tables described below in the `default` schema.
 
 To see who added and deleted the most lines:
 
@@ -184,21 +189,25 @@ Otherwise, the main identity is the first name and email in alphabetical order.
 | `extra_emails` | `array(varchar)` | Other emails used by the same person |
 | `extra_names`  | `array(varchar)` | Other names used by the same person  |
 
-# Views
+## `commit_stats`
 
-The connector also provides a view:
-* `commit_stats` - every column of `commits`, with the number of `added_lines`, `deleted_lines` and `changed_files`,
-  the average `similarity_score` of renames and copies, and all `change_types` from `diff_stats`.
+Every column of `commits`, plus per-commit diff totals computed directly in a single pass without joining `diff_stats`:
+`added_lines` (`bigint`), `deleted_lines` (`bigint`), `changed_files` (`bigint`),
+average `similarity_score` (`double`, `NULL` if there are no renames or copies), and `change_types` (`array(varchar)`).
 
 # Filtering
 
 These filters make the connector read less data:
-* `commits.object_id`, `trees.commit_id` and `diff_stats.commit_id` - only the selected commits are read.
-* `objects.object_id` - only the selected objects are read, and they don't have to be reachable from any branch or tag.
-* `trees.path_name` and `diff_stats.path_name` - other files are skipped. Trino still applies these filters,
+* `commits.object_id`, `commit_stats.object_id`, `trees.commit_id`, and `diff_stats.commit_id` - only the selected commits are read.
+* `commits.commit_time` and `commit_stats.commit_time` - commits outside the time range are skipped during scanning.
+* `objects.object_id` - only the selected objects are read (in parallel chunks), and they don't have to be reachable from any branch or tag.
+* `trees.path_name` and `diff_stats.path_name` - exact paths and directory prefixes (`LIKE 'dir/%'`) skip unrelated paths. `diff_stats.old_path_name` supports exact path filters. Trino still applies these filters,
   because the connector also returns directories containing matching files, and renames of them.
+* `trees.depth` - upper bounds on `depth` prune deeper subdirectories.
+* `branches.name`, `tags.name`, and `diff_stats.change_type` - pushed down directly.
+* `LIMIT` - stops scanning early when no residual filter remains.
 
-Filters need to compare columns with constants, like `path_name = 'README.md'` or `object_id IN (...)`.
+Filters need to compare columns with constants, like `path_name = 'README.md'` or `object_id IN (...)`, or join predicates via dynamic filtering.
 
 # Procedures
 
@@ -209,10 +218,8 @@ Filters need to compare columns with constants, like `path_name = 'README.md'` o
 # Limitations
 
 * Every worker clones the repositories into `git.cache-directory`, and keeps them there.
-* `git.username` and `git.password` are used for all repositories.
-* When joining `trees` with `commits`, put `commits` on the right side of the join, like
-  `trees t JOIN commits c ON t.commit_id = c.object_id`. The connector doesn't provide table statistics, so Trino doesn't
-  reorder such joins, and only this order lets Trino read the trees of the matching commits instead of all of them.
+* `git.username` and `git.password` are shared across all repositories in a catalog (scoped to each repository's scheme, host, and port).
+* The connector provides lightweight table and column statistics so Trino can reorder joins such as `commits JOIN trees`.
 * Queries can return data up to `git.fetch-interval` old. All tables in one query read the same commits: the coordinator
   pins the refs of every repository when a query first reads it, so the coordinator keeps a clone too.
 

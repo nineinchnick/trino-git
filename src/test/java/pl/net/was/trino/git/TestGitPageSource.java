@@ -16,6 +16,7 @@ package pl.net.was.trino.git;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ConnectorPageSource;
 import io.trino.spi.connector.DynamicFilter;
+import io.trino.spi.connector.EmptyPageSource;
 import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.predicate.TupleDomain;
@@ -36,6 +37,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -46,6 +48,7 @@ import static io.trino.testing.TestingConnectorSession.SESSION;
 import static java.util.Arrays.asList;
 import static java.util.UUID.randomUUID;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static pl.net.was.trino.git.TestingPageSources.emptyDynamicFilter;
 import static pl.net.was.trino.git.TestingPageSources.readRows;
@@ -182,6 +185,41 @@ public class TestGitPageSource
     }
 
     @Test
+    public void testClosesRowIteratorExactlyOnce()
+            throws Exception
+    {
+        AtomicInteger closes = new AtomicInteger();
+        RowIterator<String> rows = RowIterator.of(List.of("a", "b", "c").iterator(), value -> value, closes::incrementAndGet);
+        try (GitPageSource<String> pageSource = new GitPageSource<>(
+                rows,
+                List.of(VARCHAR),
+                List.of((value, out) -> VARCHAR.writeString(out, value)),
+                emptyDynamicFilter(),
+                MemoryContext.NO_LIMIT,
+                OptionalLong.of(1))) {
+            assertThat(readRows(pageSource, List.of(new GitColumnHandle("c", VARCHAR, 0))))
+                    .containsExactly(List.of("a"));
+        }
+        assertThat(closes.get()).isEqualTo(1);
+
+        // constructor failure from MemoryContext.setBytes must close the row iterator
+        AtomicInteger failedCloses = new AtomicInteger();
+        RowIterator<String> failingRows = RowIterator.of(List.of("a").iterator(), value -> value, failedCloses::incrementAndGet);
+        MemoryContext failingMemoryContext = _ -> {
+            throw new IllegalStateException("memory limit exceeded");
+        };
+        assertThatThrownBy(() -> new GitPageSource<>(
+                failingRows,
+                List.of(VARCHAR),
+                List.of((value, out) -> VARCHAR.writeString(out, value)),
+                emptyDynamicFilter(),
+                failingMemoryContext))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("memory limit exceeded");
+        assertThat(failedCloses.get()).isEqualTo(1);
+    }
+
+    @Test
     public void testDynamicFilterNoneStopsScanImmediately()
             throws Exception
     {
@@ -227,8 +265,8 @@ public class TestGitPageSource
                 List.copyOf(columns),
                 noneFilter,
                 MemoryContext.NO_LIMIT);
+        assertThat(pageSource).isInstanceOf(EmptyPageSource.class);
         assertThat(readRows(pageSource, columns)).isEmpty();
-        assertThat(pageSource.getCompletedPositions()).hasValue(0L);
     }
 
     private ConnectorPageSource createPageSource(String tableName, List<GitColumnHandle> columns)

@@ -113,7 +113,7 @@ public class DiffStatsTable
         private final RevWalk revWalk;
         private final ObjectReader reader;
         private final DiffFormatter formatter;
-        private final DiffLineCounter lineCounter = new DiffLineCounter();
+        private final DiffLineCounter lineCounter;
         private final Iterator<RevCommit> commits;
         private Iterator<DiffEntry> entries;
         private RevCommit commit;
@@ -126,6 +126,7 @@ public class DiffStatsTable
             this.pathPrefix = filter.pathPrefix().map(prefix -> prefix + "/");
             this.oldPaths = filter.oldPaths().map(ImmutableSet::copyOf);
             this.changeTypes = filter.changeTypes().map(DiffsIterator::parseChangeTypes);
+            this.lineCounter = new DiffLineCounter(repository.getConfig());
             revWalk = new RevWalk(repository);
             revWalk.setRetainBody(false);
             reader = repository.newObjectReader();
@@ -137,9 +138,9 @@ public class DiffStatsTable
                 }
                 commits = walkCommits(revWalk, refs, filter.ids());
                 formatter.setRepository(repository);
-                // RenameDetector only pairs ADD and DELETE entries, so MODIFY-only filters can skip it safely
-                boolean detectRenames = changeTypes.map(types -> !types.equals(Set.of(DiffEntry.ChangeType.MODIFY))).orElse(true);
-                formatter.setDetectRenames(detectRenames);
+                // RenameDetector also splits file-type transitions (such as regular file to symlink) into DELETE+ADD,
+                // so keep it enabled even when filtering by change_type = 'modified'
+                formatter.setDetectRenames(true);
             }
             catch (Throwable t) {
                 formatter.close();

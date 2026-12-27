@@ -18,12 +18,22 @@ import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.TypeOperators;
 import org.eclipse.jgit.api.Git;
+import org.eclipse.jgit.lib.CommitBuilder;
+import org.eclipse.jgit.lib.FileMode;
+import org.eclipse.jgit.lib.ObjectId;
+import org.eclipse.jgit.lib.ObjectInserter;
+import org.eclipse.jgit.lib.PersonIdent;
+import org.eclipse.jgit.lib.RefUpdate;
+import org.eclipse.jgit.lib.TreeFormatter;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -32,6 +42,7 @@ import java.util.Optional;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.eclipse.jgit.lib.Constants.OBJ_BLOB;
 import static pl.net.was.trino.git.TestingPageSources.emptyDynamicFilter;
 import static pl.net.was.trino.git.TestingPageSources.readRows;
 
@@ -156,6 +167,125 @@ public class TestGitTrees
                     .allSatisfy(row -> assertThat(row.get(1)).isEqualTo(Map.of("text", "true", "eol", "crlf")));
             assertThat(rows.stream().filter(row -> row.get(0).equals("sub/b.bin")).toList())
                     .allSatisfy(row -> assertThat(row.get(1)).isEqualTo(Map.of("binary", "true", "diff", "false", "merge", "false", "text", "false")));
+        }
+    }
+
+    @Test
+    public void testUnspecifiedAttributeResetAndRetainedMemoryAccounting(@TempDir Path tempDir)
+            throws Exception
+    {
+        try (Git git = Git.init().setDirectory(tempDir.toFile()).setInitialBranch("main").call()) {
+            Files.writeString(tempDir.resolve(".gitattributes"), "* text diff\nreset.txt !text !diff\n");
+            Files.writeString(tempDir.resolve("keep.txt"), "keep");
+            Files.writeString(tempDir.resolve("reset.txt"), "reset");
+            git.add().addFilepattern(".").call();
+            git.commit().setMessage("attrs").setSign(false).call();
+
+            MapType mapType = new MapType(VARCHAR, VARCHAR, new TypeOperators());
+            List<GitColumnHandle> columns = List.of(
+                    new GitColumnHandle("path_name", VARCHAR, 0),
+                    new GitColumnHandle("attributes", mapType, 1));
+            long[] maxRetainedBytes = {0};
+            long[] lastRetainedBytes = {0};
+            MemoryContext recordingContext = bytes -> {
+                lastRetainedBytes[0] = bytes;
+                maxRetainedBytes[0] = Math.max(maxRetainedBytes[0], bytes);
+            };
+            ConnectorPageSource pageSource = new TreesTable().createPageSource(
+                    columns,
+                    git,
+                    git.getRepository().getRefDatabase().getRefs(),
+                    Optional.empty(),
+                    Optional.empty(),
+                    emptyDynamicFilter(),
+                    recordingContext);
+            Map<String, Object> attributes = new HashMap<>();
+            for (List<Object> row : readRows(pageSource, columns)) {
+                attributes.put((String) row.get(0), row.get(1));
+            }
+            assertThat(attributes).isEqualTo(Map.of(
+                    ".gitattributes", Map.of("text", "true", "diff", "true"),
+                    "keep.txt", Map.of("text", "true", "diff", "true"),
+                    "reset.txt", Map.of()));
+            assertThat(maxRetainedBytes[0]).isGreaterThan(0);
+            assertThat(lastRetainedBytes[0]).isEqualTo(0);
+
+            // zero-column scan still reports tree-cache retained bytes (> 0) and releases on close
+            long[] zeroColMax = {0};
+            long[] zeroColLast = {0};
+            MemoryContext zeroColContext = bytes -> {
+                zeroColLast[0] = bytes;
+                zeroColMax[0] = Math.max(zeroColMax[0], bytes);
+            };
+            ConnectorPageSource zeroColSource = new TreesTable().createPageSource(
+                    List.of(),
+                    git,
+                    git.getRepository().getRefDatabase().getRefs(),
+                    Optional.empty(),
+                    Optional.empty(),
+                    emptyDynamicFilter(),
+                    zeroColContext);
+            assertThat(readRows(zeroColSource, List.of())).hasSize(3);
+            assertThat(zeroColMax[0]).isGreaterThan(0);
+            assertThat(zeroColLast[0]).isEqualTo(0);
+        }
+    }
+
+    @Test
+    public void testMixedEncodingPrefixFilterAndLargeAttributesMemory(@TempDir Path tempDir)
+            throws Exception
+    {
+        try (Git git = Git.init().setDirectory(tempDir.toFile()).setInitialBranch("main").call();
+                ObjectInserter inserter = git.getRepository().newObjectInserter()) {
+            ObjectId fileBlob = inserter.insert(OBJ_BLOB, "hello".getBytes(StandardCharsets.UTF_8));
+            // 1.2 MB .gitattributes blob exceeds MAX_HANDLER_CACHE_BYTES and tests active-layer memory accounting
+            byte[] largeAttrs = ("* text\n" + "#".repeat(1_200_000) + "\n").getBytes(StandardCharsets.UTF_8);
+            ObjectId attrsBlob = inserter.insert(OBJ_BLOB, largeAttrs);
+
+            // child filename has invalid UTF-8 byte 0xff under UTF-8 directory "é" -> JGit decodes full path as "Ã©/ÿ"
+            TreeFormatter childTree = new TreeFormatter();
+            childTree.append(".gitattributes".getBytes(StandardCharsets.UTF_8), FileMode.REGULAR_FILE, attrsBlob);
+            childTree.append(new byte[] {(byte) 0xFF}, FileMode.REGULAR_FILE, fileBlob);
+            ObjectId childTreeId = inserter.insert(childTree);
+
+            TreeFormatter rootTree = new TreeFormatter();
+            rootTree.append(".gitattributes".getBytes(StandardCharsets.UTF_8), FileMode.REGULAR_FILE, attrsBlob);
+            rootTree.append("é".getBytes(StandardCharsets.UTF_8), FileMode.TREE, childTreeId);
+            ObjectId rootTreeId = inserter.insert(rootTree);
+
+            PersonIdent ident = new PersonIdent("Test", "test@example.com", Instant.ofEpochSecond(1_700_000_000L), ZoneOffset.UTC);
+            CommitBuilder commit = new CommitBuilder();
+            commit.setTreeId(rootTreeId);
+            commit.setAuthor(ident);
+            commit.setCommitter(ident);
+            commit.setMessage("mixed encoding");
+            ObjectId commitId = inserter.insert(commit);
+            inserter.flush();
+
+            RefUpdate refUpdate = git.getRepository().updateRef("refs/heads/main");
+            refUpdate.setNewObjectId(commitId);
+            assertThat(refUpdate.update()).isEqualTo(RefUpdate.Result.NEW);
+
+            MapType mapType = new MapType(VARCHAR, VARCHAR, new TypeOperators());
+            List<GitColumnHandle> columns = List.of(
+                    new GitColumnHandle("path_name", VARCHAR, 0),
+                    new GitColumnHandle("attributes", mapType, 1));
+            long[] maxRetained = {0};
+            MemoryContext recordingContext = bytes -> maxRetained[0] = Math.max(maxRetained[0], bytes);
+            ConnectorPageSource filtered = new TreesTable().createPageSource(
+                    columns,
+                    git,
+                    git.getRepository().getRefDatabase().getRefs(),
+                    ScanFilter.builder().setPathPrefix(Optional.of("\u00c3\u00a9")).build(),
+                    emptyDynamicFilter(),
+                    recordingContext);
+            List<List<Object>> rows = readRows(filtered, columns);
+            assertThat(rows).anySatisfy(row -> {
+                assertThat(row.get(0)).isEqualTo("\u00c3\u00a9/\u00ff");
+                assertThat(row.get(1)).isEqualTo(Map.of("text", "true"));
+            });
+            // oversized root handler (2.4 MB) + root AttributesNode (2.4 MB) + child AttributesNode (2.4 MB) > 7 MB
+            assertThat(maxRetained[0]).isGreaterThan(7_000_000L);
         }
     }
 }
