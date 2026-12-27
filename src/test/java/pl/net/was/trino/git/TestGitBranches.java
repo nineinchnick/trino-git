@@ -13,7 +13,8 @@
  */
 package pl.net.was.trino.git;
 
-import io.trino.spi.connector.RecordCursor;
+import io.trino.spi.connector.ConnectorPageSource;
+import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.predicate.TupleDomain;
 import org.eclipse.jgit.api.Git;
@@ -24,17 +25,21 @@ import org.eclipse.jgit.revwalk.RevCommit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.testing.TestingConnectorSession.SESSION;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.UUID.randomUUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.jgit.lib.Constants.OBJ_BLOB;
+import static pl.net.was.trino.git.TestingPageSources.emptyDynamicFilter;
+import static pl.net.was.trino.git.TestingPageSources.readRows;
 
 public class TestGitBranches
 {
@@ -86,27 +91,29 @@ public class TestGitBranches
     }
 
     private static List<List<Object>> readBranches(Path source, Path tempDir)
+            throws IOException
     {
         GitRepositoryManager repositoryManager = new GitRepositoryManager(new GitConfig()
                 .setUrl(source.toUri())
                 .setCacheDirectory(tempDir.resolve("cache").toFile()));
-        GitRecordSet recordSet = new GitRecordSet(
-                new GitSplit(new SchemaTableName("default", "branches"), Optional.empty(), Snapshot.latest(0)),
-                new GitTableHandle("default", "branches", TupleDomain.all()),
-                List.of(
-                        new GitColumnHandle("object_id", VARCHAR, 0),
-                        new GitColumnHandle("name", VARCHAR, 1),
-                        new GitColumnHandle("is_merged", BOOLEAN, 2)),
-                repositoryManager.getRepository("default", Snapshot.latest(0)));
-        List<List<Object>> rows = new ArrayList<>();
-        try (RecordCursor cursor = recordSet.cursor()) {
-            while (cursor.advanceNextPosition()) {
-                rows.add(Arrays.asList(
-                        cursor.getSlice(0).toStringUtf8(),
-                        cursor.getSlice(1).toStringUtf8(),
-                        cursor.isNull(2) ? null : cursor.getBoolean(2)));
-            }
+        try {
+            List<GitColumnHandle> columns = List.of(
+                    new GitColumnHandle("object_id", VARCHAR, 0),
+                    new GitColumnHandle("name", VARCHAR, 1),
+                    new GitColumnHandle("is_merged", BOOLEAN, 2));
+            ConnectorPageSource pageSource = new GitPageSourceProvider(repositoryManager).createPageSource(
+                    new GitTransactionHandle(randomUUID()),
+                    SESSION,
+                    new GitSplit(new SchemaTableName("default", "branches"), Optional.empty(), Snapshot.latest(0)),
+                    new GitTableHandle("default", "branches", TupleDomain.all()),
+                    Optional.empty(),
+                    List.copyOf(columns),
+                    emptyDynamicFilter(),
+                    MemoryContext.NO_LIMIT);
+            return readRows(pageSource, columns);
         }
-        return rows;
+        finally {
+            repositoryManager.close();
+        }
     }
 }

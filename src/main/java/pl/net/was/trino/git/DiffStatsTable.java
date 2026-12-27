@@ -17,12 +17,12 @@ import com.google.common.base.Suppliers;
 import com.google.common.collect.AbstractIterator;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterators;
+import io.airlift.slice.Slice;
 import io.trino.spi.TrinoException;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.diff.DiffEntry;
 import org.eclipse.jgit.diff.DiffFormatter;
 import org.eclipse.jgit.diff.Edit;
-import org.eclipse.jgit.diff.EditList;
 import org.eclipse.jgit.lib.AbbreviatedObjectId;
 import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.ObjectReader;
@@ -40,6 +40,7 @@ import org.eclipse.jgit.util.io.NullOutputStream;
 import java.io.IOException;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Supplier;
@@ -47,7 +48,10 @@ import java.util.function.Supplier;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.VarcharType.VARCHAR;
-import static pl.net.was.trino.git.ColumnValues.toSlice;
+import static pl.net.was.trino.git.ColumnValues.writeInt;
+import static pl.net.was.trino.git.ColumnValues.writeOptionalInt;
+import static pl.net.was.trino.git.ColumnValues.writeOptionalString;
+import static pl.net.was.trino.git.ColumnValues.writeSlice;
 import static pl.net.was.trino.git.CommitWalks.walkCommits;
 import static pl.net.was.trino.git.GitErrorCode.GIT_READ_ERROR;
 import static pl.net.was.trino.git.TableColumn.column;
@@ -55,19 +59,28 @@ import static pl.net.was.trino.git.TableColumn.column;
 public class DiffStatsTable
         implements GitTableReader<DiffStatsTable.Change>
 {
-    private static final List<TableColumn<Change>> COLUMNS = List.of(
-            column("commit_id", VARCHAR, "Commit id", change -> utf8Slice(change.commitId())),
-            column("old_commit_id", VARCHAR, "Id of the first parent commit, NULL for a root commit", change -> toSlice(change.oldCommitId())),
-            column("object_id", VARCHAR, "Id of the new file contents, NULL for a deleted file", change -> toSlice(getId(change.entry().getNewId()))),
-            column("old_object_id", VARCHAR, "Id of the old file contents, NULL for an added file", change -> toSlice(getId(change.entry().getOldId()))),
-            column("path_name", VARCHAR, "New file path, NULL for a deleted file", change -> toSlice(getPath(change.entry().getNewPath()))),
-            column("old_path_name", VARCHAR, "Old file path, NULL for an added file", change -> toSlice(getPath(change.entry().getOldPath()))),
-            column("change_type", VARCHAR, "One of added, modified, deleted, renamed, copied", change -> utf8Slice(getChangeType(change.entry().getChangeType()))),
-            column("similarity_score", INTEGER, "Similarity of the old and new file for renames and copies, 0 to 100", change -> (long) change.entry().getScore()),
-            column("added_lines", INTEGER, "Number of added lines, NULL for binary files", change -> change.edits().get().map(edits -> (long) edits.stream().mapToInt(Edit::getLengthB).sum()).orElse(null)),
-            column("deleted_lines", INTEGER, "Number of deleted lines, NULL for binary files", change -> change.edits().get().map(edits -> (long) edits.stream().mapToInt(Edit::getLengthA).sum()).orElse(null)));
+    private static final Map<DiffEntry.ChangeType, Slice> CHANGE_TYPES = Map.of(
+            DiffEntry.ChangeType.ADD, utf8Slice("added"),
+            DiffEntry.ChangeType.MODIFY, utf8Slice("modified"),
+            DiffEntry.ChangeType.DELETE, utf8Slice("deleted"),
+            DiffEntry.ChangeType.RENAME, utf8Slice("renamed"),
+            DiffEntry.ChangeType.COPY, utf8Slice("copied"));
 
-    public record Change(String commitId, Optional<String> oldCommitId, DiffEntry entry, Supplier<Optional<EditList>> edits) {}
+    private static final List<TableColumn<Change>> COLUMNS = List.of(
+            column("commit_id", VARCHAR, "Commit id", (change, out) -> writeSlice(out, change.commitId())),
+            column("old_commit_id", VARCHAR, "Id of the first parent commit, NULL for a root commit", (change, out) -> writeSlice(out, change.oldCommitId().orElse(null))),
+            column("object_id", VARCHAR, "Id of the new file contents, NULL for a deleted file", (change, out) -> writeOptionalString(out, getId(change.entry().getNewId()))),
+            column("old_object_id", VARCHAR, "Id of the old file contents, NULL for an added file", (change, out) -> writeOptionalString(out, getId(change.entry().getOldId()))),
+            column("path_name", VARCHAR, "New file path, NULL for a deleted file", (change, out) -> writeOptionalString(out, getPath(change.entry().getNewPath()))),
+            column("old_path_name", VARCHAR, "Old file path, NULL for an added file", (change, out) -> writeOptionalString(out, getPath(change.entry().getOldPath()))),
+            column("change_type", VARCHAR, "One of added, modified, deleted, renamed, copied", (change, out) -> writeSlice(out, CHANGE_TYPES.get(change.entry().getChangeType()))),
+            column("similarity_score", INTEGER, "Similarity of the old and new file for renames and copies, 0 to 100", (change, out) -> writeInt(out, change.entry().getScore())),
+            column("added_lines", INTEGER, "Number of added lines, NULL for binary files", (change, out) -> writeOptionalInt(out, change.lineCounts().get().map(LineCounts::added))),
+            column("deleted_lines", INTEGER, "Number of deleted lines, NULL for binary files", (change, out) -> writeOptionalInt(out, change.lineCounts().get().map(LineCounts::deleted))));
+
+    public record Change(Slice commitId, Optional<Slice> oldCommitId, DiffEntry entry, Supplier<Optional<LineCounts>> lineCounts) {}
+
+    public record LineCounts(int added, int deleted) {}
 
     @Override
     public List<TableColumn<Change>> getColumns()
@@ -79,17 +92,6 @@ public class DiffStatsTable
     public RowIterator<Change> read(Git repo, List<Ref> refs, Optional<List<String>> ids, Optional<List<String>> paths)
     {
         return new DiffsIterator(repo.getRepository(), refs, ids, paths);
-    }
-
-    private static String getChangeType(DiffEntry.ChangeType changeType)
-    {
-        return switch (changeType) {
-            case ADD -> "added";
-            case MODIFY -> "modified";
-            case DELETE -> "deleted";
-            case RENAME -> "renamed";
-            case COPY -> "copied";
-        };
     }
 
     private static Optional<String> getId(AbbreviatedObjectId id)
@@ -114,7 +116,8 @@ public class DiffStatsTable
         private final Iterator<RevCommit> commits;
         private Iterator<DiffEntry> entries;
         private RevCommit commit;
-        private Optional<RevCommit> parent;
+        private Slice commitId;
+        private Optional<Slice> oldCommitId;
 
         private DiffsIterator(Repository repository, List<Ref> refs, Optional<List<String>> commitIds, Optional<List<String>> paths)
         {
@@ -145,8 +148,10 @@ public class DiffStatsTable
                         return endOfData();
                     }
                     commit = commits.next();
+                    commitId = utf8Slice(commit.getName());
                     // like `git log -p --first-parent`, merge commits are compared only with the first parent
-                    parent = Optional.ofNullable(commit.getParentCount() > 0 ? commit.getParent(0) : null);
+                    Optional<RevCommit> parent = Optional.ofNullable(commit.getParentCount() > 0 ? commit.getParent(0) : null);
+                    oldCommitId = parent.map(p -> utf8Slice(p.getName()));
                     // skip other files after detecting renames, which a path filter in the formatter would break
                     entries = Iterators.filter(formatter.scan(getTree(parent), getTree(Optional.of(commit))).iterator(), this::isSelected);
                 }
@@ -155,19 +160,28 @@ public class DiffStatsTable
                 throw new TrinoException(GIT_READ_ERROR, "Failed to compare commit %s with its parent".formatted(commit.getName()), e);
             }
             DiffEntry entry = entries.next();
-            String commitId = commit.getName();
-            return new Change(commitId, parent.map(RevCommit::getName), entry, Suppliers.memoize(() -> readEdits(entry, commitId)));
+            String currentCommitName = commit.getName();
+            return new Change(commitId, oldCommitId, entry, Suppliers.memoize(() -> readLineCounts(entry, currentCommitName)));
         }
 
-        private Optional<EditList> readEdits(DiffEntry entry, String commitId)
+        private Optional<LineCounts> readLineCounts(DiffEntry entry, String currentCommitName)
         {
             try {
                 FileHeader header = formatter.toFileHeader(entry);
                 // line counts are unknown for binary files
-                return header.getPatchType() == PatchType.UNIFIED ? Optional.of(header.toEditList()) : Optional.empty();
+                if (header.getPatchType() != PatchType.UNIFIED) {
+                    return Optional.empty();
+                }
+                int added = 0;
+                int deleted = 0;
+                for (Edit edit : header.toEditList()) {
+                    added += edit.getLengthB();
+                    deleted += edit.getLengthA();
+                }
+                return Optional.of(new LineCounts(added, deleted));
             }
             catch (IOException e) {
-                throw new TrinoException(GIT_READ_ERROR, "Failed to compare commit %s with its parent".formatted(commitId), e);
+                throw new TrinoException(GIT_READ_ERROR, "Failed to compare commit %s with its parent".formatted(currentCommitName), e);
             }
         }
 

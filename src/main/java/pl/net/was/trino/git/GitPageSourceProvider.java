@@ -1,0 +1,92 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package pl.net.was.trino.git;
+
+import com.google.common.collect.ImmutableList;
+import com.google.inject.Inject;
+import io.trino.spi.TrinoException;
+import io.trino.spi.connector.ColumnHandle;
+import io.trino.spi.connector.ConnectorPageSource;
+import io.trino.spi.connector.ConnectorPageSourceProvider;
+import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.connector.ConnectorSplit;
+import io.trino.spi.connector.ConnectorTableCredentials;
+import io.trino.spi.connector.ConnectorTableHandle;
+import io.trino.spi.connector.ConnectorTransactionHandle;
+import io.trino.spi.connector.DynamicFilter;
+import io.trino.spi.connector.MemoryContext;
+import org.eclipse.jgit.api.Git;
+import org.eclipse.jgit.lib.Ref;
+
+import java.io.IOException;
+import java.util.List;
+import java.util.Optional;
+
+import static java.util.Objects.requireNonNull;
+import static pl.net.was.trino.git.GitErrorCode.GIT_READ_ERROR;
+
+public class GitPageSourceProvider
+        implements ConnectorPageSourceProvider
+{
+    private final GitRepositoryManager repositoryManager;
+
+    @Inject
+    public GitPageSourceProvider(GitRepositoryManager repositoryManager)
+    {
+        this.repositoryManager = requireNonNull(repositoryManager, "repositoryManager is null");
+    }
+
+    @Override
+    public ConnectorPageSource createPageSource(
+            ConnectorTransactionHandle transaction,
+            ConnectorSession session,
+            ConnectorSplit split,
+            ConnectorTableHandle table,
+            Optional<ConnectorTableCredentials> tableCredentials,
+            List<ColumnHandle> columns,
+            DynamicFilter dynamicFilter,
+            MemoryContext memoryContext)
+    {
+        GitSplit gitSplit = (GitSplit) split;
+        GitTableHandle gitTableHandle = (GitTableHandle) table;
+
+        ImmutableList.Builder<GitColumnHandle> handles = ImmutableList.builderWithExpectedSize(columns.size());
+        for (ColumnHandle handle : columns) {
+            handles.add((GitColumnHandle) handle);
+        }
+
+        GitClient.Table gitTable = GitClient.Table.fromName(gitSplit.table().getTableName());
+        Optional<List<String>> commitIds = gitSplit.commitIds();
+        Optional<List<String>> requiredObjectIds = gitTable.isSplitByCommits() ? commitIds : Optional.empty();
+        Git repo = repositoryManager.getRepository(gitSplit.table().getSchemaName(), gitSplit.snapshot(), requiredObjectIds);
+
+        Optional<List<String>> paths = gitSplit.paths().or(() -> gitTable.getPathColumn()
+                .flatMap(pathColumn -> GitMetadata.getPaths(gitTableHandle.constraint(), pathColumn)));
+        List<Ref> refs = readRefs(gitSplit, repo, commitIds);
+        return gitTable.getReader().createPageSource(handles.build(), repo, refs, commitIds, paths, dynamicFilter, memoryContext);
+    }
+
+    private static List<Ref> readRefs(GitSplit split, Git repo, Optional<List<String>> commitIds)
+    {
+        if (commitIds.isPresent()) {
+            return List.of();
+        }
+        try {
+            return split.snapshot().getRefs(repo.getRepository());
+        }
+        catch (IOException e) {
+            throw new TrinoException(GIT_READ_ERROR, "Failed to read refs", e);
+        }
+    }
+}

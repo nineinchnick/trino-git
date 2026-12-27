@@ -23,9 +23,9 @@ import java.io.IOException;
 import java.util.List;
 import java.util.Optional;
 
-import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.spi.type.VarcharType.VARCHAR;
-import static pl.net.was.trino.git.ColumnValues.toVarcharArray;
+import static pl.net.was.trino.git.ColumnValues.writeString;
+import static pl.net.was.trino.git.ColumnValues.writeVarcharArray;
 import static pl.net.was.trino.git.GitErrorCode.GIT_READ_ERROR;
 import static pl.net.was.trino.git.TableColumn.column;
 
@@ -33,10 +33,10 @@ public class IdentsTable
         implements GitTableReader<Group>
 {
     private static final List<TableColumn<Group>> COLUMNS = List.of(
-            column("email", VARCHAR, "Main email", group -> utf8Slice(group.primary().email())),
-            column("name", VARCHAR, "Main name", group -> utf8Slice(group.primary().name())),
-            column("extra_emails", new ArrayType(VARCHAR), "Other emails used by the same person", group -> toVarcharArray(group.extraEmails())),
-            column("extra_names", new ArrayType(VARCHAR), "Other names used by the same person", group -> toVarcharArray(group.extraNames())));
+            column("email", VARCHAR, "Main email", (group, out) -> writeString(out, group.primary().email())),
+            column("name", VARCHAR, "Main name", (group, out) -> writeString(out, group.primary().name())),
+            column("extra_emails", new ArrayType(VARCHAR), "Other emails used by the same person", (group, out) -> writeVarcharArray(out, group.extraEmails())),
+            column("extra_names", new ArrayType(VARCHAR), "Other names used by the same person", (group, out) -> writeVarcharArray(out, group.extraNames())));
 
     @Override
     public List<TableColumn<Group>> getColumns()

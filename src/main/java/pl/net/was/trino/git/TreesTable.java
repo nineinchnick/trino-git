@@ -17,6 +17,7 @@ import com.google.common.base.Suppliers;
 import com.google.common.collect.AbstractIterator;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterators;
+import io.airlift.slice.Slice;
 import io.trino.spi.TrinoException;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.TypeOperators;
@@ -44,7 +45,10 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.VarcharType.VARCHAR;
-import static pl.net.was.trino.git.ColumnValues.toVarcharMap;
+import static pl.net.was.trino.git.ColumnValues.writeInt;
+import static pl.net.was.trino.git.ColumnValues.writeSlice;
+import static pl.net.was.trino.git.ColumnValues.writeString;
+import static pl.net.was.trino.git.ColumnValues.writeVarcharMap;
 import static pl.net.was.trino.git.CommitWalks.walkCommits;
 import static pl.net.was.trino.git.GitErrorCode.GIT_READ_ERROR;
 import static pl.net.was.trino.git.TableColumn.column;
@@ -67,25 +71,38 @@ public class TreesTable
         }
     };
     private static final MapType ATTRIBUTES_TYPE = new MapType(VARCHAR, VARCHAR, new TypeOperators());
-    private static final Map<FileMode, String> FILE_MODES = Map.of(
-            FileMode.REGULAR_FILE, "file",
-            FileMode.EXECUTABLE_FILE, "executable",
-            FileMode.SYMLINK, "symlink",
-            FileMode.GITLINK, "submodule",
-            FileMode.TREE, "directory");
+    private static final Slice UNKNOWN_FILE_MODE = utf8Slice("unknown");
+    private static final Map<FileMode, Slice> FILE_MODES = Map.of(
+            FileMode.REGULAR_FILE, utf8Slice("file"),
+            FileMode.EXECUTABLE_FILE, utf8Slice("executable"),
+            FileMode.SYMLINK, utf8Slice("symlink"),
+            FileMode.GITLINK, utf8Slice("submodule"),
+            FileMode.TREE, utf8Slice("directory"));
+    private static final Map<Integer, Slice> OCTAL_MODES = Map.of(
+            FileMode.REGULAR_FILE.getBits(), utf8Slice("100644"),
+            FileMode.EXECUTABLE_FILE.getBits(), utf8Slice("100755"),
+            FileMode.SYMLINK.getBits(), utf8Slice("120000"),
+            FileMode.GITLINK.getBits(), utf8Slice("160000"),
+            FileMode.TREE.getBits(), utf8Slice("040000"));
     private static final List<TableColumn<TreeEntry>> COLUMNS = List.of(
-            column("commit_id", VARCHAR, "Commit id", entry -> utf8Slice(entry.commitId())),
+            column("commit_id", VARCHAR, "Commit id", (entry, out) -> writeSlice(out, entry.commitId())),
             // there are also deprecated modes, used only by very old versions of git
-            column("file_mode", VARCHAR, "One of file, executable, symlink, submodule, directory", entry -> utf8Slice(FILE_MODES.getOrDefault(entry.fileMode(), "unknown"))),
+            column("file_mode", VARCHAR, "One of file, executable, symlink, submodule, directory", (entry, out) -> writeSlice(out, FILE_MODES.getOrDefault(entry.fileMode(), UNKNOWN_FILE_MODE))),
             // like git ls-tree
-            column("mode", VARCHAR, "Raw file mode in octal, like 100644, the same as in git ls-tree", entry -> utf8Slice("%06o".formatted(entry.mode()))),
-            column("object_id", VARCHAR, "Id of the file contents, the directory tree, or the submodule commit", entry -> utf8Slice(entry.objectId())),
-            column("file_name", VARCHAR, "File name", entry -> utf8Slice(entry.fileName())),
-            column("path_name", VARCHAR, "Full file path", entry -> utf8Slice(entry.pathName())),
-            column("attributes", ATTRIBUTES_TYPE, "Git attributes of the file from .gitattributes, true or false for attributes that are set or unset", entry -> toVarcharMap(ATTRIBUTES_TYPE, entry.attributes().get())),
-            column("depth", INTEGER, "Number of parent directories of the file", entry -> (long) entry.depth()));
+            column("mode", VARCHAR, "Raw file mode in octal, like 100644, the same as in git ls-tree", (entry, out) -> writeSlice(out, formatMode(entry.mode()))),
+            column("object_id", VARCHAR, "Id of the file contents, the directory tree, or the submodule commit", (entry, out) -> writeString(out, entry.objectId())),
+            column("file_name", VARCHAR, "File name", (entry, out) -> writeString(out, entry.fileName())),
+            column("path_name", VARCHAR, "Full file path", (entry, out) -> writeString(out, entry.pathName())),
+            column("attributes", ATTRIBUTES_TYPE, "Git attributes of the file from .gitattributes, true or false for attributes that are set or unset", (entry, out) -> writeVarcharMap(out, entry.attributes().get())),
+            column("depth", INTEGER, "Number of parent directories of the file", (entry, out) -> writeInt(out, entry.depth())));
 
-    public record TreeEntry(String commitId, FileMode fileMode, int mode, String objectId, String fileName, String pathName, int depth, Supplier<Map<String, String>> attributes) {}
+    public record TreeEntry(Slice commitId, FileMode fileMode, int mode, String objectId, String fileName, String pathName, int depth, Supplier<Map<String, String>> attributes) {}
+
+    private static Slice formatMode(int mode)
+    {
+        Slice cached = OCTAL_MODES.get(mode);
+        return cached != null ? cached : utf8Slice("%06o".formatted(mode));
+    }
 
     @Override
     public List<TableColumn<TreeEntry>> getColumns()
@@ -107,6 +124,7 @@ public class TreesTable
         private final TreeWalk treeWalk;
         private Iterator<RevCommit> commits;
         private RevCommit commit;
+        private Slice commitId;
 
         private TreesIterator(Repository repository, List<Ref> refs, Optional<List<String>> commitIds, Optional<List<String>> paths)
         {
@@ -146,6 +164,7 @@ public class TreesTable
                         return endOfData();
                     }
                     commit = commits.next();
+                    commitId = utf8Slice(commit.getName());
                     treeWalk.reset(commit.getTree());
                 }
             }
@@ -153,7 +172,7 @@ public class TreesTable
                 throw new TrinoException(GIT_READ_ERROR, "Failed to read the tree of commit " + commit.getName(), e);
             }
             return new TreeEntry(
-                    commit.getName(),
+                    commitId,
                     treeWalk.getFileMode(),
                     treeWalk.getRawMode(0),
                     treeWalk.getObjectId(0).getName(),

@@ -13,8 +13,9 @@
  */
 package pl.net.was.trino.git;
 
-import io.trino.spi.block.Block;
-import io.trino.spi.connector.RecordCursor;
+import io.trino.spi.connector.ConnectorPageSource;
+import io.trino.spi.connector.MemoryContext;
+import io.trino.spi.type.ArrayType;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.lib.PersonIdent;
 import org.junit.jupiter.api.Test;
@@ -23,14 +24,14 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
-import java.util.stream.IntStream;
 
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.time.ZoneOffset.UTC;
 import static org.assertj.core.api.Assertions.assertThat;
+import static pl.net.was.trino.git.TestingPageSources.emptyDynamicFilter;
+import static pl.net.was.trino.git.TestingPageSources.readRows;
 
 public class TestGitIdents
 {
@@ -54,30 +55,29 @@ public class TestGitIdents
         GitRepositoryManager repositoryManager = new GitRepositoryManager(new GitConfig()
                 .setUrl(source.toUri())
                 .setCacheDirectory(tempDir.resolve("cache").toFile()));
-        List<List<Object>> rows = new ArrayList<>();
-        try (Git repo = repositoryManager.getRepository("default", Snapshot.latest(0));
-                RecordCursor cursor = new IdentsTable().createCursor(
-                        List.of(
-                                new GitColumnHandle("email", VARCHAR, 0),
-                                new GitColumnHandle("name", VARCHAR, 1),
-                                new GitColumnHandle("extra_emails", VARCHAR, 2),
-                                new GitColumnHandle("extra_names", VARCHAR, 3)),
-                        repo,
-                        repo.getRepository().getRefDatabase().getRefs(),
-                        Optional.empty(),
-                        Optional.empty())) {
-            while (cursor.advanceNextPosition()) {
-                rows.add(List.of(
-                        cursor.getSlice(0).toStringUtf8(),
-                        cursor.getSlice(1).toStringUtf8(),
-                        toList((Block) cursor.getObject(2)),
-                        toList((Block) cursor.getObject(3))));
-            }
+        List<GitColumnHandle> columns = List.of(
+                new GitColumnHandle("email", VARCHAR, 0),
+                new GitColumnHandle("name", VARCHAR, 1),
+                new GitColumnHandle("extra_emails", new ArrayType(VARCHAR), 2),
+                new GitColumnHandle("extra_names", new ArrayType(VARCHAR), 3));
+        List<List<Object>> rows;
+        try (Git repo = repositoryManager.getRepository("default", Snapshot.latest(0))) {
+            ConnectorPageSource pageSource = new IdentsTable().createPageSource(
+                    columns,
+                    repo,
+                    repo.getRepository().getRefDatabase().getRefs(),
+                    Optional.empty(),
+                    Optional.empty(),
+                    emptyDynamicFilter(),
+                    MemoryContext.NO_LIMIT);
+            rows = readRows(pageSource, columns);
+        }
+        finally {
+            repositoryManager.close();
         }
         assertThat(rows).containsExactlyInAnyOrder(
                 List.of("joe@example.com", "Joe Developer", List.of("joe@laptop.local"), List.of("J. Developer", "joe")),
                 List.of("ann@example.com", "Ann", List.of(), List.of()));
-        repositoryManager.close();
     }
 
     @Test
@@ -130,12 +130,5 @@ public class TestGitIdents
     {
         PersonIdent ident = new PersonIdent(name, email, Instant.ofEpochSecond(1_600_000_000L), UTC);
         git.commit().setMessage(name).setAllowEmpty(true).setAuthor(ident).setCommitter(ident).setSign(false).call();
-    }
-
-    private static List<String> toList(Block block)
-    {
-        return IntStream.range(0, block.getPositionCount())
-                .mapToObj(position -> VARCHAR.getSlice(block, position).toStringUtf8())
-                .toList();
     }
 }

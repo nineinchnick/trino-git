@@ -30,12 +30,12 @@ import java.util.List;
 import java.util.Optional;
 import java.util.function.Supplier;
 
-import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_SECONDS;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static org.eclipse.jgit.lib.Constants.R_TAGS;
-import static pl.net.was.trino.git.ColumnValues.toSlice;
-import static pl.net.was.trino.git.ColumnValues.toTimestamp;
+import static pl.net.was.trino.git.ColumnValues.writeOptionalString;
+import static pl.net.was.trino.git.ColumnValues.writeOptionalTimestamp;
+import static pl.net.was.trino.git.ColumnValues.writeString;
 import static pl.net.was.trino.git.GitErrorCode.GIT_READ_ERROR;
 import static pl.net.was.trino.git.TableColumn.column;
 
@@ -43,10 +43,10 @@ public class TagsTable
         implements GitTableReader<TagsTable.Tag>
 {
     private static final List<TableColumn<Tag>> COLUMNS = List.of(
-            column("object_id", VARCHAR, "Id of the object the tag points to: a tag object or a commit", tag -> utf8Slice(tag.ref().getObjectId().getName())),
-            column("commit_id", VARCHAR, "Id of the tagged commit, NULL if the tag points to a tree or a blob", tag -> toSlice(tag.target().get().commitId())),
-            column("name", VARCHAR, "Full ref name, like refs/tags/v1.0", tag -> utf8Slice(tag.ref().getName())),
-            column("tag_time", TIMESTAMP_TZ_SECONDS, "Time of an annotated tag, NULL for lightweight tags and tags without one", tag -> tag.target().get().tagger().map(ColumnValues::toTimestamp).orElse(null)));
+            column("object_id", VARCHAR, "Id of the object the tag points to: a tag object or a commit", (tag, out) -> writeString(out, tag.ref().getObjectId().getName())),
+            column("commit_id", VARCHAR, "Id of the tagged commit, NULL if the tag points to a tree or a blob", (tag, out) -> writeOptionalString(out, tag.target().get().commitId())),
+            column("name", VARCHAR, "Full ref name, like refs/tags/v1.0", (tag, out) -> writeString(out, tag.ref().getName())),
+            column("tag_time", TIMESTAMP_TZ_SECONDS, "Time of an annotated tag, NULL for lightweight tags and tags without one", (tag, out) -> writeOptionalTimestamp(out, tag.target().get().tagger())));
 
     public record Tag(Ref ref, Supplier<Target> target) {}
 

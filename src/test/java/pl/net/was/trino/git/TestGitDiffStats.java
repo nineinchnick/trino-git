@@ -13,18 +13,21 @@
  */
 package pl.net.was.trino.git;
 
-import io.trino.spi.connector.RecordCursor;
+import io.trino.spi.connector.ConnectorPageSource;
+import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.predicate.TupleDomain;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.api.MergeResult;
 import org.eclipse.jgit.lib.PersonIdent;
 import org.eclipse.jgit.revwalk.RevCommit;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
@@ -32,11 +35,15 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 
-import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.testing.TestingConnectorSession.SESSION;
 import static java.time.ZoneOffset.UTC;
+import static java.util.UUID.randomUUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
+import static pl.net.was.trino.git.TestingPageSources.emptyDynamicFilter;
+import static pl.net.was.trino.git.TestingPageSources.readRows;
 
 @TestInstance(PER_CLASS)
 public class TestGitDiffStats
@@ -46,7 +53,7 @@ public class TestGitDiffStats
             new GitColumnHandle("old_commit_id", VARCHAR, 1),
             new GitColumnHandle("path_name", VARCHAR, 2),
             new GitColumnHandle("change_type", VARCHAR, 3),
-            new GitColumnHandle("added_lines", BIGINT, 4));
+            new GitColumnHandle("added_lines", INTEGER, 4));
 
     private GitRepositoryManager repositoryManager;
     private RevCommit root;
@@ -77,8 +84,15 @@ public class TestGitDiffStats
                 .setCacheDirectory(tempDir.resolve("cache").toFile()));
     }
 
+    @AfterAll
+    public void tearDown()
+    {
+        repositoryManager.close();
+    }
+
     @Test
     public void testComparesCommitsWithFirstParent()
+            throws IOException
     {
         assertThat(read(Optional.empty())).containsExactlyInAnyOrder(
                 row(root, null, "root.txt", "added", 1),
@@ -89,6 +103,7 @@ public class TestGitDiffStats
 
     @Test
     public void testReadsSelectedCommits()
+            throws IOException
     {
         assertThat(read(Optional.of(List.of(main.getName())))).containsExactly(
                 row(main, root, "main.txt", "added", 1));
@@ -124,44 +139,43 @@ public class TestGitDiffStats
         GitRepositoryManager manager = new GitRepositoryManager(new GitConfig()
                 .setUrl(source.toUri())
                 .setCacheDirectory(tempDir.resolve("cache").toFile()));
-        try (RecordCursor cursor = new DiffStatsTable().createCursor(
-                List.of(new GitColumnHandle("commit_id", VARCHAR, 0), new GitColumnHandle("path_name", VARCHAR, 1), new GitColumnHandle("change_type", VARCHAR, 2)),
-                manager.getRepository("default", Snapshot.latest(0)),
-                manager.getRepository("default", Snapshot.latest(0)).getRepository().getRefDatabase().getRefs(),
-                Optional.of(List.of(copied.getName(), moved.getName())),
-                Optional.empty())) {
-            List<List<Object>> rows = new ArrayList<>();
-            while (cursor.advanceNextPosition()) {
-                rows.add(List.of(cursor.getSlice(0).toStringUtf8(), cursor.getSlice(1).toStringUtf8(), cursor.getSlice(2).toStringUtf8()));
-            }
-            assertThat(rows).containsExactlyInAnyOrder(
+        try {
+            List<GitColumnHandle> columns = List.of(
+                    new GitColumnHandle("commit_id", VARCHAR, 0),
+                    new GitColumnHandle("path_name", VARCHAR, 1),
+                    new GitColumnHandle("change_type", VARCHAR, 2));
+            Git repo = manager.getRepository("default", Snapshot.latest(0));
+            ConnectorPageSource pageSource = new DiffStatsTable().createPageSource(
+                    columns,
+                    repo,
+                    repo.getRepository().getRefDatabase().getRefs(),
+                    Optional.of(List.of(copied.getName(), moved.getName())),
+                    Optional.empty(),
+                    emptyDynamicFilter(),
+                    MemoryContext.NO_LIMIT);
+            assertThat(readRows(pageSource, columns)).containsExactlyInAnyOrder(
                     List.of(copied.getName(), "copy.txt", "added"),
                     List.of(moved.getName(), "first.txt", "renamed"),
                     List.of(moved.getName(), "second.txt", "copied"));
         }
-        manager.close();
+        finally {
+            manager.close();
+        }
     }
 
     private List<List<Object>> read(Optional<List<String>> commitIds)
+            throws IOException
     {
-        GitRecordSet recordSet = new GitRecordSet(
+        ConnectorPageSource pageSource = new GitPageSourceProvider(repositoryManager).createPageSource(
+                new GitTransactionHandle(randomUUID()),
+                SESSION,
                 new GitSplit(new SchemaTableName("default", "diff_stats"), commitIds, Snapshot.latest(0)),
                 new GitTableHandle("default", "diff_stats", TupleDomain.all()),
-                COLUMNS,
-                repositoryManager.getRepository("default", Snapshot.latest(0)));
-        List<List<Object>> rows = new ArrayList<>();
-        try (RecordCursor cursor = recordSet.cursor()) {
-            while (cursor.advanceNextPosition()) {
-                List<Object> row = new ArrayList<>();
-                row.add(cursor.getSlice(0).toStringUtf8());
-                row.add(cursor.isNull(1) ? null : cursor.getSlice(1).toStringUtf8());
-                row.add(cursor.getSlice(2).toStringUtf8());
-                row.add(cursor.getSlice(3).toStringUtf8());
-                row.add(cursor.getLong(4));
-                rows.add(row);
-            }
-        }
-        return rows;
+                Optional.empty(),
+                List.copyOf(COLUMNS),
+                emptyDynamicFilter(),
+                MemoryContext.NO_LIMIT);
+        return readRows(pageSource, COLUMNS);
     }
 
     private static List<Object> row(RevCommit commit, RevCommit parent, String path, String changeType, long addedLines)
