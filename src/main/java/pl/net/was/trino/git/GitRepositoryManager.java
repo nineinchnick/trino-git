@@ -72,6 +72,8 @@ import java.nio.file.attribute.UserPrincipal;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -586,22 +588,30 @@ public class GitRepositoryManager
     private static Snapshot captureSnapshot(Repository repository, long refreshGeneration)
     {
         ImmutableMap.Builder<String, String> refs = ImmutableMap.builder();
-        Optional<String> headTarget = Optional.empty();
+        Map<String, String> symbolicTargets = new LinkedHashMap<>();
         try {
             for (Ref ref : repository.getRefDatabase().getRefs()) {
-                if (ref.getName().equals(HEAD) && ref.isSymbolic()) {
-                    headTarget = Optional.of(ref.getTarget().getName());
+                if (ref.isSymbolic()) {
+                    symbolicTargets.put(ref.getName(), ref.getTarget().getName());
                 }
                 // symbolic refs to unborn branches, like HEAD in an empty repository, don't point to any object
                 if (ref.getObjectId() != null) {
                     refs.put(ref.getName(), ref.getObjectId().getName());
                 }
             }
+            // getRefs() omits unresolved symbolic refs (such as unborn HEAD chains); traverse HEAD directly
+            Ref current = repository.exactRef(HEAD);
+            Set<String> visited = new HashSet<>();
+            while (current != null && current.isSymbolic() && visited.add(current.getName())) {
+                Ref target = current.getTarget();
+                symbolicTargets.putIfAbsent(current.getName(), target.getName());
+                current = target;
+            }
         }
         catch (IOException e) {
             throw new TrinoException(GIT_READ_ERROR, "Failed to read refs", e);
         }
-        return new Snapshot(refreshGeneration, Optional.of(refs.buildOrThrow()), headTarget);
+        return Snapshot.pinned(refreshGeneration, refs.buildOrThrow(), symbolicTargets);
     }
 
     private RepositorySpec getSpec(String schemaName)

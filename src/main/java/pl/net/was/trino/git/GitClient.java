@@ -35,11 +35,18 @@ public class GitClient
         BRANCHES(Optional.empty(), false, Optional.empty()),
         COMMITS(Optional.of("object_id"), true, Optional.empty()),
         COMMIT_STATS(Optional.of("object_id"), true, Optional.empty()),
+        CONFIG(Optional.empty(), false, Optional.empty()),
+        DIFFS(Optional.of("commit_id"), true, Optional.of("path_name")),
         DIFF_STATS(Optional.of("commit_id"), true, Optional.of("path_name")),
+        FILES(Optional.empty(), false, Optional.of("path")),
         IDENTS(Optional.empty(), false, Optional.empty()),
+        NOTES(Optional.empty(), false, Optional.empty()),
+        OBJECTS(Optional.of("object_id"), false, Optional.empty()),
+        REFLOG(Optional.empty(), false, Optional.empty()),
+        REFS(Optional.empty(), false, Optional.empty()),
+        SUBMODULES(Optional.of("commit_id"), true, Optional.of("path")),
         TAGS(Optional.empty(), false, Optional.empty()),
-        TREES(Optional.of("commit_id"), true, Optional.of("path_name")),
-        OBJECTS(Optional.of("object_id"), false, Optional.empty());
+        TREES(Optional.of("commit_id"), true, Optional.of("path_name"));
 
         private final Optional<String> idColumn;
         private final boolean splitByCommits;
@@ -150,11 +157,18 @@ public class GitClient
             case BRANCHES -> new BranchesTable();
             case COMMITS -> new CommitsTable();
             case COMMIT_STATS -> new CommitStatsTable();
+            case CONFIG -> new ConfigTable();
+            case DIFFS -> new DiffsTable(config.getMaxPatchBytes().toBytes());
             case DIFF_STATS -> new DiffStatsTable();
+            case FILES -> new FilesTable(typeManager, config.getMaxBlobSize().toBytes());
             case IDENTS -> new IdentsTable();
+            case NOTES -> new NotesTable(config.getMaxBlobSize().toBytes());
+            case OBJECTS -> new ObjectsTable(config.getMaxBlobSize().toBytes());
+            case REFLOG -> new ReflogTable();
+            case REFS -> new RefsTable();
+            case SUBMODULES -> new SubmodulesTable();
             case TAGS -> new TagsTable();
             case TREES -> new TreesTable(typeManager);
-            case OBJECTS -> new ObjectsTable(config.getMaxBlobSize().toBytes());
         };
     }
 }

@@ -27,6 +27,7 @@ import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.EmptyPageSource;
 import io.trino.spi.connector.MemoryContext;
+import io.trino.spi.predicate.TupleDomain;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.errors.MissingObjectException;
 import org.eclipse.jgit.lib.Ref;
@@ -81,22 +82,32 @@ public class GitPageSourceProvider
         RepositorySpec spec = repositoryManager.getRepositorySpec(gitSplit.table().getSchemaName());
         validatePartialCloneSupport(spec, new GitRepositoryManager.RepositoryCapabilities(spec.filter(), spec.cloneDepth().isPresent()), gitTable, projectedColumns);
         Optional<List<String>> commitIds = gitSplit.commitIds();
-        Optional<List<String>> requiredObjectIds = (gitTable.isSplitByCommits() || gitTable == GitClient.Table.OBJECTS) ? commitIds : Optional.empty();
+        Optional<List<String>> requiredObjectIds = (gitTable.isSplitByCommits() || gitTable == GitClient.Table.OBJECTS || gitTable == GitClient.Table.FILES)
+                ? commitIds
+                : Optional.empty();
         Git repo = repositoryManager.getRepository(gitSplit.table().getSchemaName(), gitSplit.snapshot(), requiredObjectIds);
         GitRepositoryManager.RepositoryCapabilities capabilities = GitRepositoryManager.inspectRepository(repo.getRepository(), spec);
         validatePartialCloneSupport(spec, capabilities, gitTable, projectedColumns);
 
+        TupleDomain<ColumnHandle> dynamicPredicate = dynamicFilter.getCurrentPredicate();
+        TupleDomain<GitColumnHandle> effectiveConstraint = dynamicPredicate.isAll()
+                ? gitTableHandle.constraint()
+                : gitTableHandle.constraint().intersect(dynamicPredicate.transformKeys(GitColumnHandle.class::cast));
+        if (effectiveConstraint.isNone()) {
+            return new EmptyPageSource();
+        }
+
         Optional<List<String>> paths = gitSplit.paths().or(() -> gitTable.getPathColumn()
-                .flatMap(pathColumn -> GitMetadata.getPaths(gitTableHandle.constraint(), pathColumn)));
-        GitMetadata.CommitTimeBounds commitTimeBounds = GitMetadata.getCommitTimeBounds(gitTableHandle.constraint());
+                .flatMap(pathColumn -> GitMetadata.getPaths(effectiveConstraint, pathColumn)));
+        GitMetadata.CommitTimeBounds commitTimeBounds = GitMetadata.getCommitTimeBounds(effectiveConstraint);
         ScanFilter filter = ScanFilter.builder()
                 .setIds(commitIds)
                 .setPaths(paths)
-                .setPathPrefix(gitTable.getPathColumn().flatMap(pathColumn -> GitMetadata.getPathPrefix(gitTableHandle.constraint(), pathColumn)))
-                .setMaxDepth(GitMetadata.getMaxDepth(gitTableHandle.constraint()))
-                .setChangeTypes(GitMetadata.getChangeTypes(gitTableHandle.constraint()))
-                .setOldPaths(GitMetadata.getPaths(gitTableHandle.constraint(), "old_path_name"))
-                .setRefNames(GitMetadata.getRefNames(gitTableHandle.constraint()))
+                .setPathPrefix(gitTable.getPathColumn().flatMap(pathColumn -> GitMetadata.getPathPrefix(effectiveConstraint, pathColumn)))
+                .setMaxDepth(GitMetadata.getMaxDepth(effectiveConstraint))
+                .setChangeTypes(GitMetadata.getChangeTypes(effectiveConstraint))
+                .setOldPaths(GitMetadata.getPaths(effectiveConstraint, "old_path_name"))
+                .setRefNames(GitMetadata.getRefNames(effectiveConstraint, gitTable))
                 .setMinCommitEpochSeconds(commitTimeBounds.minEpochSeconds())
                 .setMaxCommitEpochSeconds(commitTimeBounds.maxEpochSeconds())
                 .setLimit(gitTableHandle.limit())

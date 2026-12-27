@@ -13,28 +13,96 @@
  */
 package pl.net.was.trino.git;
 
+import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.predicate.TupleDomain;
 
+import java.util.Objects;
+import java.util.Optional;
 import java.util.OptionalLong;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static java.util.Objects.requireNonNull;
 
-public record GitTableHandle(String schemaName, String tableName, TupleDomain<GitColumnHandle> constraint, OptionalLong limit)
+public final class GitTableHandle
         implements ConnectorTableHandle
 {
-    public GitTableHandle
+    private final String schemaName;
+    private final String tableName;
+    private final TupleDomain<GitColumnHandle> constraint;
+    private final OptionalLong limit;
+    private final Optional<TableVersion> version;
+
+    @JsonCreator
+    GitTableHandle(
+            @JsonProperty("schemaName") String schemaName,
+            @JsonProperty("tableName") String tableName,
+            @JsonProperty("constraint") TupleDomain<GitColumnHandle> constraint,
+            @JsonProperty("limit") OptionalLong limit,
+            @JsonProperty("version") Optional<TableVersion> version)
     {
-        requireNonNull(schemaName, "schemaName is null");
-        requireNonNull(tableName, "tableName is null");
-        requireNonNull(constraint, "constraint is null");
-        requireNonNull(limit, "limit is null");
+        this.schemaName = requireNonNull(schemaName, "schemaName is null");
+        this.tableName = requireNonNull(tableName, "tableName is null");
+        this.constraint = requireNonNull(constraint, "constraint is null");
+        this.limit = requireNonNull(limit, "limit is null");
+        this.version = version == null ? Optional.empty() : version;
     }
 
     public GitTableHandle(String schemaName, String tableName, TupleDomain<GitColumnHandle> constraint)
     {
-        this(schemaName, tableName, constraint, OptionalLong.empty());
+        this(schemaName, tableName, constraint, OptionalLong.empty(), Optional.empty());
+    }
+
+    GitTableHandle(String schemaName, String tableName, TupleDomain<GitColumnHandle> constraint, OptionalLong limit)
+    {
+        this(schemaName, tableName, constraint, limit, Optional.empty());
+    }
+
+    public GitTableHandle withConstraint(TupleDomain<GitColumnHandle> newConstraint)
+    {
+        return new GitTableHandle(schemaName, tableName, newConstraint, limit, version);
+    }
+
+    public GitTableHandle withLimit(OptionalLong newLimit)
+    {
+        return new GitTableHandle(schemaName, tableName, constraint, newLimit, version);
+    }
+
+    public GitTableHandle withVersion(Optional<TableVersion> newVersion)
+    {
+        return new GitTableHandle(schemaName, tableName, constraint, limit, newVersion);
+    }
+
+    @JsonProperty
+    public String schemaName()
+    {
+        return schemaName;
+    }
+
+    @JsonProperty
+    public String tableName()
+    {
+        return tableName;
+    }
+
+    @JsonProperty
+    public TupleDomain<GitColumnHandle> constraint()
+    {
+        return constraint;
+    }
+
+    @JsonProperty
+    public OptionalLong limit()
+    {
+        return limit;
+    }
+
+    @JsonProperty
+    public Optional<TableVersion> version()
+    {
+        return version;
     }
 
     public SchemaTableName toSchemaTableName()
@@ -43,10 +111,35 @@ public record GitTableHandle(String schemaName, String tableName, TupleDomain<Gi
     }
 
     @Override
+    public boolean equals(Object o)
+    {
+        if (this == o) {
+            return true;
+        }
+        if (!(o instanceof GitTableHandle other)) {
+            return false;
+        }
+        return schemaName.equals(other.schemaName)
+                && tableName.equals(other.tableName)
+                && constraint.equals(other.constraint)
+                && limit.equals(other.limit)
+                && version.equals(other.version);
+    }
+
+    @Override
+    public int hashCode()
+    {
+        return Objects.hash(schemaName, tableName, constraint, limit, version);
+    }
+
+    @Override
     public String toString()
     {
         StringBuilder builder = new StringBuilder();
         builder.append(schemaName).append(':').append(tableName);
+        if (version.isPresent()) {
+            builder.append('@').append(version.orElseThrow());
+        }
         if (!constraint.isAll()) {
             builder.append(" constraint=").append(constraint);
         }
@@ -54,5 +147,40 @@ public record GitTableHandle(String schemaName, String tableName, TupleDomain<Gi
             builder.append(" limit=").append(limit.orElseThrow());
         }
         return builder.toString();
+    }
+
+    public record TableVersion(
+            @JsonProperty("kind") Kind kind,
+            @JsonProperty("ref") Optional<String> ref,
+            @JsonProperty("epochSeconds") OptionalLong epochSeconds)
+    {
+        public TableVersion
+        {
+            requireNonNull(kind, "kind is null");
+            requireNonNull(ref, "ref is null");
+            requireNonNull(epochSeconds, "epochSeconds is null");
+            if (kind == Kind.REF) {
+                checkArgument(ref.isPresent() && !ref.orElseThrow().isEmpty() && epochSeconds.isEmpty(), "REF version requires non-empty ref");
+            }
+            else {
+                checkArgument(ref.isEmpty() && epochSeconds.isPresent(), "TIMESTAMP version requires epochSeconds");
+            }
+        }
+
+        public static TableVersion forRef(String ref)
+        {
+            return new TableVersion(Kind.REF, Optional.of(requireNonNull(ref, "ref is null")), OptionalLong.empty());
+        }
+
+        public static TableVersion forTimestamp(long epochSeconds)
+        {
+            return new TableVersion(Kind.TIMESTAMP, Optional.empty(), OptionalLong.of(epochSeconds));
+        }
+
+        public enum Kind
+        {
+            REF,
+            TIMESTAMP,
+        }
     }
 }

@@ -85,6 +85,8 @@ The catalog supports these properties:
 | `git.pack-cache-size`           | Total JVM-wide size of the JGit pack window cache (`WindowCacheConfig.packedGitLimit`).                                                                                         | `64MB`                                                |
 | `git.delta-base-cache-size`     | Maximum size of each JGit `WindowCursor` delta base cache (`WindowCacheConfig.deltaBaseCacheLimit`).                                                                            | `10MB`                                                |
 | `git.pack-window-size`          | Window size for JGit packfile reads, must be a power of 2 (`WindowCacheConfig.packedGitWindowSize`).                                                                            | `64kB`                                                |
+| `git.max-blob-size`             | Maximum blob size decoded into `objects.text`, `files.contents`, `files.text`, and `notes.contents`.                                                                            | `10MB`                                                |
+| `git.max-patch-bytes`           | Maximum unified diff patch size in bytes for `diffs.patch` before truncation (`diffs.is_truncated`).                                                                            | `1MB`                                                 |
 
 Keep credentials out of the catalog file by reading them from environment variables, for example
 `git.password=${ENV:GIT_TOKEN}`. For GitHub, use a token as the password and any non-empty username.
@@ -158,26 +160,40 @@ The `commits`, `diff_stats` and `trees` tables read every commit reachable from 
 
 Branches of the remote repository.
 
-| Column      | Type      | Description                                         |
-|-------------|-----------|-----------------------------------------------------|
-| `object_id` | `varchar` | Id of the commit the branch points to               |
-| `name`      | `varchar` | Full ref name, like `refs/heads/main`               |
-| `is_merged` | `boolean` | Whether the branch is merged into the `HEAD` commit |
+| Column          | Type      | Description                                                                   |
+|-----------------|-----------|-------------------------------------------------------------------------------|
+| `object_id`     | `varchar` | Id of the commit the branch points to                                         |
+| `name`          | `varchar` | Full ref name, like `refs/heads/main`                                         |
+| `is_merged`     | `boolean` | Whether the branch is merged into the `HEAD` commit                           |
+| `short_name`    | `varchar` | Branch name without the `refs/heads/` prefix                                  |
+| `is_head`       | `boolean` | Whether symbolic `HEAD` points to this branch                                 |
+| `ahead_of_head` | `integer` | Number of commits reachable from this branch but not from `HEAD`              |
+| `behind_head`   | `integer` | Number of commits reachable from `HEAD` but not from this branch              |
 
 ## `commits`
 
-| Column            | Type                          | Description                                                                                                                         |
-|-------------------|-------------------------------|-------------------------------------------------------------------------------------------------------------------------------------|
-| `object_id`       | `varchar`                     | Commit id                                                                                                                           |
-| `author_name`     | `varchar`                     | Author name                                                                                                                         |
-| `author_email`    | `varchar`                     | Author email                                                                                                                        |
-| `committer_name`  | `varchar`                     | Committer name                                                                                                                      |
-| `committer_email` | `varchar`                     | Committer email                                                                                                                     |
-| `message`         | `varchar`                     | Full commit message                                                                                                                 |
-| `parents`         | `array(varchar)`              | Ids of the parent commits                                                                                                           |
-| `tree_id`         | `varchar`                     | Id of the root tree                                                                                                                 |
-| `commit_time`     | `timestamp(0) with time zone` | Time when the commit was made, in the committer's time zone                                                                         |
-| `author_time`     | `timestamp(0) with time zone` | Time when the change was originally made, in the author's time zone, which differs from commit_time after a rebase or a cherry-pick |
+| Column                        | Type                                          | Description                                                                                                                         |
+|-------------------------------|-----------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------|
+| `object_id`                   | `varchar`                                     | Commit id                                                                                                                           |
+| `author_name`                 | `varchar`                                     | Author name                                                                                                                         |
+| `author_email`                | `varchar`                                     | Author email                                                                                                                        |
+| `committer_name`              | `varchar`                                     | Committer name                                                                                                                      |
+| `committer_email`             | `varchar`                                     | Committer email                                                                                                                     |
+| `message`                     | `varchar`                                     | Full commit message                                                                                                                 |
+| `parents`                     | `array(varchar)`                              | Ids of the parent commits                                                                                                           |
+| `tree_id`                     | `varchar`                                     | Id of the root tree                                                                                                                 |
+| `commit_time`                 | `timestamp(0) with time zone`                 | Time when the commit was made, in the committer's time zone                                                                         |
+| `author_time`                 | `timestamp(0) with time zone`                 | Time when the change was originally made, in the author's time zone, which differs from commit_time after a rebase or a cherry-pick |
+| `subject`                     | `varchar`                                     | Commit subject (first paragraph of the commit message joined with spaces)                                                           |
+| `parent_count`                | `integer`                                     | Number of parent commits                                                                                                            |
+| `is_merge`                    | `boolean`                                     | Whether the commit has more than one parent                                                                                         |
+| `encoding`                    | `varchar`                                     | Declared or default (`UTF-8`) character encoding of the commit message                                                              |
+| `trailers`                    | `array(row(key varchar, value varchar))`      | Structured key-value trailers parsed from the commit footer                                                                         |
+| `is_signed`                   | `boolean`                                     | Whether the commit contains a cryptographic signature                                                                               |
+| `signature_type`              | `varchar`                                     | Signature format (`gpg`, `ssh`, `x509`, `unknown`), or `NULL` if unsigned                                                           |
+| `signature`                   | `varchar`                                     | Raw cryptographic signature payload, `NULL` if unsigned                                                                             |
+| `author_tz_offset_minutes`    | `integer`                                     | Raw author timezone offset in minutes                                                                                               |
+| `committer_tz_offset_minutes` | `integer`                                     | Raw committer timezone offset in minutes                                                                                            |
 
 Time zone offsets that are out of range, which some old repositories have, like `+5000`, are read as UTC.
 
@@ -204,21 +220,33 @@ are copies. Copying a file that is kept is an added file.
 
 ## `objects`
 
-Contents of every file (blob) reachable from any branch or tag.
+Contents and metadata of every file (blob) reachable from any branch or tag.
+Loose and whole packed blobs stream `size`, `is_binary`, and `line_count` without inflating full payloads; JGit materializes packed delta blobs when reading stream contents or validating selected object IDs.
 
-| Column      | Type        | Description                                                              |
-|-------------|-------------|--------------------------------------------------------------------------|
-| `object_id` | `varchar`   | Blob id                                                                  |
-| `contents`  | `varbinary` | File contents, `NULL` for blobs too large to load, over 50 MB by default |
+| Column       | Type        | Description                                                                                     |
+|--------------|-------------|-------------------------------------------------------------------------------------------------|
+| `object_id`  | `varchar`   | Blob id                                                                                         |
+| `contents`   | `varbinary` | File contents, `NULL` for blobs too large to load, over 50 MB by default                        |
+| `size`       | `bigint`    | Uncompressed blob size in bytes                                                                 |
+| `is_binary`  | `boolean`   | Whether the blob appears binary based on an 8 KB header probe                                   |
+| `line_count` | `integer`   | Number of lines in a text blob, `NULL` for binary blobs                                         |
+| `text`       | `varchar`   | UTF-8 decoded text contents, `NULL` for binary blobs or blobs exceeding `git.max-blob-size`     |
 
 ## `tags`
 
-| Column      | Type                          | Description                                                                |
-|-------------|-------------------------------|----------------------------------------------------------------------------|
-| `object_id` | `varchar`                     | Id of the object the tag points to: a tag object or a commit               |
-| `commit_id` | `varchar`                     | Id of the tagged commit, `NULL` if the tag points to a tree or a blob      |
-| `name`      | `varchar`                     | Full ref name, like `refs/tags/v1.0`                                       |
-| `tag_time`  | `timestamp(0) with time zone` | Time of an annotated tag, `NULL` for lightweight tags and tags without one |
+| Column         | Type                          | Description                                                                |
+|----------------|-------------------------------|----------------------------------------------------------------------------|
+| `object_id`    | `varchar`                     | Id of the object the tag points to: a tag object, commit, tree, or blob    |
+| `commit_id`    | `varchar`                     | Id of the tagged commit, `NULL` if the tag points to a tree or a blob      |
+| `name`         | `varchar`                     | Full ref name, like `refs/tags/v1.0`                                       |
+| `tag_time`     | `timestamp(0) with time zone` | Time of an annotated tag, `NULL` for lightweight tags and tags without one |
+| `is_annotated` | `boolean`                     | Whether the tag is an annotated tag object                                 |
+| `target_type`  | `varchar`                     | Git object type of the tagged target: `commit`, `tree`, `blob`, or `tag`   |
+| `tagger_name`  | `varchar`                     | Tagger name for annotated tags, `NULL` otherwise                           |
+| `tagger_email` | `varchar`                     | Tagger email for annotated tags, `NULL` otherwise                          |
+| `message`      | `varchar`                     | Message of an annotated tag, `NULL` for lightweight tags                   |
+| `is_signed`    | `boolean`                     | Whether an annotated tag contains a cryptographic signature                |
+| `signature`    | `varchar`                     | Raw cryptographic signature payload of an annotated tag, `NULL` if unsigned|
 
 ## `trees`
 
@@ -251,21 +279,127 @@ Otherwise, the main identity is the first name and email in alphabetical order.
 
 ## `commit_stats`
 
-Every column of `commits`, plus per-commit diff totals computed directly in a single pass without joining `diff_stats`:
+The original ten columns of `commits` (`object_id` through `author_time`), plus per-commit diff totals computed directly in a single pass without joining `diff_stats`:
 `added_lines` (`bigint`), `deleted_lines` (`bigint`), `changed_files` (`bigint`),
 average `similarity_score` (`double`, `NULL` if there are no renames or copies), and `change_types` (`array(varchar)`).
+
+## `files`
+
+Current file tree snapshot at a single commit (default `HEAD`), avoiding full-history scans of `trees`.
+Supports SQL time-travel via `FOR VERSION AS OF '<ref-or-sha>'` (following `gitrevisions` precedence: exact ref name, then `refs/tags/<name>`, then `refs/heads/<name>`, then `refs/remotes/<name>`, then reachable full or abbreviated commit SHAs) and `FOR TIMESTAMP AS OF <timestamp-or-date>` (following `HEAD`'s first-parent mainline history; `DATE` and `TIMESTAMP` without time zone are interpreted in the Trino session time zone):
+
+```sql
+SELECT path, size, text FROM files FOR VERSION AS OF 'v1.0' WHERE path LIKE 'src/%';
+SELECT path, object_id FROM files FOR TIMESTAMP AS OF TIMESTAMP '2024-06-01 00:00:00 UTC';
+```
+
+| Column       | Type                    | Description                                                                                     |
+|--------------|-------------------------|-------------------------------------------------------------------------------------------------|
+| `path`       | `varchar`               | Full file path                                                                                  |
+| `file_name`  | `varchar`               | File name                                                                                       |
+| `directory`  | `varchar`               | Parent directory path, empty string for root files                                              |
+| `file_mode`  | `varchar`               | One of `file`, `executable`, `symlink`, `submodule`                                             |
+| `mode`       | `varchar`               | Raw file mode in octal, like `100644`                                                           |
+| `object_id`  | `varchar`               | Id of the blob or submodule commit                                                              |
+| `size`       | `bigint`                | Uncompressed blob size in bytes, `NULL` for submodules                                          |
+| `is_binary`  | `boolean`               | Whether the blob appears binary, `NULL` for submodules                                          |
+| `contents`   | `varbinary`             | Raw file bytes, `NULL` for submodules or blobs exceeding `git.max-blob-size`                    |
+| `text`       | `varchar`               | UTF-8 decoded text, `NULL` for submodules, binary blobs, or blobs exceeding `git.max-blob-size` |
+| `attributes` | `map(varchar, varchar)` | Git attributes from `.gitattributes`                                                            |
+| `depth`      | `integer`               | Number of parent directories of the file                                                        |
+
+## `refs`
+
+All fetched references (`HEAD`, branches, tags, remotes, notes, pull/merge requests, replace refs, and symbolic refs).
+
+| Column             | Type      | Description                                                                        |
+|--------------------|-----------|------------------------------------------------------------------------------------|
+| `name`             | `varchar` | Full ref name, like `HEAD` or `refs/heads/main`                                    |
+| `ref_type`         | `varchar` | Namespace: `head`, `branch`, `tag`, `remote`, `note`, `pull`, `replace`, `other`   |
+| `object_id`        | `varchar` | Direct object id, `NULL` for unborn refs                                           |
+| `peeled_object_id` | `varchar` | Peeled target object id after dereferencing tag objects, `NULL` for unborn refs    |
+| `target_type`      | `varchar` | Git object type of the peeled target (`commit`, `tree`, `blob`, `tag`)             |
+| `is_symbolic`      | `boolean` | Whether the ref is symbolic                                                        |
+| `symbolic_target`  | `varchar` | Symbolic target ref name, `NULL` if not symbolic                                   |
+
+## `diffs`
+
+Unified diff patches and structured hunks per changed file in each commit (split in parallel by commit).
+
+| Column             | Type                                                                                         | Description                                                         |
+|--------------------|----------------------------------------------------------------------------------------------|---------------------------------------------------------------------|
+| `commit_id`        | `varchar`                                                                                    | Commit id                                                           |
+| `old_commit_id`    | `varchar`                                                                                    | First parent commit id, `NULL` for a root commit                    |
+| `object_id`        | `varchar`                                                                                    | New blob id, `NULL` for a deleted file                              |
+| `old_object_id`    | `varchar`                                                                                    | Old blob id, `NULL` for an added file                               |
+| `path_name`        | `varchar`                                                                                    | New file path, `NULL` for a deleted file                            |
+| `old_path_name`    | `varchar`                                                                                    | Old file path, `NULL` for an added file                             |
+| `change_type`      | `varchar`                                                                                    | One of `added`, `modified`, `deleted`, `renamed`, `copied`          |
+| `similarity_score` | `integer`                                                                                    | Similarity score for renames and copies, 0 to 100                   |
+| `patch`            | `varchar`                                                                                    | Unified diff text bounded by `git.max-patch-bytes`                  |
+| `is_truncated`     | `boolean`                                                                                    | Whether `patch` was truncated at `git.max-patch-bytes`              |
+| `hunks`            | `array(row(old_start integer, old_lines integer, new_start integer, new_lines integer))`     | Structured hunk line ranges parsed from the diff                    |
+
+## `submodules`
+
+Submodule definitions parsed from `.gitmodules` (up to 1 MiB; malformed or oversized `.gitmodules` files are skipped while preserving tree gitlink entries) joined with `FileMode.GITLINK` tree entries per commit.
+
+| Column                | Type      | Description                                                        |
+|-----------------------|-----------|--------------------------------------------------------------------|
+| `commit_id`           | `varchar` | Commit id                                                          |
+| `name`                | `varchar` | Submodule name from `.gitmodules`, `NULL` for orphan gitlinks      |
+| `path`                | `varchar` | Submodule path in the repository tree                              |
+| `url`                 | `varchar` | Sanitized submodule URL from `.gitmodules`, `NULL` if absent       |
+| `branch`              | `varchar` | Tracked branch from `.gitmodules`, `NULL` if absent                |
+| `submodule_commit_id` | `varchar` | Submodule commit id from the gitlink entry, `NULL` if absent       |
+
+## `notes`
+
+Git notes stored under `refs/notes/*` (configure `git.fetch-refspecs` to include `+refs/notes/*:refs/notes/*` for remote clones).
+
+| Column             | Type      | Description                                                      |
+|--------------------|-----------|------------------------------------------------------------------|
+| `note_ref`         | `varchar` | Full notes ref name, like `refs/notes/commits`                   |
+| `target_object_id` | `varchar` | Annotated target object id                                       |
+| `note_object_id`   | `varchar` | Note blob object id                                              |
+| `contents`         | `varchar` | UTF-8 note text, `NULL` if exceeding `git.max-blob-size`         |
+
+## `config`
+
+Repository Git configuration entries with credentials, tokens, `http.*.extraHeader`, `http.cookieFile`, `http.proxy`, `remote.*.proxy`, `credential.*`, and URL userinfo/query parameters redacted.
+
+| Column       | Type      | Description                                                |
+|--------------|-----------|------------------------------------------------------------|
+| `section`    | `varchar` | Config section name                                        |
+| `subsection` | `varchar` | Config subsection name (sanitized), `NULL` for top-level   |
+| `name`       | `varchar` | Config key name                                            |
+| `value`      | `varchar` | Redacted config value                                      |
+
+## `reflog`
+
+Local reflog entries (available in repositories with reflogs enabled, such as `local_direct` worktrees).
+
+| Column          | Type                          | Description                                                 |
+|-----------------|-------------------------------|-------------------------------------------------------------|
+| `ref_name`      | `varchar`                     | Full ref name, like `HEAD` or `refs/heads/main`             |
+| `entry_index`   | `integer`                     | Zero-based reverse chronological index (0 is most recent)   |
+| `old_object_id` | `varchar`                     | Previous object id                                          |
+| `new_object_id` | `varchar`                     | New object id                                               |
+| `who_name`      | `varchar`                     | Name of the person who recorded the entry                   |
+| `who_email`     | `varchar`                     | Email of the person who recorded the entry                  |
+| `entry_time`    | `timestamp(0) with time zone` | Timestamp of the reflog entry                               |
+| `comment`       | `varchar`                     | Reflog message                                              |
 
 # Filtering
 
 These filters make the connector read less data:
-* `commits.object_id`, `commit_stats.object_id`, `trees.commit_id`, and `diff_stats.commit_id` - only the selected commits are read.
+* `commits.object_id`, `commit_stats.object_id`, `trees.commit_id`, `diff_stats.commit_id`, `diffs.commit_id`, and `submodules.commit_id` - only the selected commits are read.
 * `commits.commit_time` and `commit_stats.commit_time` - commits outside the time range are skipped during scanning.
 * `objects.object_id` - only the selected objects are read (in parallel chunks), and they don't have to be reachable from any branch or tag.
-* `trees.path_name` and `diff_stats.path_name` - exact paths and directory prefixes (`LIKE 'dir/%'`) skip unrelated paths. `diff_stats.old_path_name` supports exact path filters. Trino still applies these filters,
-  because the connector also returns directories containing matching files, and renames of them.
-* `trees.depth` - upper bounds on `depth` prune deeper subdirectories.
-* `branches.name`, `tags.name`, and `diff_stats.change_type` - pushed down directly.
-* `LIMIT` - stops scanning early when no residual filter remains.
+* `trees.path_name`, `files.path`, `diff_stats.path_name`, `diffs.path_name`, and `submodules.path` - exact paths and directory prefixes (`LIKE 'dir/%'`) skip unrelated paths. `diff_stats.old_path_name` and `diffs.old_path_name` support exact path filters. Trino still applies these filters, because the connector also returns directories containing matching files, and renames of them.
+* `trees.depth` and `files.depth` - upper bounds on `depth` (including dynamic filters) prune deeper subdirectories.
+* `branches.name`, `tags.name`, `refs.name`, `notes.note_ref`, `reflog.ref_name`, `diff_stats.change_type`, and `diffs.change_type` - pushed down directly.
+* `LIMIT` - stops scanning early (including lazy reflog loading) when no residual filter remains.
 
 Filters need to compare columns with constants, like `path_name = 'README.md'` or `object_id IN (...)`, or join predicates via dynamic filtering.
 
@@ -299,8 +433,8 @@ Coordinator system table reporting live status and metadata for every configured
 # Limitations
 
 * Every worker clones `remote_clone` and `partial_clone` repositories into `git.cache-directory`, and keeps them there (`local_direct` opens local repositories in place without cloning; symbolic links and linked worktree `.git` pointer files are rejected in `local_direct` mode).
-* Filtered `partial_clone` repositories (including `local_direct` repositories configured with a partial clone filter or promisor remote) do not fetch omitted objects on demand. Queries against `objects`, `diff_stats`, `commit_stats`, `trees.attributes`, non-blob-filtered `trees`, and `.mailmap`-dependent `idents` fail with `NOT_SUPPORTED` instead of returning incomplete results.
-* Shallow clones (`git.clone-depth` or `local_direct` repositories with a non-empty `shallow` file) reject `diff_stats` and `commit_stats` with `NOT_SUPPORTED` because boundary commits lack parent history.
+* Filtered `partial_clone` repositories (including `local_direct` repositories configured with a partial clone filter or promisor remote) do not fetch omitted objects on demand. Queries against `objects`, `diff_stats`, `commit_stats`, `diffs`, `submodules`, `notes`, `trees.attributes`, `files` blob/attribute projections (`size`, `is_binary`, `contents`, `text`, `attributes`), non-blob-filtered `trees`/`files`, and `.mailmap`-dependent `idents` fail with `NOT_SUPPORTED` instead of returning incomplete results.
+* Shallow clones (`git.clone-depth` or `local_direct` repositories with shallow commits) reject `diff_stats`, `commit_stats`, `diffs`, and `files FOR TIMESTAMP AS OF` timestamps predating the shallow boundary with `NOT_SUPPORTED`. On shallow boundary commits, `commits.parent_count` is `0`, `commits.is_merge` is `false`, and `branches.ahead_of_head`/`behind_head` return `NULL` when the walk reaches a shallow boundary.
 * Catalog-level credentials apply to repositories that do not select a named profile (or `"none"`) in `git.repositories-file`, and HTTP credentials are always scoped to each repository's scheme, host, and port.
 * The connector provides lightweight table and column statistics so Trino can reorder joins such as `commits JOIN trees`.
 * Queries can return data up to `git.fetch-interval` old. All tables in one query read the same commits: the coordinator
