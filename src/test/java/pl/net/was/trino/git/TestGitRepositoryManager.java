@@ -51,6 +51,7 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.jgit.lib.Constants.HEAD;
 import static pl.net.was.trino.git.GitErrorCode.GIT_AUTHENTICATION_ERROR;
+import static pl.net.was.trino.git.GitErrorCode.GIT_FETCH_ERROR;
 import static pl.net.was.trino.git.GitErrorCode.GIT_OPEN_ERROR;
 import static pl.net.was.trino.git.GitErrorCode.GIT_REPOSITORY_NOT_FOUND;
 
@@ -211,6 +212,9 @@ public class TestGitRepositoryManager
                     try (Git repo = repositoryManager.getRepository("default", Snapshot.latest(0))) {
                         return Streams.stream(repo.log().all().call()).count();
                     }
+                    finally {
+                        repositoryManager.close();
+                    }
                 }));
             }
             for (Future<Long> commitCount : commitCounts) {
@@ -354,6 +358,106 @@ public class TestGitRepositoryManager
         finally {
             repositoryManager.close();
         }
+    }
+
+    @Test
+    public void testFetchesDetachedOnlyHeadCommit(@TempDir Path tempDir)
+            throws Exception
+    {
+        Path source = tempDir.resolve("source");
+        RevCommit detachedCommit;
+        try (Git git = Git.init().setDirectory(source.toFile()).setInitialBranch("main").call()) {
+            RevCommit base = git.commit().setMessage("base").setAllowEmpty(true).setSign(false).call();
+            git.checkout().setName(base.getName()).call();
+            // commit reachable exclusively from detached HEAD, not any branch or tag
+            detachedCommit = git.commit().setMessage("detached-only").setAllowEmpty(true).setSign(false).call();
+        }
+        GitRepositoryManager repositoryManager = new GitRepositoryManager(new GitConfig()
+                .setUrl(source.toUri())
+                .setCacheDirectory(tempDir.resolve("cache").toFile()));
+        try {
+            Repository repo = repositoryManager.getRepository("default", Snapshot.latest(0)).getRepository();
+            assertThat(repo.exactRef(HEAD).isSymbolic()).isFalse();
+            assertThat(repo.exactRef(HEAD).getObjectId()).isEqualTo(detachedCommit.getId());
+            assertThat(repo.getObjectDatabase().has(detachedCommit)).isTrue();
+        }
+        finally {
+            repositoryManager.close();
+        }
+
+        // transitioning remote from detached HEAD to an unborn branch clears stale local HEAD
+        try (Git git = Git.open(source.toFile())) {
+            git.getRepository().updateRef(HEAD).link("refs/heads/unborn");
+        }
+        GitRepositoryManager refreshed = new GitRepositoryManager(new GitConfig()
+                .setUrl(source.toUri())
+                .setCacheDirectory(tempDir.resolve("cache").toFile())
+                .setFetchInterval(new Duration(0, SECONDS)));
+        try {
+            Repository repo = refreshed.getRepository("default", Snapshot.latest(0)).getRepository();
+            assertThat(repo.exactRef(HEAD).getObjectId()).isNull();
+        }
+        finally {
+            refreshed.close();
+        }
+    }
+
+    @Test
+    public void testFailsWhenRequiredPinnedObjectMissingAfterFetch(@TempDir Path tempDir)
+            throws Exception
+    {
+        Path source = tempDir.resolve("source");
+        try (Git git = Git.init().setDirectory(source.toFile()).setInitialBranch("main").call()) {
+            git.commit().setMessage("first").setAllowEmpty(true).setSign(false).call();
+        }
+        GitRepositoryManager worker = new GitRepositoryManager(new GitConfig()
+                .setUrl(source.toUri())
+                .setCacheDirectory(tempDir.resolve("worker").toFile()));
+        try {
+            String vanishedCommitId = "0123456789abcdef0123456789abcdef01234567";
+            assertTrinoExceptionThrownBy(() -> worker.getRepository("default", Snapshot.latest(0), Optional.of(List.of(vanishedCommitId))))
+                    .hasErrorCode(GIT_FETCH_ERROR)
+                    .hasMessageContaining("not available after fetch");
+        }
+        finally {
+            worker.close();
+        }
+    }
+
+    @Test
+    public void testColdManagerReusesDiskCacheForPinnedSnapshot(@TempDir Path tempDir)
+            throws Exception
+    {
+        Path source = tempDir.resolve("source");
+        RevCommit commit;
+        try (Git git = Git.init().setDirectory(source.toFile()).setInitialBranch("main").call()) {
+            commit = git.commit().setMessage("first").setAllowEmpty(true).setSign(false).call();
+        }
+        Path cacheDir = tempDir.resolve("cache");
+        GitConfig config = new GitConfig()
+                .setUrl(source.toUri())
+                .setCacheDirectory(cacheDir.toFile());
+        GitRepositoryManager warm = new GitRepositoryManager(config);
+        try {
+            warm.getRepository("default", Snapshot.latest(0));
+        }
+        finally {
+            warm.close();
+        }
+
+        // delete upstream; a cold manager should satisfy pinned commits from the existing disk cache without fetching
+        deleteRecursively(source, ALLOW_INSECURE);
+        GitRepositoryManager cold = new GitRepositoryManager(config);
+        try {
+            Repository repo = cold.getRepository("default", Snapshot.latest(0), Optional.of(List.of(commit.getName()))).getRepository();
+            assertThat(repo.getObjectDatabase().has(commit)).isTrue();
+        }
+        finally {
+            cold.close();
+        }
+        assertTrinoExceptionThrownBy(() -> cold.getRepository("default", Snapshot.latest(0)))
+                .hasErrorCode(GIT_OPEN_ERROR)
+                .hasMessageContaining("closed");
     }
 
     private static void deleteClone(URI url)

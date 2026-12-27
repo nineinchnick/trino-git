@@ -23,7 +23,6 @@ import org.eclipse.jgit.lib.Repository;
 import org.eclipse.jgit.lib.SymbolicRef;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -76,7 +75,7 @@ public record Snapshot(long refreshGeneration, Optional<Map<String, String>> ref
                 byName.put(HEAD, new SymbolicRef(HEAD, target));
             }
         }
-        return List.copyOf(new ArrayList<>(byName.values()));
+        return List.copyOf(byName.values());
     }
 
     @JsonIgnore

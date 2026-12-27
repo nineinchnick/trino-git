@@ -60,7 +60,9 @@ public class GitConnector
     @Override
     public ConnectorTransactionHandle beginTransaction(IsolationLevel isolationLevel, boolean readOnly, boolean autoCommit)
     {
-        return new GitTransactionHandle(randomUUID());
+        GitTransactionHandle handle = new GitTransactionHandle(randomUUID());
+        pinnedSnapshots.begin(handle);
+        return handle;
     }
 
     @Override
