@@ -51,6 +51,7 @@ import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static java.util.Locale.ENGLISH;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static pl.net.was.trino.git.RepositorySpec.DEFAULT_FETCH_REFSPECS;
+import static pl.net.was.trino.git.RepositorySpec.DEFAULT_PROTECTED_BRANCHES;
 
 public class GitConfig
 {
@@ -95,8 +96,15 @@ public class GitConfig
     private Integer cloneDepth;
     private String filter;
     private List<String> fetchRefspecs = DEFAULT_FETCH_REFSPECS;
+    private boolean allowWrites;
     private boolean writable;
-    private List<String> protectedBranches = List.of();
+    private List<String> protectedBranches = DEFAULT_PROTECTED_BRANCHES;
+    private boolean allowProtectedBranchWrites;
+    private boolean allowForcePush;
+    private String authorEmailTemplate = "${user}@trino.local";
+    private boolean allowAutoCommitMessage;
+    private boolean includeQueryIdTrailer = true;
+    private DataSize maxWritePayloadBytes = DataSize.of(64, MEGABYTE);
     private File cacheDirectory = Path.of(System.getProperty("java.io.tmpdir"), "trino-git").toFile();
     private Duration fetchInterval = new Duration(1, MINUTES);
     private Duration timeout = new Duration(5, MINUTES);
@@ -382,6 +390,39 @@ public class GitConfig
         return true;
     }
 
+    @AssertTrue(message = "git.protected-branches must contain valid glob patterns")
+    public boolean isProtectedBranchesValid()
+    {
+        if (protectedBranches != null) {
+            for (String pattern : protectedBranches) {
+                if (!isValidGlobPattern(pattern)) {
+                    return false;
+                }
+            }
+        }
+        Optional<Map<String, RepositorySpec>> specs = tryLoadSpecs();
+        if (specs.isEmpty()) {
+            return true;
+        }
+        for (RepositorySpec spec : specs.orElseThrow().values()) {
+            for (String pattern : spec.protectedBranches()) {
+                if (!isValidGlobPattern(pattern)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    @AssertTrue(message = "git.author-email-template must be non-blank and must not contain angle brackets or control characters")
+    public boolean isAuthorEmailTemplateValid()
+    {
+        if (authorEmailTemplate == null) {
+            return true;
+        }
+        return GitWriteGuard.isValidIdentityValue(authorEmailTemplate);
+    }
+
     @AssertTrue(message = "git.pack-window-size must be a power of 2")
     public boolean isPackWindowSizePowerOfTwo()
     {
@@ -665,13 +706,26 @@ public class GitConfig
         return this;
     }
 
+    public boolean isAllowWrites()
+    {
+        return allowWrites;
+    }
+
+    @Config("git.allow-writes")
+    @ConfigDescription("Master catalog switch enabling write operations on repositories marked writable")
+    public GitConfig setAllowWrites(boolean allowWrites)
+    {
+        this.allowWrites = allowWrites;
+        return this;
+    }
+
     public boolean isWritable()
     {
         return writable;
     }
 
     @Config("git.writable")
-    @ConfigDescription("Enable write operations for configured repositories")
+    @ConfigDescription("Mark configured repositories writable (writes also require git.allow-writes=true)")
     public GitConfig setWritable(boolean writable)
     {
         this.writable = writable;
@@ -686,7 +740,7 @@ public class GitConfig
     }
 
     @Config("git.protected-branches")
-    @ConfigDescription("Comma separated branch ref patterns protected from destructive write operations")
+    @ConfigDescription("Comma separated branch glob patterns protected from writes and destructive updates")
     public GitConfig setProtectedBranches(List<String> protectedBranches)
     {
         this.protectedBranches = protectedBranches == null
@@ -696,6 +750,88 @@ public class GitConfig
                   .filter(branch -> !branch.isEmpty())
                   .collect(toImmutableList());
         invalidateCache();
+        return this;
+    }
+
+    public boolean isAllowProtectedBranchWrites()
+    {
+        return allowProtectedBranchWrites;
+    }
+
+    @Config("git.allow-protected-branch-writes")
+    @ConfigDescription("Allow non-destructive fast-forward writes to branches matching git.protected-branches")
+    public GitConfig setAllowProtectedBranchWrites(boolean allowProtectedBranchWrites)
+    {
+        this.allowProtectedBranchWrites = allowProtectedBranchWrites;
+        return this;
+    }
+
+    public boolean isAllowForcePush()
+    {
+        return allowForcePush;
+    }
+
+    @Config("git.allow-force-push")
+    @ConfigDescription("Allow non-fast-forward ref updates and force-with-lease pushes when session allow_force_update=true")
+    public GitConfig setAllowForcePush(boolean allowForcePush)
+    {
+        this.allowForcePush = allowForcePush;
+        return this;
+    }
+
+    @NotNull
+    public String getAuthorEmailTemplate()
+    {
+        return authorEmailTemplate;
+    }
+
+    @Config("git.author-email-template")
+    @ConfigDescription("Template for default commit author and committer email addresses, supporting ${user}")
+    public GitConfig setAuthorEmailTemplate(String authorEmailTemplate)
+    {
+        this.authorEmailTemplate = authorEmailTemplate;
+        return this;
+    }
+
+    public boolean isAllowAutoCommitMessage()
+    {
+        return allowAutoCommitMessage;
+    }
+
+    @Config("git.allow-auto-commit-message")
+    @ConfigDescription("Generate a default commit message when commit_message session property is not set")
+    public GitConfig setAllowAutoCommitMessage(boolean allowAutoCommitMessage)
+    {
+        this.allowAutoCommitMessage = allowAutoCommitMessage;
+        return this;
+    }
+
+    public boolean isIncludeQueryIdTrailer()
+    {
+        return includeQueryIdTrailer;
+    }
+
+    @Config("git.include-query-id-trailer")
+    @ConfigDescription("Append a Trino-Query-Id trailer to commits created by the connector")
+    public GitConfig setIncludeQueryIdTrailer(boolean includeQueryIdTrailer)
+    {
+        this.includeQueryIdTrailer = includeQueryIdTrailer;
+        return this;
+    }
+
+    @NotNull
+    @MinDataSize("1kB")
+    @MaxDataSize("1GB")
+    public DataSize getMaxWritePayloadBytes()
+    {
+        return maxWritePayloadBytes;
+    }
+
+    @Config("git.max-write-payload-bytes")
+    @ConfigDescription("Maximum total file-content payload size in bytes accepted by a single write operation")
+    public GitConfig setMaxWritePayloadBytes(DataSize maxWritePayloadBytes)
+    {
+        this.maxWritePayloadBytes = maxWritePayloadBytes;
         return this;
     }
 
@@ -972,6 +1108,20 @@ public class GitConfig
                 .build();
     }
 
+    private static boolean isValidGlobPattern(String pattern)
+    {
+        if (pattern == null || pattern.isBlank()) {
+            return false;
+        }
+        try {
+            GlobMatcher.compile(pattern);
+            return true;
+        }
+        catch (RuntimeException _) {
+            return false;
+        }
+    }
+
     private static boolean isValidFilterSpec(String filterSpec)
     {
         try {
@@ -987,11 +1137,35 @@ public class GitConfig
     {
         try {
             RefSpec refSpec = new RefSpec(refSpecString);
-            return refSpec.getSource() != null && refSpec.getDestination() != null;
+            String destination = refSpec.getDestination();
+            if (refSpec.getSource() == null || destination == null) {
+                return false;
+            }
+            return !overlapsPendingNamespace(refSpec, destination);
         }
         catch (IllegalArgumentException _) {
             return false;
         }
+    }
+
+    private static boolean overlapsPendingNamespace(RefSpec refSpec, String destination)
+    {
+        if (destination.startsWith(GitWriteGuard.PENDING_REF_PREFIX) || destination.equals("refs/trino-pending")) {
+            return true;
+        }
+        if (!refSpec.isWildcard()) {
+            return false;
+        }
+        if (refSpec.matchDestination(GitWriteGuard.PENDING_REF_PREFIX + "refs/heads/main")
+                || refSpec.matchDestination("refs/trino-pending")) {
+            return true;
+        }
+        int star = destination.indexOf('*');
+        if (star < 0) {
+            return false;
+        }
+        String prefix = destination.substring(0, star);
+        return GitWriteGuard.PENDING_REF_PREFIX.startsWith(prefix) || prefix.startsWith(GitWriteGuard.PENDING_REF_PREFIX);
     }
 
     static String redactEntry(String entry)

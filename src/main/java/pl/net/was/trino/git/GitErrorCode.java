@@ -18,6 +18,7 @@ import io.trino.spi.ErrorCodeSupplier;
 import io.trino.spi.ErrorType;
 
 import static io.trino.spi.ErrorType.EXTERNAL;
+import static io.trino.spi.ErrorType.USER_ERROR;
 
 public enum GitErrorCode
         implements ErrorCodeSupplier
@@ -28,6 +29,14 @@ public enum GitErrorCode
     GIT_READ_ERROR(3, EXTERNAL),
     GIT_REPOSITORY_NOT_FOUND(4, EXTERNAL),
     GIT_AUTHENTICATION_ERROR(5, EXTERNAL),
+    GIT_WRITE_DISABLED(6, USER_ERROR),
+    GIT_CONFLICT(7, USER_ERROR),
+    GIT_NON_FAST_FORWARD(8, USER_ERROR),
+    GIT_PROTECTED_BRANCH(9, USER_ERROR),
+    GIT_MERGE_CONFLICT(10, USER_ERROR),
+    GIT_PUSH_ERROR(11, EXTERNAL),
+    GIT_INVALID_PATH(12, USER_ERROR),
+    GIT_INVALID_REF(13, USER_ERROR),
     /**/;
 
     private final ErrorCode errorCode;

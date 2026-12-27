@@ -47,7 +47,7 @@ public class RepositoriesSystemTable
                     column("schema_name", VARCHAR, "Configured schema name"),
                     column("url", VARCHAR, "Sanitized repository URL"),
                     column("mode", VARCHAR, "Storage mode: remote_clone, local_direct, or partial_clone"),
-                    column("writable", BOOLEAN, "Configured writable flag (reserved for upcoming write support; connector is currently read-only)"),
+                    column("writable", BOOLEAN, "Whether the repository is marked writable (writes also require catalog git.allow-writes = true)"),
                     column("head_ref", VARCHAR, "Symbolic HEAD target ref name, NULL if detached, unborn, or not loaded"),
                     column("head_commit_id", VARCHAR, "Commit id pointed to by HEAD, NULL if unborn or not loaded"),
                     column("branch_count", BIGINT, "Number of branches (refs/heads/*), NULL if not loaded"),

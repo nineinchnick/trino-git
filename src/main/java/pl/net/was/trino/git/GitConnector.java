@@ -44,6 +44,7 @@ import io.trino.spi.function.SchemaFunctionName;
 import io.trino.spi.function.table.ConnectorTableFunction;
 import io.trino.spi.function.table.ConnectorTableFunctionHandle;
 import io.trino.spi.procedure.Procedure;
+import io.trino.spi.session.PropertyMetadata;
 import io.trino.spi.statistics.TableStatistics;
 import io.trino.spi.transaction.IsolationLevel;
 
@@ -70,6 +71,7 @@ public class GitConnector
     private final Set<ConnectorTableFunction> tableFunctions;
     private final PinnedSnapshots pinnedSnapshots;
     private final GitFunctionProvider functionProvider;
+    private final List<PropertyMetadata<?>> sessionProperties;
 
     @Inject
     public GitConnector(
@@ -81,7 +83,8 @@ public class GitConnector
             Set<SystemTable> systemTables,
             Set<ConnectorTableFunction> tableFunctions,
             PinnedSnapshots pinnedSnapshots,
-            GitFunctionProvider functionProvider)
+            GitFunctionProvider functionProvider,
+            GitSessionProperties sessionProperties)
     {
         this.lifeCycleManager = requireNonNull(lifeCycleManager, "lifeCycleManager is null");
         this.metadata = requireNonNull(metadata, "metadata is null");
@@ -92,6 +95,7 @@ public class GitConnector
         this.tableFunctions = ImmutableSet.copyOf(requireNonNull(tableFunctions, "tableFunctions is null"));
         this.pinnedSnapshots = requireNonNull(pinnedSnapshots, "pinnedSnapshots is null");
         this.functionProvider = requireNonNull(functionProvider, "functionProvider is null");
+        this.sessionProperties = List.copyOf(requireNonNull(sessionProperties, "sessionProperties is null").getSessionProperties());
     }
 
     @Override
@@ -156,6 +160,12 @@ public class GitConnector
     public Optional<FunctionProvider> getFunctionProvider()
     {
         return Optional.of(functionProvider);
+    }
+
+    @Override
+    public List<PropertyMetadata<?>> getSessionProperties()
+    {
+        return sessionProperties;
     }
 
     @Override

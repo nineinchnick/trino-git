@@ -129,9 +129,20 @@ final class RepositoriesConfigFile
                 filter = Optional.empty();
             }
             boolean writable = repo.writable() == null ? defaults.isWritable() : repo.writable();
-            List<String> protectedBranches = repo.protectedBranches() == null
-                    ? defaults.getProtectedBranches()
-                    : repo.protectedBranches();
+            List<String> protectedBranches;
+            if (repo.protectedBranches() == null) {
+                protectedBranches = defaults.getProtectedBranches();
+            }
+            else {
+                for (String pattern : repo.protectedBranches()) {
+                    checkArgument(pattern != null && !pattern.isBlank(),
+                            "Repository %s protectedBranches must not contain null or blank patterns",
+                            schemaName);
+                }
+                protectedBranches = repo.protectedBranches().stream()
+                        .map(String::strip)
+                        .toList();
+            }
 
             RepositoryCredentials credentials;
             if (repo.credentials() == null) {

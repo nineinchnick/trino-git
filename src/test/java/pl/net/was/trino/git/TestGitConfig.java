@@ -70,8 +70,15 @@ public class TestGitConfig
                 .setCloneDepth(null)
                 .setFilter(null)
                 .setFetchRefspecs(RepositorySpec.DEFAULT_FETCH_REFSPECS)
+                .setAllowWrites(false)
                 .setWritable(false)
-                .setProtectedBranches(List.of())
+                .setProtectedBranches(RepositorySpec.DEFAULT_PROTECTED_BRANCHES)
+                .setAllowProtectedBranchWrites(false)
+                .setAllowForcePush(false)
+                .setAuthorEmailTemplate("${user}@trino.local")
+                .setAllowAutoCommitMessage(false)
+                .setIncludeQueryIdTrailer(true)
+                .setMaxWritePayloadBytes(DataSize.of(64, MEGABYTE))
                 .setCacheDirectory(Path.of(System.getProperty("java.io.tmpdir"), "trino-git").toFile())
                 .setFetchInterval(new Duration(1, MINUTES))
                 .setTimeout(new Duration(5, MINUTES))
@@ -112,8 +119,15 @@ public class TestGitConfig
                 .put("git.clone-depth", "25")
                 .put("git.filter", "blob:none")
                 .put("git.fetch-refspecs", "+refs/heads/*:refs/heads/*, +refs/notes/*:refs/notes/*")
+                .put("git.allow-writes", "true")
                 .put("git.writable", "true")
                 .put("git.protected-branches", "refs/heads/main, refs/heads/release/*")
+                .put("git.allow-protected-branch-writes", "true")
+                .put("git.allow-force-push", "true")
+                .put("git.author-email-template", "${user}@example.org")
+                .put("git.allow-auto-commit-message", "true")
+                .put("git.include-query-id-trailer", "false")
+                .put("git.max-write-payload-bytes", "32MB")
                 .put("git.cache-directory", "/var/cache/trino-git")
                 .put("git.fetch-interval", "10m")
                 .put("git.timeout", "30s")
@@ -514,6 +528,19 @@ public class TestGitConfig
                 "fetchRefspecsValid",
                 "git.fetch-refspecs must contain valid refspecs with a local destination",
                 AssertTrue.class);
+        for (String overlappingRefspec : List.of(
+                "+refs/*:refs/*",
+                "+refs/trino-pending/*:refs/trino-pending/*",
+                "+refs/trino-*:refs/trino-*",
+                "+refs/*pending/*:refs/*pending/*")) {
+            assertFailsValidation(
+                    new GitConfig()
+                            .setUrl(URI.create("https://example.com/repo.git"))
+                            .setFetchRefspecs(List.of(overlappingRefspec)),
+                    "fetchRefspecsValid",
+                    "git.fetch-refspecs must contain valid refspecs with a local destination",
+                    AssertTrue.class);
+        }
         assertFailsValidation(
                 new GitConfig()
                         .setUrl(URI.create("https://example.com/repo.git"))
@@ -528,6 +555,27 @@ public class TestGitConfig
                         .setSshPrivateKey("inline"),
                 "sshPrivateKeySingleSource",
                 "git.ssh.private-key-path and git.ssh.private-key cannot both be set",
+                AssertTrue.class);
+        assertFailsValidation(
+                new GitConfig()
+                        .setUrl(URI.create("https://example.com/repo.git"))
+                        .setProtectedBranches(List.of("release/[unclosed")),
+                "protectedBranchesValid",
+                "git.protected-branches must contain valid glob patterns",
+                AssertTrue.class);
+        assertFailsValidation(
+                new GitConfig()
+                        .setUrl(URI.create("https://example.com/repo.git"))
+                        .setAuthorEmailTemplate("${user}@bad\n.local"),
+                "authorEmailTemplateValid",
+                "git.author-email-template must be non-blank and must not contain angle brackets or control characters",
+                AssertTrue.class);
+        assertFailsValidation(
+                new GitConfig()
+                        .setUrl(URI.create("https://example.com/repo.git"))
+                        .setAuthorEmailTemplate("${user}<evil>@local"),
+                "authorEmailTemplateValid",
+                "git.author-email-template must be non-blank and must not contain angle brackets or control characters",
                 AssertTrue.class);
     }
 
@@ -554,8 +602,15 @@ public class TestGitConfig
                 .setCloneDepth(25)
                 .setFilter("blob:none")
                 .setFetchRefspecs(List.of("+refs/heads/*:refs/heads/*", "+refs/notes/*:refs/notes/*"))
+                .setAllowWrites(true)
                 .setWritable(true)
                 .setProtectedBranches(List.of("refs/heads/main", "refs/heads/release/*"))
+                .setAllowProtectedBranchWrites(true)
+                .setAllowForcePush(true)
+                .setAuthorEmailTemplate("${user}@example.org")
+                .setAllowAutoCommitMessage(true)
+                .setIncludeQueryIdTrailer(false)
+                .setMaxWritePayloadBytes(DataSize.of(32, MEGABYTE))
                 .setCacheDirectory(Path.of("/var/cache/trino-git").toFile())
                 .setFetchInterval(new Duration(10, MINUTES))
                 .setTimeout(new Duration(30, SECONDS))
