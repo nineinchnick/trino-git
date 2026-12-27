@@ -43,7 +43,7 @@
 
         <air.check.skip-spotbugs>true</air.check.skip-spotbugs>
         <air.check.skip-pmd>true</air.check.skip-pmd>
-        <air.check.skip-jacoco>true</air.check.skip-jacoco>
+        <air.check.skip-jacoco>false</air.check.skip-jacoco>
         <air.check.skip-license>false</air.check.skip-license>
 
         <air.check.fail-checkstyle>true</air.check.fail-checkstyle>
@@ -87,6 +87,12 @@
         <dependency>
             <groupId>io.airlift</groupId>
             <artifactId>json</artifactId>
+            <version>${dep.airlift.version}</version>
+        </dependency>
+
+        <dependency>
+            <groupId>io.airlift</groupId>
+            <artifactId>log</artifactId>
             <version>${dep.airlift.version}</version>
         </dependency>
 
@@ -157,13 +163,6 @@
         <dependency>
             <groupId>io.airlift</groupId>
             <artifactId>configuration-testing</artifactId>
-            <version>${dep.airlift.version}</version>
-            <scope>test</scope>
-        </dependency>
-
-        <dependency>
-            <groupId>io.airlift</groupId>
-            <artifactId>log</artifactId>
             <version>${dep.airlift.version}</version>
             <scope>test</scope>
         </dependency>
@@ -312,6 +311,11 @@
     <profiles>
         <profile>
             <id>errorprone-compiler</id>
+            <activation>
+                <property>
+                    <name>!skipErrorProne</name>
+                </property>
+            </activation>
             <build>
                 <plugins>
                     <plugin>

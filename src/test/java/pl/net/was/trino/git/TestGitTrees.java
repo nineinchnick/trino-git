@@ -41,6 +41,7 @@ import java.util.Optional;
 
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.jgit.lib.Constants.OBJ_BLOB;
 import static pl.net.was.trino.git.TestingPageSources.emptyDynamicFilter;
@@ -67,7 +68,7 @@ public class TestGitTrees
                     new GitColumnHandle("file_mode", VARCHAR, 1),
                     new GitColumnHandle("mode", VARCHAR, 2),
                     new GitColumnHandle("depth", INTEGER, 3));
-            ConnectorPageSource pageSource = new TreesTable().createPageSource(
+            ConnectorPageSource pageSource = new TreesTable(TESTING_TYPE_MANAGER).createPageSource(
                     columns,
                     git,
                     git.getRepository().getRefDatabase().getRefs(),
@@ -109,7 +110,7 @@ public class TestGitTrees
                 new GitColumnHandle("attributes", mapType, 1));
         Map<String, Object> attributes = new HashMap<>();
         try (Git repo = repositoryManager.getRepository("default", Snapshot.latest(0))) {
-            ConnectorPageSource pageSource = new TreesTable().createPageSource(
+            ConnectorPageSource pageSource = new TreesTable(TESTING_TYPE_MANAGER).createPageSource(
                     columns,
                     repo,
                     repo.getRepository().getRefDatabase().getRefs(),
@@ -153,7 +154,7 @@ public class TestGitTrees
             List<GitColumnHandle> columns = List.of(
                     new GitColumnHandle("path_name", VARCHAR, 0),
                     new GitColumnHandle("attributes", mapType, 1));
-            ConnectorPageSource pageSource = new TreesTable().createPageSource(
+            ConnectorPageSource pageSource = new TreesTable(TESTING_TYPE_MANAGER).createPageSource(
                     columns,
                     git,
                     git.getRepository().getRefDatabase().getRefs(),
@@ -191,7 +192,7 @@ public class TestGitTrees
                 lastRetainedBytes[0] = bytes;
                 maxRetainedBytes[0] = Math.max(maxRetainedBytes[0], bytes);
             };
-            ConnectorPageSource pageSource = new TreesTable().createPageSource(
+            ConnectorPageSource pageSource = new TreesTable(TESTING_TYPE_MANAGER).createPageSource(
                     columns,
                     git,
                     git.getRepository().getRefDatabase().getRefs(),
@@ -217,7 +218,7 @@ public class TestGitTrees
                 zeroColLast[0] = bytes;
                 zeroColMax[0] = Math.max(zeroColMax[0], bytes);
             };
-            ConnectorPageSource zeroColSource = new TreesTable().createPageSource(
+            ConnectorPageSource zeroColSource = new TreesTable(TESTING_TYPE_MANAGER).createPageSource(
                     List.of(),
                     git,
                     git.getRepository().getRefDatabase().getRefs(),
@@ -272,7 +273,7 @@ public class TestGitTrees
                     new GitColumnHandle("attributes", mapType, 1));
             long[] maxRetained = {0};
             MemoryContext recordingContext = bytes -> maxRetained[0] = Math.max(maxRetained[0], bytes);
-            ConnectorPageSource filtered = new TreesTable().createPageSource(
+            ConnectorPageSource filtered = new TreesTable(TESTING_TYPE_MANAGER).createPageSource(
                     columns,
                     git,
                     git.getRepository().getRefDatabase().getRefs(),

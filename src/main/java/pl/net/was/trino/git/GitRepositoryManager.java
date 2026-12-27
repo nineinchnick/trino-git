@@ -18,6 +18,7 @@ import com.google.common.hash.Hashing;
 import com.google.common.io.InsecureRecursiveDeleteException;
 import com.google.common.util.concurrent.Striped;
 import com.google.inject.Inject;
+import io.airlift.log.Logger;
 import io.trino.spi.TrinoException;
 import jakarta.annotation.PreDestroy;
 import org.eclipse.jgit.api.FetchCommand;
@@ -95,6 +96,7 @@ import static pl.net.was.trino.git.GitErrorCode.GIT_REPOSITORY_NOT_FOUND;
 
 public class GitRepositoryManager
 {
+    private static final Logger log = Logger.get(GitRepositoryManager.class);
     private static final Set<PosixFilePermission> OWNER_ONLY = PosixFilePermissions.fromString("rwx------");
     private static final Set<PosixFilePermission> LOCK_FILE_PERMISSIONS = PosixFilePermissions.fromString("rw-------");
     private static final Set<RefUpdate.Result> FAILED_REF_UPDATES = EnumSet.of(
@@ -207,9 +209,11 @@ public class GitRepositoryManager
             Snapshot target = Snapshot.latest(refreshGeneration);
             Path localPath = resolveLocalPath(url);
             Lock lock = LOCKS.get(localPath);
+            long lockStartNanos = System.nanoTime();
             lockInterruptibly(lock);
             try (FileChannel channel = openLockFile(localPath.resolveSibling(localPath.getFileName() + ".lock"));
                     FileLock _ = channel.lock()) {
+                logLockWait(url, lockStartNanos);
                 OpenRepository openRepository = ensureOpenAndFresh(localPath, url, target, Optional.empty());
                 return captureSnapshot(openRepository.repository(), refreshGeneration);
             }
@@ -250,9 +254,11 @@ public class GitRepositoryManager
             localPath = resolveLocalPath(url);
             // the file lock is held by the whole JVM, so threads must also be synchronized
             Lock lock = LOCKS.get(localPath);
+            long lockStartNanos = System.nanoTime();
             lockInterruptibly(lock);
             try (FileChannel channel = openLockFile(localPath.resolveSibling(localPath.getFileName() + ".lock"));
                     FileLock _ = channel.lock()) {
+                logLockWait(url, lockStartNanos);
                 OpenRepository openRepository = ensureOpenAndFresh(localPath, url, snapshot, requiredObjectIds);
                 return Git.wrap(openRepository.repository());
             }
@@ -343,9 +349,18 @@ public class GitRepositoryManager
         }
     }
 
+    private static void logLockWait(URI url, long startNanos)
+    {
+        long waitMillis = NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+        if (waitMillis >= 100) {
+            log.debug("Waited %d ms for repository lock on %s", waitMillis, sanitizeUrl(url));
+        }
+    }
+
     private OpenRepository openOrClone(Path localPath, URI url, Snapshot snapshot, Optional<List<String>> requiredObjectIds)
             throws IOException
     {
+        String safeUrl = sanitizeUrl(url);
         if (Files.exists(localPath)) {
             Optional<Git> existing = openExisting(localPath, url);
             if (existing.isPresent()) {
@@ -354,6 +369,7 @@ public class GitRepositoryManager
                 boolean needsFetch = !(requiredObjectIds.isPresent() && candidate.hasObjects(requiredObjectIds.orElseThrow()))
                         && !(requiredObjectIds.isEmpty() && snapshot.refs().isPresent() && candidate.hasPinnedCommits(snapshot));
                 if (!needsFetch) {
+                    log.debug("Reusing cached repository for %s without network fetch", safeUrl);
                     // disk-only reuse satisfies pinned reads without falsely marking the cache fresh for latest-ref queries
                     return candidate;
                 }
@@ -367,8 +383,11 @@ public class GitRepositoryManager
                 return new OpenRepository(repo.getRepository(), System.nanoTime(), snapshot.refreshGeneration());
             }
             // a clone that was interrupted, or made from another URL
+            log.warn("Replacing invalid or mismatched cached repository at %s for %s", localPath, safeUrl);
             deleteDirectory(localPath);
         }
+        long startNanos = System.nanoTime();
+        log.info("Cloning repository %s into %s", safeUrl, localPath);
         Path temporaryPath = localPath.resolveSibling(localPath.getFileName() + ".tmp-" + randomUUID());
         try {
             // fetch only branches and tags, a mirror would also include refs like GitHub's refs/pull/*
@@ -395,6 +414,7 @@ public class GitRepositoryManager
                 deleteDirectory(temporaryPath);
             }
         }
+        log.info("Cloned repository %s in %d ms", safeUrl, NANOSECONDS.toMillis(System.nanoTime() - startNanos));
         Git cloned = openExisting(localPath, url)
                 .orElseThrow(() -> new TrinoException(GIT_OPEN_ERROR, "Failed to open the cloned repository"));
         return new OpenRepository(cloned.getRepository(), System.nanoTime(), snapshot.refreshGeneration());
@@ -429,8 +449,10 @@ public class GitRepositoryManager
 
     private void fetchExisting(Git repo, URI url)
     {
+        long startNanos = System.nanoTime();
         try {
             fetch(repo, url);
+            log.debug("Fetched repository %s in %d ms", sanitizeUrl(url), NANOSECONDS.toMillis(System.nanoTime() - startNanos));
         }
         catch (GitAPIException e) {
             throw repositoryError(url, GIT_FETCH_ERROR, "fetch", e);
@@ -649,7 +671,7 @@ public class GitRepositoryManager
         }
     }
 
-    private static void isolateFromHostGitConfig()
+    static void isolateFromHostGitConfig()
     {
         synchronized (GitRepositoryManager.class) {
             SystemReader current = SystemReader.getInstance();

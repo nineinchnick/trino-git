@@ -27,7 +27,15 @@ jobs:
           echo "::remove-matcher owner=java::"
 
       - name: Build with Maven
-        run: ./mvnw -B install -Perrorprone-compiler
+        run: ./mvnw -B install
+
+      - name: Upload JaCoCo report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: jacoco-report
+          path: target/site/jacoco
+          if-no-files-found: ignore
 
       - name: Annotate run
         uses: trinodb/github-actions/action-surefire-report@b63800bedfbc7ab1ff2e5fe7eaecf5ab82ce6a70

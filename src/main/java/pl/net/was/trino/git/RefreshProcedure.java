@@ -14,8 +14,8 @@
 package pl.net.was.trino.git;
 
 import com.google.common.collect.ImmutableList;
-import com.google.inject.Inject;
 import io.trino.spi.procedure.Procedure;
+import jakarta.inject.Inject;
 import jakarta.inject.Provider;
 
 import java.lang.invoke.MethodHandle;

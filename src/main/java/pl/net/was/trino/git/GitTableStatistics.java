@@ -102,7 +102,7 @@ public class GitTableStatistics
     {
         TableStatistics.Builder builder = TableStatistics.builder()
                 .setRowCount(Estimate.of(rowCount));
-        List<ColumnMetadata> columns = gitTable.getColumnsMetadata();
+        List<ColumnMetadata> columns = gitTable.columnsMetadata();
         for (int index = 0; index < columns.size(); index++) {
             ColumnMetadata column = columns.get(index);
             GitColumnHandle handle = new GitColumnHandle(column.getName(), column.getType(), index);

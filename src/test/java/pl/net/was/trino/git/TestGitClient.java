@@ -32,6 +32,7 @@ import java.util.Set;
 
 import static com.google.common.io.MoreFiles.deleteRecursively;
 import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
+import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static java.time.ZoneOffset.UTC;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -40,7 +41,7 @@ public class TestGitClient
     @Test
     public void testMetadata()
     {
-        GitClient client = new GitClient(new GitConfig().setUrl(URI.create("https://example.com/repo.git")));
+        GitClient client = new GitClient(new GitConfig().setUrl(URI.create("https://example.com/repo.git")), TESTING_TYPE_MANAGER);
         assertThat(client.getSchemaNames()).isEqualTo(Set.of("default"));
     }
 
