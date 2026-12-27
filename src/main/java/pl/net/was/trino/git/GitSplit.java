@@ -38,6 +38,7 @@ public final class GitSplit
     private final SchemaTableName table;
     private final Optional<List<String>> commitIds;
     private final Optional<List<String>> paths;
+    private final Optional<List<String>> objectIds;
     private final Snapshot snapshot;
     private final boolean splitAffinity;
 
@@ -46,19 +47,21 @@ public final class GitSplit
             @JsonProperty("table") SchemaTableName table,
             @JsonProperty("commitIds") Optional<List<String>> commitIds,
             @JsonProperty("paths") Optional<List<String>> paths,
+            @JsonProperty("objectIds") Optional<List<String>> objectIds,
             @JsonProperty("snapshot") Snapshot snapshot,
             @JsonProperty("splitAffinity") Optional<Boolean> splitAffinity)
     {
         this.table = requireNonNull(table, "table is null");
         this.commitIds = requireNonNull(commitIds, "commitIds is null").map(ImmutableList::copyOf);
         this.paths = requireNonNull(paths, "paths is null").map(ImmutableList::copyOf);
+        this.objectIds = (objectIds != null ? objectIds : Optional.<List<String>>empty()).map(ImmutableList::copyOf);
         this.snapshot = requireNonNull(snapshot, "snapshot is null");
         this.splitAffinity = requireNonNull(splitAffinity, "splitAffinity is null").orElse(true);
     }
 
     public GitSplit(SchemaTableName table, Optional<List<String>> commitIds, Snapshot snapshot)
     {
-        this(table, commitIds, Optional.empty(), snapshot, Optional.of(true));
+        this(table, commitIds, Optional.empty(), Optional.empty(), snapshot, Optional.of(true));
     }
 
     public static Builder builder(SchemaTableName table, Snapshot snapshot)
@@ -82,6 +85,12 @@ public final class GitSplit
     public Optional<List<String>> paths()
     {
         return paths;
+    }
+
+    @JsonProperty
+    public Optional<List<String>> objectIds()
+    {
+        return objectIds;
     }
 
     @JsonProperty
@@ -115,6 +124,7 @@ public final class GitSplit
                 + table.getRetainedSizeInBytes()
                 + sizeOf(commitIds, ids -> estimatedSizeOf(ids, SizeOf::estimatedSizeOf))
                 + sizeOf(paths, values -> estimatedSizeOf(values, SizeOf::estimatedSizeOf))
+                + sizeOf(objectIds, values -> estimatedSizeOf(values, SizeOf::estimatedSizeOf))
                 + snapshot.getRetainedSizeInBytes();
     }
 
@@ -131,20 +141,21 @@ public final class GitSplit
                 && table.equals(other.table)
                 && commitIds.equals(other.commitIds)
                 && paths.equals(other.paths)
+                && objectIds.equals(other.objectIds)
                 && snapshot.equals(other.snapshot);
     }
 
     @Override
     public int hashCode()
     {
-        return Objects.hash(table, commitIds, paths, snapshot, splitAffinity);
+        return Objects.hash(table, commitIds, paths, objectIds, snapshot, splitAffinity);
     }
 
     @Override
     public String toString()
     {
-        return "GitSplit[table=%s, commitIds=%s, paths=%s, snapshot=%s, splitAffinity=%s]"
-                .formatted(table, commitIds, paths, snapshot, splitAffinity);
+        return "GitSplit[table=%s, commitIds=%s, paths=%s, objectIds=%s, snapshot=%s, splitAffinity=%s]"
+                .formatted(table, commitIds, paths, objectIds, snapshot, splitAffinity);
     }
 
     public static final class Builder
@@ -153,6 +164,7 @@ public final class GitSplit
         private final Snapshot snapshot;
         private Optional<List<String>> commitIds = Optional.empty();
         private Optional<List<String>> paths = Optional.empty();
+        private Optional<List<String>> objectIds = Optional.empty();
         private boolean splitAffinity = true;
 
         private Builder(SchemaTableName table, Snapshot snapshot)
@@ -173,6 +185,12 @@ public final class GitSplit
             return this;
         }
 
+        public Builder setObjectIds(Optional<List<String>> objectIds)
+        {
+            this.objectIds = requireNonNull(objectIds, "objectIds is null");
+            return this;
+        }
+
         public Builder setSplitAffinity(boolean splitAffinity)
         {
             this.splitAffinity = splitAffinity;
@@ -181,7 +199,7 @@ public final class GitSplit
 
         public GitSplit build()
         {
-            return new GitSplit(table, commitIds, paths, snapshot, Optional.of(splitAffinity));
+            return new GitSplit(table, commitIds, paths, objectIds, snapshot, Optional.of(splitAffinity));
         }
     }
 }

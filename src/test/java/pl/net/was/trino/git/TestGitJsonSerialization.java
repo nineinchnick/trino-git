@@ -23,6 +23,7 @@ import io.trino.block.BlockJsonSerde;
 import io.trino.plugin.base.TypeDeserializerModule;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockEncodingSerde;
+import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.TupleDomain;
@@ -38,6 +39,7 @@ import org.junit.jupiter.api.TestInstance;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.UUID;
 
@@ -165,5 +167,32 @@ public class TestGitJsonSerialization
         GitTableHandle versionedTimeHandle = new GitTableHandle("default", "files", TupleDomain.all())
                 .withVersion(Optional.of(GitTableHandle.TableVersion.forTimestamp(1_700_000_000L)));
         assertThat(codec.fromJson(codec.toJson(versionedTimeHandle))).isEqualTo(versionedTimeHandle);
+
+        GitTableFunctionSpec grepSpec = GitTableFunctionSpec.builder(GitTableFunctionSpec.Kind.GREP)
+                .setPattern(Optional.of("TODO"))
+                .setToRef(Optional.of("main"))
+                .setPathGlob(Optional.of("src/**/*.java"))
+                .setIgnoreCase(true)
+                .setMaxMatchesPerFile(OptionalInt.of(50))
+                .build();
+        GitTableHandle ptfTableHandle = new GitTableHandle("default", GitTableFunctionSpec.Kind.GREP.syntheticTableName(), TupleDomain.all())
+                .withTableFunction(Optional.of(grepSpec))
+                .withLimit(OptionalLong.of(25));
+        assertThat(codec.fromJson(codec.toJson(ptfTableHandle))).isEqualTo(ptfTableHandle);
+
+        JsonCodec<GitTableFunctionHandle> ptfCodec = codecFactory.jsonCodec(GitTableFunctionHandle.class);
+        GitTableFunctionHandle ptfHandle = new GitTableFunctionHandle(ptfTableHandle);
+        assertThat(ptfCodec.fromJson(ptfCodec.toJson(ptfHandle))).isEqualTo(ptfHandle);
+
+        JsonCodec<GitSplit> splitCodec = codecFactory.jsonCodec(GitSplit.class);
+        GitSplit grepSplit = GitSplit.builder(new SchemaTableName("default", GitTableFunctionSpec.Kind.GREP.syntheticTableName()), Snapshot.latest(3))
+                .setCommitIds(Optional.of(List.of("0123456789abcdef0123456789abcdef01234567")))
+                .setPaths(Optional.of(List.of("README.md", "docs/guide.md")))
+                .setObjectIds(Optional.of(List.of(
+                        "1111111111111111111111111111111111111111",
+                        "2222222222222222222222222222222222222222")))
+                .setSplitAffinity(false)
+                .build();
+        assertThat(splitCodec.fromJson(splitCodec.toJson(grepSplit))).isEqualTo(grepSplit);
     }
 }

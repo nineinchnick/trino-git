@@ -424,6 +424,42 @@ Coordinator system table reporting live status and metadata for every configured
 | `status`             | `varchar`                     | Repository status: `ready`, `not_loaded`, or `error`                               |
 | `last_error`         | `varchar`                     | Last sanitized clone, fetch, or open error message, `NULL` if none                 |
 
+# Table Functions
+
+All table functions live in `git.system`, resolve refs against the transaction's pinned snapshot, enforce `SELECT` authorization on the underlying repository tables (`commits`, `diffs`, `files`) while rejecting unsupported row filters and column masks, and support column projection and `LIMIT` pushdown. Supported downstream `WHERE` pushdown columns are: `diff` (`path_name`, `old_path_name`, `change_type`), `tree` (`path`, `depth`), and `grep` (`path`); `log` and `blame` push down `LIMIT` only.
+
+* **`git.system.log(schema, from_ref, to_ref, first_parent, path, max_count)`**:
+  walks commit history (`from_ref..to_ref`, defaulting to `to_ref = 'HEAD'`, `first_parent = false`), returning all `commits` columns with original parent metadata plus 1-based `commit_order`.
+  ```sql
+  SELECT commit_order, object_id, subject
+  FROM TABLE(git.system.log(schema => 'default', from_ref => 'v1.0', to_ref => 'main', first_parent => true, max_count => 20));
+  ```
+* **`git.system.diff(schema, from_ref, to_ref, three_dot, detect_renames, include_patch)`**:
+  diffs two refs (or `merge_base(from_ref, to_ref)..to_ref` when `three_dot => true`), returning the `diffs` schema with `old_commit_id` set to the compared base commit or merge base. When `include_patch => false`, `patch` is `''`, `is_truncated` is `false`, and `hunks` is `[]`.
+  ```sql
+  SELECT path_name, change_type, patch
+  FROM TABLE(git.system.diff(schema => 'default', from_ref => 'main', to_ref => 'feature', three_dot => true));
+  ```
+* **`git.system.blame(schema, path, ref, follow_renames, ignore_whitespace)`**:
+  returns line-by-line authorship (`line_number`, `commit_id`, `original_path`, `original_line_number`, `author_name`, `author_email`, `author_time`, `line_content`) for a text file, enforcing `git.max-blob-size` across both the target revision and historical revisions inspected by blame (with a cumulative historical blob budget).
+  ```sql
+  SELECT line_number, author_name, original_path, line_content
+  FROM TABLE(git.system.blame(schema => 'default', path => 'README.md', ref => 'HEAD'));
+  ```
+* **`git.system.tree(schema, ref, path_prefix, recursive)`**:
+  lists tree entries at `ref` (`path`, `file_name`, `file_mode`, `mode`, `object_id`, `size`, `is_binary`, `attributes`, `depth`).
+  Quote `"RECURSIVE"` (uppercase) when passing it by name because `RECURSIVE` is a Trino SQL keyword, or pass arguments positionally.
+  ```sql
+  SELECT path, file_mode, size
+  FROM TABLE(git.system.tree(schema => 'default', ref => 'v1.0', path_prefix => 'src', "RECURSIVE" => false));
+  ```
+* **`git.system.grep(schema, pattern, ref, path_glob, ignore_case, max_matches_per_file)`**:
+  runs a lazily split, parallelized regular expression search (Java `Pattern` syntax, max length 4,096, guarded by a 1,000,000 character-probe limit per line against character-consuming backtracking) across text files up to `git.max-blob-size`, skipping binary files (`path`, `object_id`, `line_number`, `line_content`, `matched_text`). Emits the first match per line up to `max_matches_per_file` (default `100`, allowed range `1..100000`). `path_glob` uses a linear-time non-backtracking Unicode code-point matcher supporting `*`, `**`, `?`, and `[...]`.
+  ```sql
+  SELECT path, line_number, matched_text, line_content
+  FROM TABLE(git.system.grep(schema => 'default', pattern => 'TODO|FIXME', path_glob => 'src/**/*.java', ignore_case => true));
+  ```
+
 # Scalar Functions
 
 ## Stateless Functions
@@ -453,8 +489,8 @@ Cache repository refs, bounded reachability and ancestry indexes, and scalar res
 # Limitations
 
 * Every worker clones `remote_clone` and `partial_clone` repositories into `git.cache-directory`, and keeps them there (`local_direct` opens local repositories in place without cloning; symbolic links and linked worktree `.git` pointer files are rejected in `local_direct` mode).
-* Filtered `partial_clone` repositories (including `local_direct` repositories configured with a partial clone filter or promisor remote) do not fetch omitted objects on demand. Queries against `objects`, `diff_stats`, `commit_stats`, `diffs`, `submodules`, `notes`, `trees.attributes`, `files` blob/attribute projections (`size`, `is_binary`, `contents`, `text`, `attributes`), non-blob-filtered `trees`/`files`, `.mailmap`-dependent `idents`, and `git.system.resolve_ref` with abbreviated SHAs, non-commit/non-tag full SHAs, or omitted trees fail with `NOT_SUPPORTED` instead of returning incomplete results.
-* Shallow clones (`git.clone-depth` or `local_direct` repositories with shallow commits) reject `diff_stats`, `commit_stats`, `diffs`, `files FOR TIMESTAMP AS OF` timestamps predating the shallow boundary, and indeterminate `is_ancestor`/`merge_base`/`describe` walks with `NOT_SUPPORTED`. On shallow boundary commits, `commits.parent_count` is `0`, `commits.is_merge` is `false`, and `branches.ahead_of_head`/`behind_head` return `NULL` when the walk reaches a shallow boundary.
+* Filtered `partial_clone` repositories (including `local_direct` repositories configured with a partial clone filter or promisor remote) do not fetch omitted objects on demand. Queries against `objects`, `diff_stats`, `commit_stats`, `diffs`, `submodules`, `notes`, `trees.attributes`, `files` blob/attribute projections (`size`, `is_binary`, `contents`, `text`, `attributes`), non-blob-filtered `trees`/`files`, `.mailmap`-dependent `idents`, `git.system.resolve_ref` with abbreviated SHAs, non-commit/non-tag full SHAs, or omitted trees, and table functions `diff`, `blame`, `grep`, `tree` (blob/attribute columns or non-blob filters), and `log` with `path` on non-blob filters fail with `NOT_SUPPORTED` instead of returning incomplete results.
+* Shallow clones (`git.clone-depth` or `local_direct` repositories with shallow commits) reject `diff_stats`, `commit_stats`, `diffs`, `git.system.blame`, `files FOR TIMESTAMP AS OF` timestamps predating the shallow boundary, and indeterminate `is_ancestor`/`merge_base`/`describe` walks with `NOT_SUPPORTED`. On shallow boundary commits, `commits.parent_count` is `0`, `commits.is_merge` is `false`, and `branches.ahead_of_head`/`behind_head` return `NULL` when the walk reaches a shallow boundary.
 * Catalog-level credentials apply to repositories that do not select a named profile (or `"none"`) in `git.repositories-file`, and HTTP credentials are always scoped to each repository's scheme, host, and port.
 * The connector provides lightweight table and column statistics so Trino can reorder joins such as `commits JOIN trees`.
 * Queries can return data up to `git.fetch-interval` old. All tables in one query read the same commits: the coordinator

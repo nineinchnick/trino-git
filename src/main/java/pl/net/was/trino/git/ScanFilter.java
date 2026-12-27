@@ -28,6 +28,7 @@ final class ScanFilter
 
     private final Optional<List<String>> ids;
     private final Optional<List<String>> paths;
+    private final Optional<List<String>> objectIds;
     private final Optional<String> pathPrefix;
     private final OptionalInt maxDepth;
     private final Optional<Set<String>> changeTypes;
@@ -41,6 +42,7 @@ final class ScanFilter
     {
         this.ids = builder.ids.map(ImmutableList::copyOf);
         this.paths = builder.paths.map(ImmutableList::copyOf);
+        this.objectIds = builder.objectIds.map(ImmutableList::copyOf);
         this.pathPrefix = builder.pathPrefix;
         this.maxDepth = builder.maxDepth;
         this.changeTypes = builder.changeTypes.map(ImmutableSet::copyOf);
@@ -69,6 +71,11 @@ final class ScanFilter
     Optional<List<String>> paths()
     {
         return paths;
+    }
+
+    Optional<List<String>> objectIds()
+    {
+        return objectIds;
     }
 
     Optional<String> pathPrefix()
@@ -131,6 +138,7 @@ final class ScanFilter
     {
         private Optional<List<String>> ids = Optional.empty();
         private Optional<List<String>> paths = Optional.empty();
+        private Optional<List<String>> objectIds = Optional.empty();
         private Optional<String> pathPrefix = Optional.empty();
         private OptionalInt maxDepth = OptionalInt.empty();
         private Optional<Set<String>> changeTypes = Optional.empty();
@@ -149,6 +157,12 @@ final class ScanFilter
         Builder setPaths(Optional<List<String>> paths)
         {
             this.paths = paths;
+            return this;
+        }
+
+        Builder setObjectIds(Optional<List<String>> objectIds)
+        {
+            this.objectIds = objectIds;
             return this;
         }
 

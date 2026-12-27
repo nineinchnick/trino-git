@@ -44,6 +44,7 @@ import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static java.util.Objects.requireNonNull;
 import static pl.net.was.trino.git.GitErrorCode.GIT_READ_ERROR;
 import static pl.net.was.trino.git.GitSplitManager.validatePartialCloneSupport;
+import static pl.net.was.trino.git.GitSplitManager.validateTableFunctionPartialCloneSupport;
 
 public class GitPageSourceProvider
         implements ConnectorPageSourceProvider
@@ -127,8 +128,18 @@ public class GitPageSourceProvider
         }
 
         List<GitColumnHandle> projectedColumns = handles.build();
-        GitClient.Table gitTable = GitClient.Table.fromName(gitSplit.table().getTableName());
         RepositorySpec spec = repositoryManager.getRepositorySpec(gitSplit.table().getSchemaName());
+        if (gitTableHandle.tableFunction().isPresent()) {
+            return createTableFunctionPageSource(
+                    gitSplit,
+                    gitTableHandle,
+                    gitTableHandle.tableFunction().orElseThrow(),
+                    spec,
+                    projectedColumns,
+                    dynamicFilter,
+                    memoryContext);
+        }
+        GitClient.Table gitTable = GitClient.Table.fromName(gitSplit.table().getTableName());
         validatePartialCloneSupport(spec, new GitRepositoryManager.RepositoryCapabilities(spec.filter(), spec.cloneDepth().isPresent()), gitTable, projectedColumns);
         Optional<List<String>> commitIds = gitSplit.commitIds();
         Optional<List<String>> requiredObjectIds = (gitTable.isSplitByCommits() || gitTable == GitClient.Table.OBJECTS || gitTable == GitClient.Table.FILES)
@@ -177,6 +188,61 @@ public class GitPageSourceProvider
             }
             throw e;
         }
+    }
+
+    private ConnectorPageSource createTableFunctionPageSource(
+            GitSplit gitSplit,
+            GitTableHandle gitTableHandle,
+            GitTableFunctionSpec functionSpec,
+            RepositorySpec spec,
+            List<GitColumnHandle> projectedColumns,
+            DynamicFilter dynamicFilter,
+            MemoryContext memoryContext)
+    {
+        validateTableFunctionPartialCloneSupport(
+                spec,
+                new GitRepositoryManager.RepositoryCapabilities(spec.filter(), spec.cloneDepth().isPresent()),
+                functionSpec,
+                projectedColumns);
+        Optional<List<String>> commitIds = gitSplit.commitIds();
+        Git repo = repositoryManager.getRepository(gitSplit.table().getSchemaName(), gitSplit.snapshot(), commitIds);
+        GitRepositoryManager.RepositoryCapabilities capabilities = GitRepositoryManager.inspectRepository(repo.getRepository(), spec);
+        validateTableFunctionPartialCloneSupport(spec, capabilities, functionSpec, projectedColumns);
+
+        TupleDomain<ColumnHandle> dynamicPredicate = dynamicFilter.getCurrentPredicate();
+        TupleDomain<GitColumnHandle> effectiveConstraint = dynamicPredicate.isAll()
+                ? gitTableHandle.constraint()
+                : gitTableHandle.constraint().intersect(dynamicPredicate.transformKeys(GitColumnHandle.class::cast));
+        if (effectiveConstraint.isNone()) {
+            return new EmptyPageSource();
+        }
+
+        Optional<String> pathColumn = switch (functionSpec.kind()) {
+            case DIFF -> Optional.of("path_name");
+            case TREE, GREP -> Optional.of("path");
+            case LOG, BLAME -> Optional.empty();
+        };
+        Optional<List<String>> paths = gitSplit.paths().or(() -> pathColumn
+                .flatMap(col -> GitMetadata.getPaths(effectiveConstraint, col)));
+        ScanFilter filter = ScanFilter.builder()
+                .setIds(commitIds)
+                .setPaths(paths)
+                .setObjectIds(gitSplit.objectIds())
+                .setPathPrefix(pathColumn.flatMap(col -> GitMetadata.getPathPrefix(effectiveConstraint, col)))
+                .setMaxDepth(GitMetadata.getMaxDepth(effectiveConstraint))
+                .setChangeTypes(GitMetadata.getChangeTypes(effectiveConstraint))
+                .setOldPaths(GitMetadata.getPaths(effectiveConstraint, "old_path_name"))
+                .setLimit(gitTableHandle.limit())
+                .build();
+
+        GitTableReader<?> reader = switch (functionSpec.kind()) {
+            case LOG -> new LogTableFunctionReader(functionSpec);
+            case DIFF -> new DiffTableFunctionReader(functionSpec, gitClient.getMaxPatchBytes());
+            case BLAME -> new BlameTableFunctionReader(functionSpec, gitClient.getMaxBlobBytes());
+            case TREE -> new TreeTableFunctionReader(gitClient.getTypeManager(), functionSpec);
+            case GREP -> new GrepTableFunctionReader(functionSpec, gitClient.getMaxBlobBytes());
+        };
+        return reader.createPageSource(projectedColumns, repo, List.of(), filter, dynamicFilter, memoryContext);
     }
 
     private static List<Ref> readRefs(GitSplit split, Git repo, Optional<List<String>> commitIds)

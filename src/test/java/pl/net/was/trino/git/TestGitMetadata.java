@@ -318,6 +318,86 @@ public class TestGitMetadata
         assertThat(GitMetadata.getPathPrefix(nestedPrefix, "path_name")).contains("a/b");
     }
 
+    @Test
+    public void testTableFunctionFilterPushdownAndMetadata()
+    {
+        // tree PTF pushes bounded integer depth ranges without ClassCastException and pushes path prefixes
+        GitTableHandle treeHandle = new GitTableHandle("default", GitTableFunctionSpec.Kind.TREE.syntheticTableName(), TupleDomain.all())
+                .withTableFunction(Optional.of(GitTableFunctionSpec.builder(GitTableFunctionSpec.Kind.TREE)
+                        .setToRef(Optional.of("HEAD"))
+                        .setRecursive(true)
+                        .build()));
+        GitColumnHandle treePath = new GitColumnHandle("path", VARCHAR, 0);
+        GitColumnHandle treeDepth = new GitColumnHandle("depth", INTEGER, 8);
+        Constraint treeConstraint = new Constraint(TupleDomain.withColumnDomains(Map.of(
+                treePath, Domain.create(ValueSet.ofRanges(Range.range(VARCHAR, utf8Slice("docs/"), true, utf8Slice("docs0"), false)), false),
+                treeDepth, Domain.create(ValueSet.ofRanges(Range.range(INTEGER, 1L, true, 3L, true)), false))));
+        ConstraintApplicationResult<ConnectorTableHandle> treeResult = metadata.applyFilter(SESSION, treeHandle, treeConstraint).orElseThrow();
+        TupleDomain<GitColumnHandle> pushedTree = ((GitTableHandle) treeResult.getHandle()).constraint();
+        assertThat(GitMetadata.getPathPrefix(pushedTree, "path")).contains("docs");
+        assertThat(GitMetadata.getMaxDepth(pushedTree)).hasValue(3);
+
+        // diff PTF pushes path_name, old_path_name, change_type; ignores numeric range on similarity_score
+        GitTableHandle diffHandle = new GitTableHandle("default", GitTableFunctionSpec.Kind.DIFF.syntheticTableName(), TupleDomain.all())
+                .withTableFunction(Optional.of(GitTableFunctionSpec.builder(GitTableFunctionSpec.Kind.DIFF)
+                        .setFromRef(Optional.of("HEAD~1"))
+                        .setToRef(Optional.of("HEAD"))
+                        .build()));
+        assertThat(metadata.getTableMetadata(SESSION, diffHandle).getColumns())
+                .filteredOn(column -> column.getName().equals("old_commit_id"))
+                .extracting(ColumnMetadata::getComment)
+                .containsExactly(Optional.of("Id of the compared base commit or merge base"));
+        GitColumnHandle diffPath = new GitColumnHandle("path_name", VARCHAR, 4);
+        GitColumnHandle diffOldPath = new GitColumnHandle("old_path_name", VARCHAR, 5);
+        GitColumnHandle diffChangeType = new GitColumnHandle("change_type", VARCHAR, 6);
+        GitColumnHandle diffSimilarity = new GitColumnHandle("similarity_score", INTEGER, 7);
+        Constraint diffConstraint = new Constraint(TupleDomain.withColumnDomains(Map.of(
+                diffPath, singleValue(VARCHAR, utf8Slice("README.md")),
+                diffOldPath, singleValue(VARCHAR, utf8Slice("OLD.md")),
+                diffChangeType, singleValue(VARCHAR, utf8Slice("modified")),
+                diffSimilarity, Domain.create(ValueSet.ofRanges(Range.range(INTEGER, 50L, true, 100L, true)), false))));
+        ConstraintApplicationResult<ConnectorTableHandle> diffResult = metadata.applyFilter(SESSION, diffHandle, diffConstraint).orElseThrow();
+        TupleDomain<GitColumnHandle> pushedDiff = ((GitTableHandle) diffResult.getHandle()).constraint();
+        assertThat(GitMetadata.getPaths(pushedDiff, "path_name")).contains(List.of("README.md"));
+        assertThat(GitMetadata.getPaths(pushedDiff, "old_path_name")).contains(List.of("OLD.md"));
+        assertThat(GitMetadata.getChangeTypes(pushedDiff)).contains(Set.of("modified"));
+        assertThat(pushedDiff.getDomains().orElseThrow()).doesNotContainKey(diffSimilarity);
+
+        // grep PTF pushes path and ignores numeric range on line_number
+        GitTableHandle grepHandle = new GitTableHandle("default", GitTableFunctionSpec.Kind.GREP.syntheticTableName(), TupleDomain.all())
+                .withTableFunction(Optional.of(GitTableFunctionSpec.builder(GitTableFunctionSpec.Kind.GREP)
+                        .setPattern(Optional.of("TODO"))
+                        .setToRef(Optional.of("HEAD"))
+                        .build()));
+        GitColumnHandle grepPath = new GitColumnHandle("path", VARCHAR, 0);
+        GitColumnHandle grepLineNumber = new GitColumnHandle("line_number", INTEGER, 2);
+        Constraint grepConstraint = new Constraint(TupleDomain.withColumnDomains(Map.of(
+                grepPath, singleValue(VARCHAR, utf8Slice("README.md")),
+                grepLineNumber, Domain.create(ValueSet.ofRanges(Range.range(INTEGER, 1L, true, 5L, true)), false))));
+        ConstraintApplicationResult<ConnectorTableHandle> grepResult = metadata.applyFilter(SESSION, grepHandle, grepConstraint).orElseThrow();
+        TupleDomain<GitColumnHandle> pushedGrep = ((GitTableHandle) grepResult.getHandle()).constraint();
+        assertThat(GitMetadata.getPaths(pushedGrep, "path")).contains(List.of("README.md"));
+        assertThat(pushedGrep.getDomains().orElseThrow()).doesNotContainKey(grepLineNumber);
+
+        // log and blame PTFs push no WHERE filters and handle numeric ranges cleanly
+        GitTableHandle logHandle = new GitTableHandle("default", GitTableFunctionSpec.Kind.LOG.syntheticTableName(), TupleDomain.all())
+                .withTableFunction(Optional.of(GitTableFunctionSpec.builder(GitTableFunctionSpec.Kind.LOG)
+                        .setToRef(Optional.of("HEAD"))
+                        .build()));
+        Constraint logConstraint = new Constraint(TupleDomain.withColumnDomains(Map.of(
+                new GitColumnHandle("commit_order", INTEGER, 20), Domain.create(ValueSet.ofRanges(Range.range(INTEGER, 1L, true, 5L, true)), false))));
+        assertThat(metadata.applyFilter(SESSION, logHandle, logConstraint)).isEmpty();
+
+        GitTableHandle blameHandle = new GitTableHandle("default", GitTableFunctionSpec.Kind.BLAME.syntheticTableName(), TupleDomain.all())
+                .withTableFunction(Optional.of(GitTableFunctionSpec.builder(GitTableFunctionSpec.Kind.BLAME)
+                        .setPath(Optional.of("README.md"))
+                        .setToRef(Optional.of("HEAD"))
+                        .build()));
+        Constraint blameConstraint = new Constraint(TupleDomain.withColumnDomains(Map.of(
+                new GitColumnHandle("line_number", INTEGER, 0), Domain.create(ValueSet.ofRanges(Range.range(INTEGER, 1L, true, 5L, true)), false))));
+        assertThat(metadata.applyFilter(SESSION, blameHandle, blameConstraint)).isEmpty();
+    }
+
     private static Constraint commitIdsConstraint(GitColumnHandle column, String... commitIds)
     {
         List<Object> values = Stream.of(commitIds).map(Slices::utf8Slice).collect(toImmutableList());

@@ -33,12 +33,14 @@ import io.trino.spi.connector.LimitApplicationResult;
 import io.trino.spi.connector.PointerType;
 import io.trino.spi.connector.RelationColumnsMetadata;
 import io.trino.spi.connector.SchemaTableName;
+import io.trino.spi.connector.TableFunctionApplicationResult;
 import io.trino.spi.connector.TableNotFoundException;
 import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.FunctionDependencyDeclaration;
 import io.trino.spi.function.FunctionId;
 import io.trino.spi.function.FunctionMetadata;
 import io.trino.spi.function.SchemaFunctionName;
+import io.trino.spi.function.table.ConnectorTableFunctionHandle;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.TupleDomain;
@@ -207,9 +209,27 @@ public class GitMetadata
     }
 
     @Override
+    public Optional<TableFunctionApplicationResult<ConnectorTableHandle>> applyTableFunction(
+            ConnectorSession session,
+            ConnectorTableFunctionHandle handle)
+    {
+        if (handle instanceof GitTableFunctionHandle ptfHandle) {
+            GitTableHandle tableHandle = ptfHandle.tableHandle();
+            List<ColumnHandle> columnHandles = ImmutableList.copyOf(getColumnHandles(session, tableHandle).values());
+            return Optional.of(new TableFunctionApplicationResult<>(tableHandle, columnHandles));
+        }
+        return Optional.empty();
+    }
+
+    @Override
     public ConnectorTableMetadata getTableMetadata(ConnectorSession session, ConnectorTableHandle table)
     {
-        return getTableMetadata(((GitTableHandle) table).toSchemaTableName());
+        GitTableHandle gitTableHandle = (GitTableHandle) table;
+        GitTable gitTable = resolveTable(gitTableHandle);
+        if (gitTable == null) {
+            return null;
+        }
+        return new ConnectorTableMetadata(gitTableHandle.toSchemaTableName(), gitTable.columnsMetadata());
     }
 
     @Override
@@ -234,7 +254,7 @@ public class GitMetadata
     {
         GitTableHandle gitTableHandle = (GitTableHandle) tableHandle;
 
-        GitTable table = gitClient.getTable(gitTableHandle.schemaName(), gitTableHandle.tableName());
+        GitTable table = resolveTable(gitTableHandle);
         if (table == null) {
             throw new TableNotFoundException(gitTableHandle.toSchemaTableName());
         }
@@ -285,7 +305,7 @@ public class GitMetadata
     public ColumnMetadata getColumnMetadata(ConnectorSession session, ConnectorTableHandle tableHandle, ColumnHandle columnHandle)
     {
         GitTableHandle table = (GitTableHandle) tableHandle;
-        GitTable gitTable = gitClient.getTable(table.schemaName(), table.tableName());
+        GitTable gitTable = resolveTable(table);
         if (gitTable == null) {
             throw new TableNotFoundException(table.toSchemaTableName());
         }
@@ -305,6 +325,9 @@ public class GitMetadata
     public TableStatistics getTableStatistics(ConnectorSession session, ConnectorTableHandle tableHandle)
     {
         GitTableHandle handle = (GitTableHandle) tableHandle;
+        if (handle.tableFunction().isPresent()) {
+            return TableStatistics.empty();
+        }
         GitTable table = gitClient.getTable(handle.schemaName(), handle.tableName());
         if (table == null) {
             return TableStatistics.empty();
@@ -331,6 +354,9 @@ public class GitMetadata
     public Optional<ConstraintApplicationResult<ConnectorTableHandle>> applyFilter(ConnectorSession session, ConnectorTableHandle table, Constraint constraint)
     {
         GitTableHandle handle = (GitTableHandle) table;
+        if (handle.tableFunction().isPresent()) {
+            return applyTableFunctionFilter(handle, handle.tableFunction().orElseThrow(), constraint);
+        }
         GitClient.Table gitTable = GitClient.Table.fromName(handle.tableName());
 
         TupleDomain<GitColumnHandle> summary = constraint.getSummary().transformKeys(GitColumnHandle.class::cast);
@@ -348,6 +374,70 @@ public class GitMetadata
                 unenforced,
                 constraint.getExpression(),
                 false));
+    }
+
+    private Optional<ConstraintApplicationResult<ConnectorTableHandle>> applyTableFunctionFilter(
+            GitTableHandle handle,
+            GitTableFunctionSpec spec,
+            Constraint constraint)
+    {
+        TupleDomain<GitColumnHandle> summary = constraint.getSummary().transformKeys(GitColumnHandle.class::cast);
+        TupleDomain<GitColumnHandle> pushedDown = summary.filter((column, domain) -> isPushableForTableFunction(spec.kind(), column, domain));
+        TupleDomain<GitColumnHandle> newConstraint = handle.constraint().intersect(pushedDown);
+        if (newConstraint.equals(handle.constraint())) {
+            return Optional.empty();
+        }
+        TupleDomain<ColumnHandle> unenforced = summary.transformKeys(ColumnHandle.class::cast);
+        return Optional.of(new ConstraintApplicationResult<>(
+                handle.withConstraint(newConstraint),
+                unenforced,
+                constraint.getExpression(),
+                false));
+    }
+
+    private static boolean isPushableForTableFunction(GitTableFunctionSpec.Kind kind, GitColumnHandle column, Domain domain)
+    {
+        String name = column.columnName();
+        return switch (kind) {
+            case DIFF -> ("path_name".equals(name) && isPathMatch(domain))
+                    || (("old_path_name".equals(name) || "change_type".equals(name)) && isDiscreteNonNull(domain));
+            case TREE -> ("path".equals(name) && isPathMatch(domain))
+                    || ("depth".equals(name) && isDepthBounded(domain));
+            case GREP -> "path".equals(name) && isPathMatch(domain);
+            case LOG, BLAME -> false;
+        };
+    }
+
+    private static boolean isDiscreteNonNull(Domain domain)
+    {
+        return !domain.isNullAllowed() && domain.isNullableDiscreteSet();
+    }
+
+    private static boolean isPathMatch(Domain domain)
+    {
+        return !domain.isNullAllowed()
+                && domain.getType() instanceof VarcharType
+                && (domain.isNullableDiscreteSet() || extractDirectoryPrefix(domain).isPresent());
+    }
+
+    private static boolean isDepthBounded(Domain domain)
+    {
+        return !domain.isNullAllowed()
+                && !domain.isAll()
+                && !domain.isNone()
+                && domain.getType().isOrderable()
+                && !domain.getValues().getRanges().getSpan().isHighUnbounded();
+    }
+
+    private GitTable resolveTable(GitTableHandle handle)
+    {
+        if (!gitClient.getSchemaNames().contains(handle.schemaName())) {
+            return null;
+        }
+        if (handle.tableFunction().isPresent()) {
+            return GitTableFunctions.getTable(handle.tableFunction().orElseThrow().kind(), gitClient.getTypeManager());
+        }
+        return gitClient.getTable(handle.schemaName(), handle.tableName());
     }
 
     public static Optional<List<String>> getIds(TupleDomain<GitColumnHandle> constraint, String idColumn)
@@ -385,7 +475,7 @@ public class GitMetadata
             return OptionalInt.empty();
         }
         Optional<Domain> domain = findDomain(constraint, "depth");
-        if (domain.isEmpty() || domain.orElseThrow().isNullAllowed() || domain.orElseThrow().isAll() || domain.orElseThrow().isNone()) {
+        if (domain.isEmpty() || domain.orElseThrow().isNullAllowed() || domain.orElseThrow().isAll() || domain.orElseThrow().isNone() || !domain.orElseThrow().getType().isOrderable()) {
             return OptionalInt.empty();
         }
         Range span = domain.orElseThrow().getValues().getRanges().getSpan();
@@ -519,7 +609,7 @@ public class GitMetadata
 
     private static Optional<String> extractDirectoryPrefix(Domain domain)
     {
-        if (domain.isAll() || domain.isNone()) {
+        if (!(domain.getType() instanceof VarcharType) || domain.isAll() || domain.isNone()) {
             return Optional.empty();
         }
         Range span = domain.getValues().getRanges().getSpan();
