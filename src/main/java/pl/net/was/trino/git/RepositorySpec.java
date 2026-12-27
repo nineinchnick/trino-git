@@ -37,6 +37,10 @@ public final class RepositorySpec
     public static final List<String> DEFAULT_FETCH_REFSPECS = List.of(
             "+refs/heads/*:refs/heads/*",
             "+refs/tags/*:refs/tags/*");
+    public static final List<String> DEFAULT_PROTECTED_BRANCHES = List.of(
+            "main",
+            "master",
+            "release/*");
 
     private static final Pattern BLOB_LIMIT_WITH_UNIT = Pattern.compile("blob:limit=([0-9]+)([kmg])", Pattern.CASE_INSENSITIVE);
 
@@ -247,7 +251,7 @@ public final class RepositorySpec
         private OptionalInt cloneDepth = OptionalInt.empty();
         private Optional<String> filter = Optional.empty();
         private boolean writable;
-        private List<String> protectedBranches = List.of();
+        private List<String> protectedBranches = DEFAULT_PROTECTED_BRANCHES;
         private RepositoryCredentials credentials = RepositoryCredentials.EMPTY;
 
         private Builder(String schemaName, URI url)

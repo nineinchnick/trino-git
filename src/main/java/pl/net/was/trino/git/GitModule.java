@@ -44,6 +44,8 @@ public class GitModule
         binder.bind(PinnedSnapshots.class).in(Scopes.SINGLETON);
         binder.bind(GitTableStatistics.class).in(Scopes.SINGLETON);
         binder.bind(GitFunctionProvider.class).in(Scopes.SINGLETON);
+        binder.bind(GitSessionProperties.class).in(Scopes.SINGLETON);
+        binder.bind(GitWriteGuard.class).in(Scopes.SINGLETON);
         newSetBinder(binder, Procedure.class).addBinding().toProvider(RefreshProcedure.class).in(Scopes.SINGLETON);
         newSetBinder(binder, SystemTable.class).addBinding().to(RepositoriesSystemTable.class).in(Scopes.SINGLETON);
         configBinder(binder).bindConfig(GitConfig.class);
