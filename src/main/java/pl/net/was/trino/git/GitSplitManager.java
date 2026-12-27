@@ -42,6 +42,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
 
+import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.CompletableFuture.completedFuture;
 import static pl.net.was.trino.git.CommitWalks.filterReachableCommits;
@@ -79,12 +80,66 @@ public class GitSplitManager
             Constraint constraint)
     {
         GitTableHandle table = (GitTableHandle) connectorTableHandle;
-        Snapshot snapshot = pinnedSnapshots.get((GitTransactionHandle) transaction, table.schemaName());
         GitClient.Table gitTable = GitClient.Table.fromName(table.tableName());
+        RepositorySpec spec = repositoryManager.getRepositorySpec(table.schemaName());
+        validatePartialCloneSupport(spec, new GitRepositoryManager.RepositoryCapabilities(spec.filter(), spec.cloneDepth().isPresent()), gitTable, List.of());
+        Snapshot snapshot = pinnedSnapshots.get((GitTransactionHandle) transaction, table.schemaName());
+        if (spec.mode() == RepositoryMode.LOCAL_DIRECT) {
+            Repository repository = repositoryManager.getRepository(table.schemaName(), snapshot).getRepository();
+            validatePartialCloneSupport(spec, GitRepositoryManager.inspectRepository(repository, spec), gitTable, List.of());
+        }
         if (!usesDynamicFilter(gitTable, dynamicFilterColumns)) {
             return getSplitSource(table, snapshot, DynamicFilterSnapshot.EMPTY);
         }
         return new GitDynamicFilteringSplitSource(dynamicFilterSnapshot -> getSplitSource(table, snapshot, dynamicFilterSnapshot));
+    }
+
+    static void validatePartialCloneSupport(
+            RepositorySpec spec,
+            GitRepositoryManager.RepositoryCapabilities capabilities,
+            GitClient.Table gitTable,
+            List<GitColumnHandle> projectedColumns)
+    {
+        if (capabilities.shallow()
+                && (gitTable == GitClient.Table.DIFF_STATS || gitTable == GitClient.Table.COMMIT_STATS)) {
+            throw new TrinoException(
+                    NOT_SUPPORTED,
+                    "Table '%s' is not supported on shallow clone '%s' because shallow boundary commits lack parent history"
+                            .formatted(gitTable.getName(), spec.schemaName()));
+        }
+        if (capabilities.effectiveFilter().isEmpty()) {
+            return;
+        }
+        String filter = capabilities.effectiveFilter().orElseThrow();
+        if (gitTable == GitClient.Table.OBJECTS
+                || gitTable == GitClient.Table.DIFF_STATS
+                || gitTable == GitClient.Table.COMMIT_STATS) {
+            throw new TrinoException(
+                    NOT_SUPPORTED,
+                    "Table '%s' is not supported on filtered partial clone '%s' (filter='%s') because omitted objects are not fetched on demand"
+                            .formatted(gitTable.getName(), spec.schemaName(), filter));
+        }
+        boolean blobOnlyFilter = filter.startsWith("blob:");
+        if (gitTable == GitClient.Table.TREES) {
+            if (!blobOnlyFilter) {
+                throw new TrinoException(
+                        NOT_SUPPORTED,
+                        "Table 'trees' is not supported on non-blob partial clone '%s' (filter='%s') because omitted trees are not fetched on demand"
+                                .formatted(spec.schemaName(), filter));
+            }
+            if (projectedColumns.stream().anyMatch(column -> "attributes".equals(column.columnName()))) {
+                throw new TrinoException(
+                        NOT_SUPPORTED,
+                        "Column 'trees.attributes' is not supported on filtered partial clone '%s' (filter='%s') because .gitattributes blobs may be omitted"
+                                .formatted(spec.schemaName(), filter));
+            }
+        }
+        if (gitTable == GitClient.Table.IDENTS && !blobOnlyFilter) {
+            throw new TrinoException(
+                    NOT_SUPPORTED,
+                    "Table 'idents' is not supported on non-blob partial clone '%s' (filter='%s') because .mailmap trees may be omitted"
+                            .formatted(spec.schemaName(), filter));
+        }
     }
 
     private static boolean usesDynamicFilter(GitClient.Table gitTable, Set<ColumnHandle> dynamicFilterColumns)

@@ -25,24 +25,32 @@ import io.airlift.units.MaxDataSize;
 import io.airlift.units.MinDataSize;
 import io.airlift.units.MinDuration;
 import jakarta.validation.constraints.AssertTrue;
+import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
+import org.eclipse.jgit.errors.PackProtocolException;
+import org.eclipse.jgit.transport.FilterSpec;
+import org.eclipse.jgit.transport.RefSpec;
 
 import java.io.File;
 import java.net.URI;
 import java.nio.file.Path;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.Set;
 import java.util.regex.Pattern;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static java.util.Locale.ENGLISH;
 import static java.util.concurrent.TimeUnit.MINUTES;
+import static pl.net.was.trino.git.RepositorySpec.DEFAULT_FETCH_REFSPECS;
 
 public class GitConfig
 {
@@ -67,9 +75,28 @@ public class GitConfig
 
     private URI url;
     private Map<String, URI> repositories = ImmutableMap.of();
+    private File repositoriesFile;
     private Set<String> allowedSchemes = DEFAULT_ALLOWED_SCHEMES;
     private String username;
     private String password;
+    private File sshPrivateKeyPath;
+    private String sshPrivateKey;
+    private String sshPassphrase;
+    private File sshKnownHostsPath;
+    private boolean sshStrictHostKeyChecking = true;
+    private boolean httpSslVerify = true;
+    private File httpSslTruststorePath;
+    private String httpSslTruststorePassword;
+    private String httpProxyHost;
+    private Integer httpProxyPort;
+    private String httpProxyUsername;
+    private String httpProxyPassword;
+    private RepositoryMode cloneMode = RepositoryMode.REMOTE_CLONE;
+    private Integer cloneDepth;
+    private String filter;
+    private List<String> fetchRefspecs = DEFAULT_FETCH_REFSPECS;
+    private boolean writable;
+    private List<String> protectedBranches = List.of();
     private File cacheDirectory = Path.of(System.getProperty("java.io.tmpdir"), "trino-git").toFile();
     private Duration fetchInterval = new Duration(1, MINUTES);
     private Duration timeout = new Duration(5, MINUTES);
@@ -78,6 +105,9 @@ public class GitConfig
     private DataSize packCacheSize = DataSize.of(64, MEGABYTE);
     private DataSize deltaBaseCacheSize = DataSize.of(10, MEGABYTE);
     private DataSize packWindowSize = DataSize.of(64, KILOBYTE);
+
+    // cached immutable snapshot so validation and every Guice consumer observe the same parsed file contents
+    private volatile SnapshotResult cachedSpecs;
 
     public URI getUrl()
     {
@@ -90,6 +120,7 @@ public class GitConfig
     public GitConfig setUrl(URI url)
     {
         this.url = url;
+        invalidateCache();
         return this;
     }
 
@@ -108,11 +139,25 @@ public class GitConfig
             int separator = entry.indexOf('=');
             checkArgument(separator > 0, "Invalid repository, expected schema=url: %s", redactEntry(entry));
             String schemaName = entry.substring(0, separator).strip();
-            checkArgument(SCHEMA_NAME.matcher(schemaName).matches(), "Invalid schema name, it can contain only lowercase letters, digits and underscores: %s", schemaName);
-            checkArgument(!RESERVED_SCHEMA_NAMES.contains(schemaName), "Reserved schema name cannot be used: %s", schemaName);
+            validateSchemaName(schemaName);
             builder.put(schemaName, URI.create(entry.substring(separator + 1).strip()));
         }
         this.repositories = builder.buildOrThrow();
+        invalidateCache();
+        return this;
+    }
+
+    public File getRepositoriesFile()
+    {
+        return repositoriesFile;
+    }
+
+    @Config("git.repositories-file")
+    @ConfigDescription("Path to a JSON file defining per-repository settings and named credential profiles")
+    public GitConfig setRepositoriesFile(File repositoriesFile)
+    {
+        this.repositoriesFile = repositoriesFile;
+        invalidateCache();
         return this;
     }
 
@@ -132,6 +177,7 @@ public class GitConfig
                   .map(scheme -> scheme.strip().toLowerCase(ENGLISH))
                   .filter(scheme -> !scheme.isEmpty())
                   .collect(toImmutableSet());
+        invalidateCache();
         return this;
     }
 
@@ -140,19 +186,39 @@ public class GitConfig
      */
     public Map<String, URI> getAllRepositories()
     {
-        if (url == null) {
-            return repositories;
+        ImmutableMap.Builder<String, URI> builder = ImmutableMap.builder();
+        for (Map.Entry<String, RepositorySpec> entry : getRepositorySpecs().entrySet()) {
+            builder.put(entry.getKey(), entry.getValue().url());
         }
-        return ImmutableMap.<String, URI>builder()
-                .put(DEFAULT_SCHEMA, url)
-                .putAll(repositories)
-                .buildKeepingLast();
+        return builder.buildKeepingLast();
     }
 
-    @AssertTrue(message = "git.url or git.repositories must be set")
+    public Map<String, RepositorySpec> getRepositorySpecs()
+    {
+        SnapshotResult result = loadSnapshot();
+        if (result.error() != null) {
+            throw result.error();
+        }
+        return result.specs();
+    }
+
+    @AssertTrue(message = "git.repositories-file must be readable and valid")
+    public boolean isRepositoriesFileValid()
+    {
+        if (repositoriesFile == null) {
+            return true;
+        }
+        if (!isCatalogCredentialsStructurallyValid()) {
+            return true;
+        }
+        return loadSnapshot().error() == null;
+    }
+
+    @AssertTrue(message = "git.url, git.repositories, or git.repositories-file must configure at least one repository")
     public boolean isAnyRepositoryConfigured()
     {
-        return url != null || !repositories.isEmpty();
+        Optional<Map<String, RepositorySpec>> specs = tryLoadSpecs();
+        return specs.isEmpty() || !specs.orElseThrow().isEmpty();
     }
 
     @AssertTrue(message = "git.repositories can't contain the default schema when git.url is set")
@@ -164,7 +230,13 @@ public class GitConfig
     @AssertTrue(message = "git.url and git.repositories must not contain credentials, use git.username and git.password instead")
     public boolean isUrlWithoutCredentials()
     {
-        return getAllRepositories().values().stream().allMatch(GitConfig::isWithoutCredentials);
+        Optional<Map<String, RepositorySpec>> specs = tryLoadSpecs();
+        if (specs.isEmpty()) {
+            return true;
+        }
+        return specs.orElseThrow().values().stream()
+                .map(RepositorySpec::url)
+                .allMatch(GitConfig::isValidAndWithoutCredentials);
     }
 
     @AssertTrue(message = "git.url and git.repositories must use a scheme listed in git.allowed-schemes")
@@ -173,8 +245,13 @@ public class GitConfig
         if (allowedSchemes == null) {
             return true;
         }
-        return getAllRepositories().values().stream().allMatch(uri ->
-                !uri.isOpaque()
+        Optional<Map<String, RepositorySpec>> specs = tryLoadSpecs();
+        if (specs.isEmpty()) {
+            return true;
+        }
+        return specs.orElseThrow().values().stream()
+                .map(RepositorySpec::url)
+                .allMatch(uri -> !uri.isOpaque()
                         && uri.getScheme() != null
                         && allowedSchemes.contains(uri.getScheme().toLowerCase(ENGLISH)));
     }
@@ -188,11 +265,119 @@ public class GitConfig
     @AssertTrue(message = "git.password must not be used with plaintext http URLs")
     public boolean isPasswordNotUsedWithPlaintextHttp()
     {
-        if (password == null) {
+        Optional<Map<String, RepositorySpec>> specs = tryLoadSpecs();
+        if (specs.isEmpty()) {
             return true;
         }
-        return getAllRepositories().values().stream().noneMatch(uri ->
-                "http".equalsIgnoreCase(uri.getScheme()) && !isLoopback(uri.getHost()));
+        return specs.orElseThrow().values().stream().noneMatch(spec ->
+                spec.credentials().password().isPresent()
+                        && "http".equalsIgnoreCase(spec.url().getScheme())
+                        && !isLoopback(spec.url().getHost()));
+    }
+
+    @AssertTrue(message = "git.ssh.private-key-path and git.ssh.private-key cannot both be set")
+    public boolean isSshPrivateKeySingleSource()
+    {
+        return sshPrivateKeyPath == null || sshPrivateKey == null || sshPrivateKey.isEmpty();
+    }
+
+    @AssertTrue(message = "git.http.proxy-host and git.http.proxy-port must both be set or both omitted")
+    public boolean isHttpProxyHostAndPortConsistent()
+    {
+        boolean hasHost = httpProxyHost != null && !httpProxyHost.isEmpty();
+        boolean hasPort = httpProxyPort != null;
+        return hasHost == hasPort;
+    }
+
+    @AssertTrue(message = "git.http.proxy-username must be set when git.http.proxy-password is set, and requires git.http.proxy-host")
+    public boolean isHttpProxyCredentialsValid()
+    {
+        boolean hasHost = httpProxyHost != null && !httpProxyHost.isEmpty();
+        boolean hasUser = httpProxyUsername != null && !httpProxyUsername.isEmpty();
+        boolean hasPassword = httpProxyPassword != null && !httpProxyPassword.isEmpty();
+        if (hasPassword && !hasUser) {
+            return false;
+        }
+        return !hasUser || hasHost;
+    }
+
+    @AssertTrue(message = "git.http.ssl-truststore-path must be set when git.http.ssl-truststore-password is set")
+    public boolean isHttpTruststorePasswordValid()
+    {
+        return httpSslTruststorePassword == null || httpSslTruststorePassword.isEmpty() || httpSslTruststorePath != null;
+    }
+
+    @AssertTrue(message = "local_direct repositories require a file:// URL and cannot specify clone-depth or filter")
+    public boolean isLocalDirectConfigValid()
+    {
+        Optional<Map<String, RepositorySpec>> specs = tryLoadSpecs();
+        if (specs.isEmpty()) {
+            return true;
+        }
+        return specs.orElseThrow().values().stream()
+                .filter(spec -> spec.mode() == RepositoryMode.LOCAL_DIRECT)
+                .allMatch(spec -> "file".equalsIgnoreCase(spec.url().getScheme())
+                        && spec.cloneDepth().isEmpty()
+                        && spec.filter().isEmpty());
+    }
+
+    @AssertTrue(message = "remote_clone repositories cannot specify clone-depth or filter; use partial_clone mode instead")
+    public boolean isRemoteCloneConfigValid()
+    {
+        Optional<Map<String, RepositorySpec>> specs = tryLoadSpecs();
+        if (specs.isEmpty()) {
+            return true;
+        }
+        return specs.orElseThrow().values().stream()
+                .filter(spec -> spec.mode() == RepositoryMode.REMOTE_CLONE)
+                .allMatch(spec -> spec.cloneDepth().isEmpty() && spec.filter().isEmpty());
+    }
+
+    @AssertTrue(message = "partial_clone repositories must set clone-depth or filter")
+    public boolean isPartialCloneConfigured()
+    {
+        Optional<Map<String, RepositorySpec>> specs = tryLoadSpecs();
+        if (specs.isEmpty()) {
+            return true;
+        }
+        return specs.orElseThrow().values().stream()
+                .filter(spec -> spec.mode() == RepositoryMode.PARTIAL_CLONE)
+                .allMatch(spec -> spec.cloneDepth().isPresent() || spec.filter().isPresent());
+    }
+
+    @AssertTrue(message = "git.filter must be a valid Git partial clone filter spec (for example blob:none or blob:limit=1m)")
+    public boolean isFilterSpecValid()
+    {
+        Optional<Map<String, RepositorySpec>> specs = tryLoadSpecs();
+        if (specs.isEmpty()) {
+            return true;
+        }
+        for (RepositorySpec spec : specs.orElseThrow().values()) {
+            if (spec.filter().isPresent() && !isValidFilterSpec(spec.filter().orElseThrow())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    @AssertTrue(message = "git.fetch-refspecs must contain valid refspecs with a local destination")
+    public boolean isFetchRefspecsValid()
+    {
+        if (fetchRefspecs == null || fetchRefspecs.isEmpty()) {
+            return false;
+        }
+        Optional<Map<String, RepositorySpec>> specs = tryLoadSpecs();
+        if (specs.isEmpty()) {
+            return true;
+        }
+        for (RepositorySpec spec : specs.orElseThrow().values()) {
+            for (String refspec : spec.fetchRefspecs()) {
+                if (!isValidRefSpec(refspec)) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     @AssertTrue(message = "git.pack-window-size must be a power of 2")
@@ -224,6 +409,7 @@ public class GitConfig
     public GitConfig setUsername(String username)
     {
         this.username = username;
+        invalidateCache();
         return this;
     }
 
@@ -238,6 +424,276 @@ public class GitConfig
     public GitConfig setPassword(String password)
     {
         this.password = password;
+        invalidateCache();
+        return this;
+    }
+
+    public Optional<File> getSshPrivateKeyPath()
+    {
+        return Optional.ofNullable(sshPrivateKeyPath);
+    }
+
+    @Config("git.ssh.private-key-path")
+    @ConfigDescription("Path to an SSH private key file used for ssh:// repositories")
+    public GitConfig setSshPrivateKeyPath(File sshPrivateKeyPath)
+    {
+        this.sshPrivateKeyPath = sshPrivateKeyPath;
+        invalidateCache();
+        return this;
+    }
+
+    public Optional<String> getSshPrivateKey()
+    {
+        return Optional.ofNullable(sshPrivateKey);
+    }
+
+    @Config("git.ssh.private-key")
+    @ConfigSecuritySensitive
+    @ConfigDescription("Inline PEM/OpenSSH private key content used for ssh:// repositories")
+    public GitConfig setSshPrivateKey(String sshPrivateKey)
+    {
+        this.sshPrivateKey = sshPrivateKey;
+        invalidateCache();
+        return this;
+    }
+
+    public Optional<String> getSshPassphrase()
+    {
+        return Optional.ofNullable(sshPassphrase);
+    }
+
+    @Config("git.ssh.passphrase")
+    @ConfigSecuritySensitive
+    @ConfigDescription("Passphrase for an encrypted SSH private key")
+    public GitConfig setSshPassphrase(String sshPassphrase)
+    {
+        this.sshPassphrase = sshPassphrase;
+        invalidateCache();
+        return this;
+    }
+
+    public Optional<File> getSshKnownHostsPath()
+    {
+        return Optional.ofNullable(sshKnownHostsPath);
+    }
+
+    @Config("git.ssh.known-hosts-path")
+    @ConfigDescription("Path to an OpenSSH known_hosts file for verifying SSH server host keys")
+    public GitConfig setSshKnownHostsPath(File sshKnownHostsPath)
+    {
+        this.sshKnownHostsPath = sshKnownHostsPath;
+        invalidateCache();
+        return this;
+    }
+
+    public boolean isSshStrictHostKeyChecking()
+    {
+        return sshStrictHostKeyChecking;
+    }
+
+    @Config("git.ssh.strict-host-key-checking")
+    @ConfigDescription("Reject SSH connections whose server host key is not in git.ssh.known-hosts-path")
+    public GitConfig setSshStrictHostKeyChecking(boolean sshStrictHostKeyChecking)
+    {
+        this.sshStrictHostKeyChecking = sshStrictHostKeyChecking;
+        invalidateCache();
+        return this;
+    }
+
+    public boolean isHttpSslVerify()
+    {
+        return httpSslVerify;
+    }
+
+    @Config("git.http.ssl-verify")
+    @ConfigDescription("Verify TLS certificates when connecting to https:// repositories")
+    public GitConfig setHttpSslVerify(boolean httpSslVerify)
+    {
+        this.httpSslVerify = httpSslVerify;
+        invalidateCache();
+        return this;
+    }
+
+    public Optional<File> getHttpSslTruststorePath()
+    {
+        return Optional.ofNullable(httpSslTruststorePath);
+    }
+
+    @Config("git.http.ssl-truststore-path")
+    @ConfigDescription("Path to a JKS or PKCS12 truststore file containing custom TLS CA certificates")
+    public GitConfig setHttpSslTruststorePath(File httpSslTruststorePath)
+    {
+        this.httpSslTruststorePath = httpSslTruststorePath;
+        invalidateCache();
+        return this;
+    }
+
+    public Optional<String> getHttpSslTruststorePassword()
+    {
+        return Optional.ofNullable(httpSslTruststorePassword);
+    }
+
+    @Config("git.http.ssl-truststore-password")
+    @ConfigSecuritySensitive
+    @ConfigDescription("Password for git.http.ssl-truststore-path")
+    public GitConfig setHttpSslTruststorePassword(String httpSslTruststorePassword)
+    {
+        this.httpSslTruststorePassword = httpSslTruststorePassword;
+        invalidateCache();
+        return this;
+    }
+
+    public Optional<String> getHttpProxyHost()
+    {
+        return Optional.ofNullable(httpProxyHost);
+    }
+
+    @Config("git.http.proxy-host")
+    @ConfigDescription("Hostname of an HTTP proxy for http:// and https:// repositories")
+    public GitConfig setHttpProxyHost(String httpProxyHost)
+    {
+        this.httpProxyHost = httpProxyHost;
+        invalidateCache();
+        return this;
+    }
+
+    public Optional<@Min(1) @Max(65535) Integer> getHttpProxyPort()
+    {
+        return Optional.ofNullable(httpProxyPort);
+    }
+
+    @Config("git.http.proxy-port")
+    @ConfigDescription("Port of the HTTP proxy specified by git.http.proxy-host")
+    public GitConfig setHttpProxyPort(Integer httpProxyPort)
+    {
+        this.httpProxyPort = httpProxyPort;
+        invalidateCache();
+        return this;
+    }
+
+    public Optional<String> getHttpProxyUsername()
+    {
+        return Optional.ofNullable(httpProxyUsername);
+    }
+
+    @Config("git.http.proxy-username")
+    @ConfigDescription("Username for authenticating with the HTTP proxy")
+    public GitConfig setHttpProxyUsername(String httpProxyUsername)
+    {
+        this.httpProxyUsername = httpProxyUsername;
+        invalidateCache();
+        return this;
+    }
+
+    public Optional<String> getHttpProxyPassword()
+    {
+        return Optional.ofNullable(httpProxyPassword);
+    }
+
+    @Config("git.http.proxy-password")
+    @ConfigSecuritySensitive
+    @ConfigDescription("Password for authenticating with the HTTP proxy")
+    public GitConfig setHttpProxyPassword(String httpProxyPassword)
+    {
+        this.httpProxyPassword = httpProxyPassword;
+        invalidateCache();
+        return this;
+    }
+
+    @NotNull
+    public RepositoryMode getCloneMode()
+    {
+        return cloneMode;
+    }
+
+    @Config("git.clone-mode")
+    @ConfigDescription("Repository storage mode: remote_clone, local_direct, or partial_clone")
+    public GitConfig setCloneMode(RepositoryMode cloneMode)
+    {
+        this.cloneMode = cloneMode;
+        invalidateCache();
+        return this;
+    }
+
+    public Optional<@Min(1) Integer> getCloneDepth()
+    {
+        return Optional.ofNullable(cloneDepth);
+    }
+
+    @Config("git.clone-depth")
+    @ConfigDescription("Maximum commit depth for shallow fetches")
+    public GitConfig setCloneDepth(Integer cloneDepth)
+    {
+        this.cloneDepth = cloneDepth;
+        invalidateCache();
+        return this;
+    }
+
+    public Optional<String> getFilter()
+    {
+        return Optional.ofNullable(filter);
+    }
+
+    @Config("git.filter")
+    @ConfigDescription("Git partial clone filter specification, such as blob:none or blob:limit=1m")
+    public GitConfig setFilter(String filter)
+    {
+        this.filter = filter == null || filter.isBlank() ? null : filter.strip();
+        invalidateCache();
+        return this;
+    }
+
+    @NotNull
+    public List<String> getFetchRefspecs()
+    {
+        return fetchRefspecs;
+    }
+
+    @Config("git.fetch-refspecs")
+    @ConfigDescription("Comma separated Git refspecs fetched into cached bare clones")
+    public GitConfig setFetchRefspecs(List<String> fetchRefspecs)
+    {
+        this.fetchRefspecs = fetchRefspecs == null
+                ? null
+                : fetchRefspecs.stream()
+                  .map(String::strip)
+                  .filter(spec -> !spec.isEmpty())
+                  .collect(toImmutableList());
+        invalidateCache();
+        return this;
+    }
+
+    public boolean isWritable()
+    {
+        return writable;
+    }
+
+    @Config("git.writable")
+    @ConfigDescription("Enable write operations for configured repositories")
+    public GitConfig setWritable(boolean writable)
+    {
+        this.writable = writable;
+        invalidateCache();
+        return this;
+    }
+
+    @NotNull
+    public List<String> getProtectedBranches()
+    {
+        return protectedBranches;
+    }
+
+    @Config("git.protected-branches")
+    @ConfigDescription("Comma separated branch ref patterns protected from destructive write operations")
+    public GitConfig setProtectedBranches(List<String> protectedBranches)
+    {
+        this.protectedBranches = protectedBranches == null
+                ? null
+                : protectedBranches.stream()
+                  .map(String::strip)
+                  .filter(branch -> !branch.isEmpty())
+                  .collect(toImmutableList());
+        invalidateCache();
         return this;
     }
 
@@ -266,6 +722,7 @@ public class GitConfig
     public GitConfig setFetchInterval(Duration fetchInterval)
     {
         this.fetchInterval = fetchInterval;
+        invalidateCache();
         return this;
     }
 
@@ -358,8 +815,27 @@ public class GitConfig
         return this;
     }
 
+    static void validateSchemaName(String schemaName)
+    {
+        checkArgument(SCHEMA_NAME.matcher(schemaName).matches(),
+                "Invalid schema name, it can contain only lowercase letters, digits and underscores: %s",
+                schemaName);
+        checkArgument(!RESERVED_SCHEMA_NAMES.contains(schemaName),
+                "Reserved schema name cannot be used: %s",
+                schemaName);
+    }
+
     static String sanitizeUrl(URI url)
     {
+        if ("file".equalsIgnoreCase(url.getScheme())) {
+            if (url.getRawUserInfo() == null && url.getRawQuery() == null && url.getRawFragment() == null) {
+                return url.toString();
+            }
+            return redactEntry(url.toString());
+        }
+        if (url.getHost() == null) {
+            return redactEntry(url.toString());
+        }
         if (url.getRawUserInfo() == null && url.getRawQuery() == null && url.getRawFragment() == null) {
             return url.toString();
         }
@@ -371,10 +847,125 @@ public class GitConfig
         }
     }
 
-    private static String redactEntry(String entry)
+    private void invalidateCache()
     {
-        int queryIndex = entry.indexOf('?');
-        String withoutQuery = queryIndex >= 0 ? entry.substring(0, queryIndex) : entry;
+        this.cachedSpecs = null;
+    }
+
+    private SnapshotResult loadSnapshot()
+    {
+        SnapshotResult existing = cachedSpecs;
+        if (existing != null) {
+            return existing;
+        }
+        synchronized (this) {
+            if (cachedSpecs != null) {
+                return cachedSpecs;
+            }
+            try {
+                RepositoryCredentials defaultCredentials = buildCatalogCredentials();
+                Map<String, RepositorySpec> result = new LinkedHashMap<>();
+                if (url != null) {
+                    result.put(DEFAULT_SCHEMA, buildInlineSpec(DEFAULT_SCHEMA, url, defaultCredentials));
+                }
+                for (Map.Entry<String, URI> entry : repositories.entrySet()) {
+                    result.put(entry.getKey(), buildInlineSpec(entry.getKey(), entry.getValue(), defaultCredentials));
+                }
+                if (repositoriesFile != null) {
+                    Map<String, RepositorySpec> fileSpecs = RepositoriesConfigFile.load(repositoriesFile.toPath(), this, defaultCredentials);
+                    for (Map.Entry<String, RepositorySpec> entry : fileSpecs.entrySet()) {
+                        checkArgument(!result.containsKey(entry.getKey()),
+                                "Duplicate schema '%s' defined in git.repositories-file and git.url/git.repositories",
+                                entry.getKey());
+                        result.put(entry.getKey(), entry.getValue());
+                    }
+                }
+                cachedSpecs = new SnapshotResult(ImmutableMap.copyOf(result), null);
+            }
+            catch (RuntimeException e) {
+                cachedSpecs = new SnapshotResult(null, e);
+            }
+            return cachedSpecs;
+        }
+    }
+
+    private Optional<Map<String, RepositorySpec>> tryLoadSpecs()
+    {
+        SnapshotResult result = loadSnapshot();
+        return Optional.ofNullable(result.specs());
+    }
+
+    private boolean isCatalogCredentialsStructurallyValid()
+    {
+        return isUsernameSetWithPassword()
+                && isSshPrivateKeySingleSource()
+                && isHttpProxyHostAndPortConsistent()
+                && isHttpProxyCredentialsValid()
+                && isHttpTruststorePasswordValid();
+    }
+
+    private RepositorySpec buildInlineSpec(String schemaName, URI repositoryUrl, RepositoryCredentials defaultCredentials)
+    {
+        return RepositorySpec.builder(schemaName, repositoryUrl)
+                .setMode(cloneMode == null ? RepositoryMode.REMOTE_CLONE : cloneMode)
+                .setFetchInterval(fetchInterval == null ? new Duration(1, MINUTES) : fetchInterval)
+                .setFetchRefspecs(fetchRefspecs == null || fetchRefspecs.isEmpty() ? DEFAULT_FETCH_REFSPECS : fetchRefspecs)
+                .setCloneDepth(cloneDepth == null ? OptionalInt.empty() : OptionalInt.of(cloneDepth))
+                .setFilter(Optional.ofNullable(filter))
+                .setWritable(writable)
+                .setProtectedBranches(protectedBranches == null ? List.of() : protectedBranches)
+                .setCredentials(defaultCredentials)
+                .build();
+    }
+
+    private RepositoryCredentials buildCatalogCredentials()
+    {
+        return RepositoryCredentials.builder()
+                .setUsername(Optional.ofNullable(username).filter(value -> !value.isEmpty()))
+                .setPassword(Optional.ofNullable(password).filter(value -> !value.isEmpty()))
+                .setSshPrivateKeyPath(Optional.ofNullable(sshPrivateKeyPath).map(File::toPath))
+                .setSshPrivateKey(Optional.ofNullable(sshPrivateKey).filter(value -> !value.isEmpty()))
+                .setSshPassphrase(Optional.ofNullable(sshPassphrase).filter(value -> !value.isEmpty()))
+                .setSshKnownHostsPath(Optional.ofNullable(sshKnownHostsPath).map(File::toPath))
+                .setSshStrictHostKeyChecking(sshStrictHostKeyChecking)
+                .setHttpSslVerify(httpSslVerify)
+                .setHttpSslTruststorePath(Optional.ofNullable(httpSslTruststorePath).map(File::toPath))
+                .setHttpSslTruststorePassword(Optional.ofNullable(httpSslTruststorePassword).filter(value -> !value.isEmpty()))
+                .setHttpProxyHost(Optional.ofNullable(httpProxyHost).filter(value -> !value.isEmpty()))
+                .setHttpProxyPort(httpProxyPort == null ? OptionalInt.empty() : OptionalInt.of(httpProxyPort))
+                .setHttpProxyUsername(Optional.ofNullable(httpProxyUsername).filter(value -> !value.isEmpty()))
+                .setHttpProxyPassword(Optional.ofNullable(httpProxyPassword).filter(value -> !value.isEmpty()))
+                .build();
+    }
+
+    private static boolean isValidFilterSpec(String filterSpec)
+    {
+        try {
+            FilterSpec.fromFilterLine(RepositorySpec.normalizeFilterSpec(filterSpec));
+            return true;
+        }
+        catch (PackProtocolException | IllegalArgumentException _) {
+            return false;
+        }
+    }
+
+    private static boolean isValidRefSpec(String refSpecString)
+    {
+        try {
+            RefSpec refSpec = new RefSpec(refSpecString);
+            return refSpec.getSource() != null && refSpec.getDestination() != null;
+        }
+        catch (IllegalArgumentException _) {
+            return false;
+        }
+    }
+
+    static String redactEntry(String entry)
+    {
+        int fragmentIndex = entry.indexOf('#');
+        String withoutFragment = fragmentIndex >= 0 ? entry.substring(0, fragmentIndex) : entry;
+        int queryIndex = withoutFragment.indexOf('?');
+        String withoutQuery = queryIndex >= 0 ? withoutFragment.substring(0, queryIndex) : withoutFragment;
         int schemeEnd = withoutQuery.indexOf("://");
         if (schemeEnd < 0) {
             return withoutQuery;
@@ -393,19 +984,31 @@ public class GitConfig
         return host != null && LOOPBACK_HOSTS.contains(host.toLowerCase(ENGLISH));
     }
 
-    private static boolean isWithoutCredentials(URI url)
+    private static boolean isValidAndWithoutCredentials(URI url)
     {
-        if (url.isOpaque()) {
+        if (url.isOpaque() || url.getScheme() == null) {
             return false;
         }
         if (hasSensitiveQueryParameter(url.getRawQuery())) {
             return false;
         }
-        if (url.getUserInfo() == null) {
-            return true;
+        if ("file".equalsIgnoreCase(url.getScheme())) {
+            String authority = url.getRawAuthority();
+            return url.getRawUserInfo() == null
+                    && url.getRawQuery() == null
+                    && url.getRawFragment() == null
+                    && (authority == null || authority.isEmpty());
+        }
+        // network URIs must have a valid server-based authority (non-null host) so registry-based URIs cannot hide userinfo
+        if (url.getHost() == null || url.getHost().isEmpty()) {
+            return false;
+        }
+        String rawAuthority = url.getRawAuthority();
+        if (url.getRawUserInfo() == null) {
+            return rawAuthority == null || !rawAuthority.contains("@");
         }
         // usernames in SSH URLs, like ssh://git@example.com/repo.git, are not secret
-        return "ssh".equalsIgnoreCase(url.getScheme()) && !url.getUserInfo().contains(":");
+        return "ssh".equalsIgnoreCase(url.getScheme()) && !url.getRawUserInfo().contains(":");
     }
 
     private static boolean hasSensitiveQueryParameter(String rawQuery)
@@ -422,4 +1025,6 @@ public class GitConfig
         }
         return false;
     }
+
+    private record SnapshotResult(Map<String, RepositorySpec> specs, RuntimeException error) {}
 }

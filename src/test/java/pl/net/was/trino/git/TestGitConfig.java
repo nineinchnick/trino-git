@@ -18,11 +18,14 @@ import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import jakarta.validation.constraints.AssertTrue;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.net.URI;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 import static io.airlift.configuration.testing.ConfigAssertions.assertDeprecatedEquivalence;
@@ -47,9 +50,28 @@ public class TestGitConfig
         assertRecordedDefaults(recordDefaults(GitConfig.class)
                 .setUrl(null)
                 .setRepositories(List.of())
+                .setRepositoriesFile(null)
                 .setAllowedSchemes(Set.of("https", "ssh"))
                 .setUsername(null)
                 .setPassword(null)
+                .setSshPrivateKeyPath(null)
+                .setSshPrivateKey(null)
+                .setSshPassphrase(null)
+                .setSshKnownHostsPath(null)
+                .setSshStrictHostKeyChecking(true)
+                .setHttpSslVerify(true)
+                .setHttpSslTruststorePath(null)
+                .setHttpSslTruststorePassword(null)
+                .setHttpProxyHost(null)
+                .setHttpProxyPort(null)
+                .setHttpProxyUsername(null)
+                .setHttpProxyPassword(null)
+                .setCloneMode(RepositoryMode.REMOTE_CLONE)
+                .setCloneDepth(null)
+                .setFilter(null)
+                .setFetchRefspecs(RepositorySpec.DEFAULT_FETCH_REFSPECS)
+                .setWritable(false)
+                .setProtectedBranches(List.of())
                 .setCacheDirectory(Path.of(System.getProperty("java.io.tmpdir"), "trino-git").toFile())
                 .setFetchInterval(new Duration(1, MINUTES))
                 .setTimeout(new Duration(5, MINUTES))
@@ -61,14 +83,35 @@ public class TestGitConfig
     }
 
     @Test
-    public void testExplicitPropertyMappings()
+    public void testExplicitPropertyMappings(@TempDir Path tempDir)
+            throws Exception
     {
-        Map<String, String> properties = ImmutableMap.<String, String>builder()
+        Path reposFile = tempDir.resolve("git-repos.json");
+        Files.writeString(reposFile, "{\"repositories\": {}}");
+
+        ImmutableMap.Builder<String, String> common = ImmutableMap.<String, String>builder()
                 .put("git.url", "https://example.com/repo.git")
                 .put("git.repositories", "trino=https://github.com/trinodb/trino.git, airlift=https://github.com/airlift/airlift.git?a=b")
+                .put("git.repositories-file", reposFile.toString())
                 .put("git.allowed-schemes", "https,file")
                 .put("git.username", "user")
                 .put("git.password", "secret")
+                .put("git.ssh.passphrase", "key-passphrase")
+                .put("git.ssh.known-hosts-path", "/etc/trino/known_hosts")
+                .put("git.ssh.strict-host-key-checking", "false")
+                .put("git.http.ssl-verify", "false")
+                .put("git.http.ssl-truststore-path", "/etc/trino/truststore.p12")
+                .put("git.http.ssl-truststore-password", "changeit")
+                .put("git.http.proxy-host", "proxy.internal")
+                .put("git.http.proxy-port", "8443")
+                .put("git.http.proxy-username", "proxy-user")
+                .put("git.http.proxy-password", "proxy-secret")
+                .put("git.clone-mode", "partial_clone")
+                .put("git.clone-depth", "25")
+                .put("git.filter", "blob:none")
+                .put("git.fetch-refspecs", "+refs/heads/*:refs/heads/*, +refs/notes/*:refs/notes/*")
+                .put("git.writable", "true")
+                .put("git.protected-branches", "refs/heads/main, refs/heads/release/*")
                 .put("git.cache-directory", "/var/cache/trino-git")
                 .put("git.fetch-interval", "10m")
                 .put("git.timeout", "30s")
@@ -76,25 +119,25 @@ public class TestGitConfig
                 .put("git.split-affinity", "false")
                 .put("git.pack-cache-size", "256MB")
                 .put("git.delta-base-cache-size", "128MB")
-                .put("git.pack-window-size", "16kB")
+                .put("git.pack-window-size", "16kB");
+
+        Map<String, String> withKeyPath = ImmutableMap.<String, String>builder()
+                .putAll(common.buildOrThrow())
+                .put("git.ssh.private-key-path", "/etc/trino/id_ed25519")
                 .buildOrThrow();
 
-        GitConfig expected = new GitConfig()
-                .setUrl(URI.create("https://example.com/repo.git"))
-                .setRepositories(List.of("trino=https://github.com/trinodb/trino.git", "airlift=https://github.com/airlift/airlift.git?a=b"))
-                .setAllowedSchemes(Set.of("https", "file"))
-                .setUsername("user")
-                .setPassword("secret")
-                .setCacheDirectory(Path.of("/var/cache/trino-git").toFile())
-                .setFetchInterval(new Duration(10, MINUTES))
-                .setTimeout(new Duration(30, SECONDS))
-                .setCommitsPerSplit(50)
-                .setSplitAffinity(false)
-                .setPackCacheSize(DataSize.of(256, MEGABYTE))
-                .setDeltaBaseCacheSize(DataSize.of(128, MEGABYTE))
-                .setPackWindowSize(DataSize.of(16, KILOBYTE));
+        GitConfig expectedWithKeyPath = expectedCommonConfig(reposFile)
+                .setSshPrivateKeyPath(Path.of("/etc/trino/id_ed25519").toFile());
+        assertFullMapping(withKeyPath, expectedWithKeyPath, Set.of("git.ssh.private-key"));
 
-        assertFullMapping(properties, expected);
+        Map<String, String> withInlineKey = ImmutableMap.<String, String>builder()
+                .putAll(common.buildOrThrow())
+                .put("git.ssh.private-key", "inline-key-material")
+                .buildOrThrow();
+
+        GitConfig expectedWithInlineKey = expectedCommonConfig(reposFile)
+                .setSshPrivateKey("inline-key-material");
+        assertFullMapping(withInlineKey, expectedWithInlineKey, Set.of("git.ssh.private-key-path"));
     }
 
     @Test
@@ -119,6 +162,15 @@ public class TestGitConfig
                 "urlWithoutCredentials",
                 "git.url and git.repositories must not contain credentials, use git.username and git.password instead",
                 AssertTrue.class);
+        // registry-based authority with null host must be rejected instead of bypassing userinfo checks
+        assertFailsValidation(
+                new GitConfig().setUrl(URI.create("https://user:secret@bad_host/repo.git")),
+                "urlWithoutCredentials",
+                "git.url and git.repositories must not contain credentials, use git.username and git.password instead",
+                AssertTrue.class);
+        assertThat(GitConfig.sanitizeUrl(URI.create("https://user:secret@bad_host/repo.git?token=abc")))
+                .doesNotContain("secret")
+                .doesNotContain("token=abc");
         assertValidates(new GitConfig().setUrl(URI.create("ssh://git@example.com/repo.git")));
         assertValidates(new GitConfig().setUrl(URI.create("https://example.com/repo.git")));
         assertFailsValidation(
@@ -135,6 +187,16 @@ public class TestGitConfig
                 new GitConfig().setUrl(URI.create("file:///tmp/repo")),
                 "allowedUrlSchemes",
                 "git.url and git.repositories must use a scheme listed in git.allowed-schemes",
+                AssertTrue.class);
+        assertFailsValidation(
+                new GitConfig().setUrl(URI.create("file://remote-host/tmp/repo")).setAllowedSchemes(Set.of("file")),
+                "urlWithoutCredentials",
+                "git.url and git.repositories must not contain credentials, use git.username and git.password instead",
+                AssertTrue.class);
+        assertFailsValidation(
+                new GitConfig().setUrl(URI.create("file://localhost/tmp/repo")).setAllowedSchemes(Set.of("file")),
+                "urlWithoutCredentials",
+                "git.url and git.repositories must not contain credentials, use git.username and git.password instead",
                 AssertTrue.class);
         assertValidates(new GitConfig()
                 .setUrl(URI.create("file:///tmp/repo"))
@@ -186,7 +248,7 @@ public class TestGitConfig
     @Test
     public void testRepositoryRequired()
     {
-        assertFailsValidation(new GitConfig(), "anyRepositoryConfigured", "git.url or git.repositories must be set", AssertTrue.class);
+        assertFailsValidation(new GitConfig(), "anyRepositoryConfigured", "git.url, git.repositories, or git.repositories-file must configure at least one repository", AssertTrue.class);
         assertValidates(new GitConfig().setRepositories(List.of("trino=https://github.com/trinodb/trino.git")));
         assertFailsValidation(
                 new GitConfig().setUrl(URI.create("https://example.com/repo.git")).setRepositories(List.of("default=https://github.com/trinodb/trino.git")),
@@ -223,5 +285,280 @@ public class TestGitConfig
                 .setPackCacheSize(DataSize.of(16, MEGABYTE))
                 .setDeltaBaseCacheSize(DataSize.of(16, MEGABYTE))
                 .setPackWindowSize(DataSize.of(16, KILOBYTE)));
+    }
+
+    @Test
+    public void testRepositoriesFileAndPerRepoValidations(@TempDir Path tempDir)
+            throws Exception
+    {
+        Path configFile = tempDir.resolve("repos.json");
+        Files.writeString(configFile,
+                """
+                {
+                  "credentials": {
+                    "gh": {
+                      "username": "x-access-token",
+                      "password": "${ENV:TEST_GIT_TOKEN}"
+                    },
+                    "corp_ssh": {
+                      "sshPrivateKeyPath": "/etc/trino/id_ed25519",
+                      "sshKnownHostsPath": "/etc/trino/known_hosts",
+                      "sshStrictHostKeyChecking": true
+                    },
+                    "proxy_a": {
+                      "httpProxyHost": "proxy.internal",
+                      "httpProxyPort": 8080,
+                      "httpProxyUsername": "user",
+                      "httpProxyPassword": "password-a"
+                    },
+                    "proxy_b": {
+                      "httpProxyHost": "proxy.internal",
+                      "httpProxyPort": 8080,
+                      "httpProxyUsername": "user",
+                      "httpProxyPassword": "password-b"
+                    }
+                  },
+                  "repositories": {
+                    "service_a": {
+                      "url": "https://github.com/org/service-a.git",
+                      "credentials": "gh",
+                      "mode": "partial_clone",
+                      "fetchInterval": "30s",
+                      "cloneDepth": 10,
+                      "filter": "blob:limit=1m",
+                      "writable": true,
+                      "protectedBranches": ["refs/heads/main"]
+                    },
+                    "service_b": {
+                      "url": "ssh://git@corp.example/repo.git",
+                      "credentials": "corp_ssh"
+                    },
+                    "anon_repo": {
+                      "url": "https://github.com/org/public.git",
+                      "credentials": "none"
+                    },
+                    "local_repo": {
+                      "url": "file:///tmp/local-repo",
+                      "mode": "local_direct"
+                    },
+                    "via_proxy_a": {
+                      "url": "https://github.com/org/shared.git",
+                      "credentials": "proxy_a"
+                    },
+                    "via_proxy_b": {
+                      "url": "https://github.com/org/shared.git",
+                      "credentials": "proxy_b"
+                    }
+                  }
+                }
+                """);
+
+        GitConfig defaults = new GitConfig()
+                .setUsername("default-user")
+                .setPassword("default-pass")
+                .setCloneMode(RepositoryMode.PARTIAL_CLONE)
+                .setCloneDepth(5)
+                .setFilter("blob:none");
+        Map<String, RepositorySpec> specs = RepositoriesConfigFile.load(
+                configFile,
+                defaults,
+                RepositoryCredentials.builder()
+                        .setUsername(Optional.of("default-user"))
+                        .setPassword(Optional.of("default-pass"))
+                        .build(),
+                name -> "TEST_GIT_TOKEN".equals(name) ? "env-secret-token" : null);
+
+        assertThat(specs).containsOnlyKeys("service_a", "service_b", "anon_repo", "local_repo", "via_proxy_a", "via_proxy_b");
+        RepositorySpec serviceA = specs.get("service_a");
+        assertThat(serviceA.mode()).isEqualTo(RepositoryMode.PARTIAL_CLONE);
+        assertThat(serviceA.cloneDepth()).hasValue(10);
+        assertThat(serviceA.filter()).contains("blob:limit=1048576");
+        assertThat(RepositorySpec.normalizeFilterSpec("blob:limit=1m")).isEqualTo("blob:limit=1048576");
+        assertThat(RepositorySpec.normalizeFilterSpec("blob:limit=2k")).isEqualTo("blob:limit=2048");
+        assertThat(serviceA.writable()).isTrue();
+        assertThat(serviceA.protectedBranches()).containsExactly("refs/heads/main");
+        assertThat(serviceA.credentials().username()).contains("x-access-token");
+        assertThat(serviceA.credentials().password()).contains("env-secret-token");
+        assertThat(serviceA.credentials().toString()).doesNotContain("env-secret-token");
+
+        RepositorySpec serviceB = specs.get("service_b");
+        assertThat(serviceB.credentials().username()).isEmpty();
+        assertThat(serviceB.credentials().sshPrivateKeyPath()).contains(Path.of("/etc/trino/id_ed25519"));
+
+        RepositorySpec anon = specs.get("anon_repo");
+        assertThat(anon.credentials()).isEqualTo(RepositoryCredentials.EMPTY);
+
+        // per-repository local_direct does not inherit catalog-level partial clone depth or filter
+        RepositorySpec localRepo = specs.get("local_repo");
+        assertThat(localRepo.mode()).isEqualTo(RepositoryMode.LOCAL_DIRECT);
+        assertThat(localRepo.cloneDepth()).isEmpty();
+        assertThat(localRepo.filter()).isEmpty();
+
+        // credential profiles differing only in proxy password get distinct storage keys
+        assertThat(specs.get("via_proxy_a").repositoryKey())
+                .isNotEqualTo(specs.get("via_proxy_b").repositoryKey());
+
+        // missing env var fails cleanly without leaking literal placeholder
+        assertThatThrownBy(() -> RepositoriesConfigFile.load(configFile, defaults, RepositoryCredentials.EMPTY, _ -> null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("TEST_GIT_TOKEN");
+
+        // unknown JSON property (for example a misspelled 'credentials' key) is rejected strictly
+        Path unknownPropertyFile = tempDir.resolve("unknown-prop.json");
+        Files.writeString(unknownPropertyFile,
+                """
+                {
+                  "repositories": {
+                    "repo": {
+                      "url": "https://github.com/org/repo.git",
+                      "credential": "none"
+                    }
+                  }
+                }
+                """);
+        assertThatThrownBy(() -> RepositoriesConfigFile.load(unknownPropertyFile, new GitConfig(), RepositoryCredentials.EMPTY))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        // duplicate JSON keys are rejected strictly
+        Path duplicateKeyFile = tempDir.resolve("duplicate-key.json");
+        Files.writeString(duplicateKeyFile,
+                """
+                {
+                  "repositories": {
+                    "repo": { "url": "https://github.com/org/first.git" },
+                    "repo": { "url": "https://github.com/org/second.git" }
+                  }
+                }
+                """);
+        assertThatThrownBy(() -> RepositoriesConfigFile.load(duplicateKeyFile, new GitConfig(), RepositoryCredentials.EMPTY))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        // file-based plaintext HTTP password is rejected by Bean Validation
+        Path plaintextHttpFile = tempDir.resolve("plaintext-http.json");
+        Files.writeString(plaintextHttpFile,
+                """
+                {
+                  "credentials": {
+                    "basic": { "username": "alice", "password": "secret" }
+                  },
+                  "repositories": {
+                    "insecure": { "url": "http://example.com/repo.git", "credentials": "basic" }
+                  }
+                }
+                """);
+        assertFailsValidation(
+                new GitConfig()
+                        .setRepositoriesFile(plaintextHttpFile.toFile())
+                        .setAllowedSchemes(Set.of("http")),
+                "passwordNotUsedWithPlaintextHttp",
+                "git.password must not be used with plaintext http URLs",
+                AssertTrue.class);
+
+        // single immutable snapshot: replacing the file after first read does not change parsed specs
+        Path snapshotFile = tempDir.resolve("snapshot.json");
+        Files.writeString(snapshotFile,
+                """
+                { "repositories": { "first": { "url": "https://github.com/org/first.git" } } }
+                """);
+        GitConfig snapshotConfig = new GitConfig().setRepositoriesFile(snapshotFile.toFile());
+        assertValidates(snapshotConfig);
+        Files.writeString(snapshotFile,
+                """
+                { "repositories": { "replaced": { "url": "https://github.com/org/replaced.git" } } }
+                """);
+        assertThat(snapshotConfig.getRepositorySpecs()).containsOnlyKeys("first");
+
+        // storage mode and transport validations
+        assertValidates(new GitConfig()
+                .setUrl(URI.create("https://example.com/repo.git"))
+                .setCloneMode(RepositoryMode.PARTIAL_CLONE)
+                .setFilter("blob:limit=1m"));
+        assertFailsValidation(
+                new GitConfig()
+                        .setUrl(URI.create("https://example.com/repo.git"))
+                        .setCloneMode(RepositoryMode.LOCAL_DIRECT),
+                "localDirectConfigValid",
+                "local_direct repositories require a file:// URL and cannot specify clone-depth or filter",
+                AssertTrue.class);
+        assertFailsValidation(
+                new GitConfig()
+                        .setUrl(URI.create("https://example.com/repo.git"))
+                        .setCloneMode(RepositoryMode.PARTIAL_CLONE),
+                "partialCloneConfigured",
+                "partial_clone repositories must set clone-depth or filter",
+                AssertTrue.class);
+        assertFailsValidation(
+                new GitConfig()
+                        .setUrl(URI.create("https://example.com/repo.git"))
+                        .setCloneMode(RepositoryMode.REMOTE_CLONE)
+                        .setCloneDepth(5),
+                "remoteCloneConfigValid",
+                "remote_clone repositories cannot specify clone-depth or filter; use partial_clone mode instead",
+                AssertTrue.class);
+        assertFailsValidation(
+                new GitConfig()
+                        .setUrl(URI.create("https://example.com/repo.git"))
+                        .setCloneMode(RepositoryMode.PARTIAL_CLONE)
+                        .setFilter("invalid:filter"),
+                "filterSpecValid",
+                "git.filter must be a valid Git partial clone filter spec (for example blob:none or blob:limit=1m)",
+                AssertTrue.class);
+        assertFailsValidation(
+                new GitConfig()
+                        .setUrl(URI.create("https://example.com/repo.git"))
+                        .setFetchRefspecs(List.of("refs/heads/main")),
+                "fetchRefspecsValid",
+                "git.fetch-refspecs must contain valid refspecs with a local destination",
+                AssertTrue.class);
+        assertFailsValidation(
+                new GitConfig()
+                        .setUrl(URI.create("https://example.com/repo.git"))
+                        .setHttpProxyHost("proxy.internal"),
+                "httpProxyHostAndPortConsistent",
+                "git.http.proxy-host and git.http.proxy-port must both be set or both omitted",
+                AssertTrue.class);
+        assertFailsValidation(
+                new GitConfig()
+                        .setUrl(URI.create("https://example.com/repo.git"))
+                        .setSshPrivateKeyPath(Path.of("/tmp/key").toFile())
+                        .setSshPrivateKey("inline"),
+                "sshPrivateKeySingleSource",
+                "git.ssh.private-key-path and git.ssh.private-key cannot both be set",
+                AssertTrue.class);
+    }
+
+    private static GitConfig expectedCommonConfig(Path reposFile)
+    {
+        return new GitConfig()
+                .setUrl(URI.create("https://example.com/repo.git"))
+                .setRepositories(List.of("trino=https://github.com/trinodb/trino.git", "airlift=https://github.com/airlift/airlift.git?a=b"))
+                .setRepositoriesFile(reposFile.toFile())
+                .setAllowedSchemes(Set.of("https", "file"))
+                .setUsername("user")
+                .setPassword("secret")
+                .setSshPassphrase("key-passphrase")
+                .setSshKnownHostsPath(Path.of("/etc/trino/known_hosts").toFile())
+                .setSshStrictHostKeyChecking(false)
+                .setHttpSslVerify(false)
+                .setHttpSslTruststorePath(Path.of("/etc/trino/truststore.p12").toFile())
+                .setHttpSslTruststorePassword("changeit")
+                .setHttpProxyHost("proxy.internal")
+                .setHttpProxyPort(8443)
+                .setHttpProxyUsername("proxy-user")
+                .setHttpProxyPassword("proxy-secret")
+                .setCloneMode(RepositoryMode.PARTIAL_CLONE)
+                .setCloneDepth(25)
+                .setFilter("blob:none")
+                .setFetchRefspecs(List.of("+refs/heads/*:refs/heads/*", "+refs/notes/*:refs/notes/*"))
+                .setWritable(true)
+                .setProtectedBranches(List.of("refs/heads/main", "refs/heads/release/*"))
+                .setCacheDirectory(Path.of("/var/cache/trino-git").toFile())
+                .setFetchInterval(new Duration(10, MINUTES))
+                .setTimeout(new Duration(30, SECONDS))
+                .setCommitsPerSplit(50)
+                .setSplitAffinity(false)
+                .setPackCacheSize(DataSize.of(256, MEGABYTE))
+                .setDeltaBaseCacheSize(DataSize.of(128, MEGABYTE))
+                .setPackWindowSize(DataSize.of(16, KILOBYTE));
     }
 }

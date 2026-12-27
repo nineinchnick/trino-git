@@ -16,7 +16,6 @@ package pl.net.was.trino.git;
 import com.google.common.collect.ImmutableMap;
 import com.google.inject.Inject;
 
-import java.net.URI;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -25,7 +24,7 @@ import static java.util.Objects.requireNonNull;
 
 /**
  * Tracks when users asked to refresh repositories, on the coordinator, so the generation can be sent to workers in splits.
- * Aliased schemas pointing to the same repository URL share one generation counter.
+ * Aliased schemas pointing to the same repository storage instance share one generation counter.
  */
 public class RefreshGenerations
 {
@@ -37,8 +36,8 @@ public class RefreshGenerations
     {
         requireNonNull(config, "config is null");
         ImmutableMap.Builder<String, String> keys = ImmutableMap.builder();
-        for (Map.Entry<String, URI> entry : config.getAllRepositories().entrySet()) {
-            keys.put(entry.getKey(), GitRepositoryManager.repositoryKey(entry.getValue()));
+        for (Map.Entry<String, RepositorySpec> entry : config.getRepositorySpecs().entrySet()) {
+            keys.put(entry.getKey(), entry.getValue().repositoryKey());
         }
         this.schemaToRepositoryKey = keys.buildOrThrow();
     }

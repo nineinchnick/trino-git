@@ -28,14 +28,18 @@ import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.EmptyPageSource;
 import io.trino.spi.connector.MemoryContext;
 import org.eclipse.jgit.api.Git;
+import org.eclipse.jgit.errors.MissingObjectException;
 import org.eclipse.jgit.lib.Ref;
 
 import java.io.IOException;
 import java.util.List;
 import java.util.Optional;
 
+import static com.google.common.base.Throwables.getCausalChain;
+import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static java.util.Objects.requireNonNull;
 import static pl.net.was.trino.git.GitErrorCode.GIT_READ_ERROR;
+import static pl.net.was.trino.git.GitSplitManager.validatePartialCloneSupport;
 
 public class GitPageSourceProvider
         implements ConnectorPageSourceProvider
@@ -72,10 +76,15 @@ public class GitPageSourceProvider
             handles.add((GitColumnHandle) handle);
         }
 
+        List<GitColumnHandle> projectedColumns = handles.build();
         GitClient.Table gitTable = GitClient.Table.fromName(gitSplit.table().getTableName());
+        RepositorySpec spec = repositoryManager.getRepositorySpec(gitSplit.table().getSchemaName());
+        validatePartialCloneSupport(spec, new GitRepositoryManager.RepositoryCapabilities(spec.filter(), spec.cloneDepth().isPresent()), gitTable, projectedColumns);
         Optional<List<String>> commitIds = gitSplit.commitIds();
         Optional<List<String>> requiredObjectIds = (gitTable.isSplitByCommits() || gitTable == GitClient.Table.OBJECTS) ? commitIds : Optional.empty();
         Git repo = repositoryManager.getRepository(gitSplit.table().getSchemaName(), gitSplit.snapshot(), requiredObjectIds);
+        GitRepositoryManager.RepositoryCapabilities capabilities = GitRepositoryManager.inspectRepository(repo.getRepository(), spec);
+        validatePartialCloneSupport(spec, capabilities, gitTable, projectedColumns);
 
         Optional<List<String>> paths = gitSplit.paths().or(() -> gitTable.getPathColumn()
                 .flatMap(pathColumn -> GitMetadata.getPaths(gitTableHandle.constraint(), pathColumn)));
@@ -93,7 +102,21 @@ public class GitPageSourceProvider
                 .setLimit(gitTableHandle.limit())
                 .build();
         List<Ref> refs = readRefs(gitSplit, repo, commitIds);
-        return gitClient.getReader(gitTable).createPageSource(handles.build(), repo, refs, filter, dynamicFilter, memoryContext);
+        try {
+            return gitClient.getReader(gitTable).createPageSource(projectedColumns, repo, refs, filter, dynamicFilter, memoryContext);
+        }
+        catch (TrinoException e) {
+            if (gitTable == GitClient.Table.IDENTS
+                    && capabilities.effectiveFilter().isPresent()
+                    && getCausalChain(e).stream().anyMatch(MissingObjectException.class::isInstance)) {
+                throw new TrinoException(
+                        NOT_SUPPORTED,
+                        "Table 'idents' requires .mailmap blob which is omitted by partial clone filter '%s' on '%s'"
+                                .formatted(capabilities.effectiveFilter().orElseThrow(), spec.schemaName()),
+                        e);
+            }
+            throw e;
+        }
     }
 
     private static List<Ref> readRefs(GitSplit split, Git repo, Optional<List<String>> commitIds)
