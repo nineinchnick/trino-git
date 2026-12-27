@@ -29,19 +29,13 @@ import io.trino.spi.connector.Constraint;
 import io.trino.spi.connector.DynamicFilterSnapshot;
 import io.trino.spi.connector.FixedSplitSource;
 import io.trino.spi.predicate.TupleDomain;
-import org.eclipse.jgit.errors.AmbiguousObjectException;
-import org.eclipse.jgit.errors.MissingObjectException;
-import org.eclipse.jgit.lib.AbbreviatedObjectId;
 import org.eclipse.jgit.lib.ObjectId;
-import org.eclipse.jgit.lib.ObjectReader;
 import org.eclipse.jgit.lib.Ref;
 import org.eclipse.jgit.lib.Repository;
 import org.eclipse.jgit.revwalk.RevCommit;
-import org.eclipse.jgit.revwalk.RevObject;
 import org.eclipse.jgit.revwalk.RevWalk;
 
 import java.io.IOException;
-import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
@@ -49,21 +43,16 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
 
-import static io.trino.spi.StandardErrorCode.INVALID_ARGUMENTS;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.CompletableFuture.completedFuture;
-import static org.eclipse.jgit.lib.Constants.HEAD;
-import static org.eclipse.jgit.lib.Constants.OBJ_COMMIT;
-import static org.eclipse.jgit.lib.Constants.R_HEADS;
-import static org.eclipse.jgit.lib.Constants.R_REFS;
-import static org.eclipse.jgit.lib.Constants.R_REMOTES;
-import static org.eclipse.jgit.lib.Constants.R_TAGS;
 import static pl.net.was.trino.git.CommitWalks.filterReachableCommits;
 import static pl.net.was.trino.git.CommitWalks.walkCommits;
 import static pl.net.was.trino.git.GitErrorCode.GIT_READ_ERROR;
 import static pl.net.was.trino.git.GitMetadata.getIds;
 import static pl.net.was.trino.git.GitMetadata.getPaths;
+import static pl.net.was.trino.git.GitRevisionResolver.resolveHeadCommit;
+import static pl.net.was.trino.git.GitRevisionResolver.resolveRefCommit;
 
 public class GitSplitManager
         implements ConnectorSplitManager
@@ -294,95 +283,13 @@ public class GitSplitManager
             }
             GitTableHandle.TableVersion target = version.orElseThrow();
             if (target.kind() == GitTableHandle.TableVersion.Kind.REF) {
-                return Optional.of(resolveRefVersionCommit(repository, refs, target.ref().orElseThrow()));
+                return Optional.of(resolveRefCommit(repository, refs, target.ref().orElseThrow()));
             }
             return resolveTimestampCommit(schemaName, repository, refs, target.epochSeconds().orElseThrow());
         }
         catch (IOException e) {
             throw new TrinoException(GIT_READ_ERROR, "Failed to resolve version for files table", e);
         }
-    }
-
-    private static Optional<String> resolveHeadCommit(Repository repository, List<Ref> refs)
-            throws IOException
-    {
-        Optional<ObjectId> headId = refs.stream()
-                .filter(ref -> HEAD.equals(ref.getName()) && ref.getObjectId() != null)
-                .map(Ref::getObjectId)
-                .findFirst();
-        if (headId.isEmpty()) {
-            return Optional.empty();
-        }
-        try (RevWalk walk = new RevWalk(repository)) {
-            walk.setRetainBody(false);
-            RevObject peeled = TagsTable.peelTagChain(walk, walk.parseAny(headId.orElseThrow()));
-            return peeled.getType() == OBJ_COMMIT ? Optional.of(walk.parseCommit(peeled).getName()) : Optional.empty();
-        }
-    }
-
-    private static String resolveRefVersionCommit(Repository repository, List<Ref> refs, String refSpec)
-            throws IOException
-    {
-        // follow gitrevisions(7) precedence: exact ref, refs/<name>, refs/tags/<name>, refs/heads/<name>, refs/remotes/<name>, refs/remotes/<name>/HEAD
-        boolean resolvedFromRefs = true;
-        ObjectId candidate = findRefObjectId(refs, refSpec)
-                .or(() -> findRefObjectId(refs, R_REFS + refSpec))
-                .or(() -> findRefObjectId(refs, R_TAGS + refSpec))
-                .or(() -> findRefObjectId(refs, R_HEADS + refSpec))
-                .or(() -> findRefObjectId(refs, R_REMOTES + refSpec))
-                .or(() -> findRefObjectId(refs, R_REMOTES + refSpec + "/" + HEAD))
-                .orElse(null);
-
-        if (candidate == null && AbbreviatedObjectId.isId(refSpec) && refSpec.length() >= 4) {
-            resolvedFromRefs = false;
-            if (ObjectId.isId(refSpec)) {
-                ObjectId exact = ObjectId.fromString(refSpec);
-                if (repository.getObjectDatabase().has(exact)) {
-                    candidate = exact;
-                }
-            }
-            else {
-                try (ObjectReader reader = repository.newObjectReader()) {
-                    Collection<ObjectId> matches = reader.resolve(AbbreviatedObjectId.fromString(refSpec));
-                    if (matches.size() == 1) {
-                        candidate = matches.iterator().next();
-                    }
-                    else if (matches.size() > 1) {
-                        throw new TrinoException(INVALID_ARGUMENTS, "Ambiguous version reference: " + refSpec);
-                    }
-                }
-            }
-        }
-        if (candidate == null) {
-            throw new TrinoException(INVALID_ARGUMENTS, "Unknown version reference: " + refSpec);
-        }
-        try (RevWalk walk = new RevWalk(repository)) {
-            walk.setRetainBody(false);
-            RevObject peeled = TagsTable.peelTagChain(walk, walk.parseAny(candidate));
-            if (peeled.getType() != OBJ_COMMIT) {
-                throw new TrinoException(INVALID_ARGUMENTS, "Version reference does not point to a commit: " + refSpec);
-            }
-            RevCommit commit = walk.parseCommit(peeled);
-            String commitName = commit.getName();
-            if (!resolvedFromRefs) {
-                walk.reset();
-                if (filterReachableCommits(walk, refs, List.of(commitName)).isEmpty()) {
-                    throw new TrinoException(INVALID_ARGUMENTS, "Unknown version reference: " + refSpec);
-                }
-            }
-            return commitName;
-        }
-        catch (MissingObjectException | AmbiguousObjectException e) {
-            throw new TrinoException(INVALID_ARGUMENTS, "Unknown version reference: " + refSpec, e);
-        }
-    }
-
-    private static Optional<ObjectId> findRefObjectId(List<Ref> refs, String name)
-    {
-        return refs.stream()
-                .filter(ref -> name.equals(ref.getName()) && ref.getObjectId() != null)
-                .map(Ref::getObjectId)
-                .findFirst();
     }
 
     private static Optional<String> resolveTimestampCommit(String schemaName, Repository repository, List<Ref> refs, long targetEpochSeconds)

@@ -24,6 +24,7 @@ import io.trino.spi.type.RowType;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.diff.DiffEntry;
 import org.eclipse.jgit.diff.DiffFormatter;
+import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.ObjectReader;
 import org.eclipse.jgit.lib.Ref;
 import org.eclipse.jgit.lib.Repository;
@@ -84,7 +85,7 @@ public class DiffsTable
             DiffEntry.ChangeType.RENAME, utf8Slice("renamed"),
             DiffEntry.ChangeType.COPY, utf8Slice("copied"));
 
-    private static final List<TableColumn<DiffRow>> COLUMNS = List.of(
+    static final List<TableColumn<DiffRow>> COLUMNS = List.of(
             column("commit_id", VARCHAR, "Commit id", (row, out) -> writeSlice(out, row.commitId())),
             column("old_commit_id", VARCHAR, "Id of the first parent commit, NULL for a root commit", (row, out) -> writeSlice(out, row.oldCommitId().orElse(null))),
             column("object_id", VARCHAR, "Id of the new file contents, NULL for a deleted file", (row, out) -> writeString(out, row.entry().getChangeType() == DiffEntry.ChangeType.DELETE ? null : row.entry().getNewId().name())),
@@ -121,7 +122,7 @@ public class DiffsTable
     @Override
     public RowIterator<DiffRow> read(Git repo, List<Ref> refs, ScanFilter filter)
     {
-        return new DiffsIterator(repo.getRepository(), refs, filter, maxPatchBytes, true, true);
+        return new DiffsIterator(repo.getRepository(), refs, filter, maxPatchBytes, true, true, true, Optional.empty());
     }
 
     @Override
@@ -133,7 +134,33 @@ public class DiffsTable
         boolean collectHunks = projectedColumns.stream()
                 .map(GitColumnHandle::columnName)
                 .anyMatch("hunks"::equals);
-        return new DiffsIterator(repo.getRepository(), refs, filter, maxPatchBytes, collectPatch, collectHunks);
+        return new DiffsIterator(repo.getRepository(), refs, filter, maxPatchBytes, collectPatch, collectHunks, true, Optional.empty());
+    }
+
+    RowIterator<DiffRow> readCommitPair(
+            Repository repository,
+            String oldCommitId,
+            String newCommitId,
+            ScanFilter filter,
+            List<GitColumnHandle> projectedColumns,
+            boolean detectRenames,
+            boolean includePatch)
+    {
+        boolean collectPatch = includePatch && projectedColumns.stream()
+                .map(GitColumnHandle::columnName)
+                .anyMatch(name -> "patch".equals(name) || "is_truncated".equals(name));
+        boolean collectHunks = includePatch && projectedColumns.stream()
+                .map(GitColumnHandle::columnName)
+                .anyMatch("hunks"::equals);
+        ScanFilter pairFilter = ScanFilter.builder()
+                .setIds(Optional.of(List.of(newCommitId)))
+                .setPaths(filter.paths())
+                .setPathPrefix(filter.pathPrefix())
+                .setOldPaths(filter.oldPaths())
+                .setChangeTypes(filter.changeTypes())
+                .setLimit(filter.limit())
+                .build();
+        return new DiffsIterator(repository, List.of(), pairFilter, maxPatchBytes, collectPatch, collectHunks, detectRenames, Optional.of(oldCommitId));
     }
 
     private static final class RecordingDiffFormatter
@@ -195,6 +222,7 @@ public class DiffsTable
         private final Optional<Set<String>> oldPaths;
         private final Optional<Set<DiffEntry.ChangeType>> changeTypes;
         private final boolean collectPatch;
+        private final Optional<String> explicitOldCommitId;
         private RevCommit commit;
         private Slice commitId;
         private Optional<Slice> oldCommitId;
@@ -206,13 +234,16 @@ public class DiffsTable
                 ScanFilter filter,
                 int maxPatchBytes,
                 boolean collectPatch,
-                boolean collectHunks)
+                boolean collectHunks,
+                boolean detectRenames,
+                Optional<String> explicitOldCommitId)
         {
             this.paths = filter.paths().map(ImmutableSet::copyOf);
             this.pathPrefix = filter.pathPrefix();
             this.oldPaths = filter.oldPaths().map(ImmutableSet::copyOf);
             this.changeTypes = filter.changeTypes().map(DiffsIterator::parseChangeTypes);
             this.collectPatch = collectPatch;
+            this.explicitOldCommitId = explicitOldCommitId;
 
             RevWalk walk = null;
             ObjectReader objectReader = null;
@@ -225,7 +256,7 @@ public class DiffsTable
                 objectReader = repository.newObjectReader();
                 scanFormatter = new DiffFormatter(NullOutputStream.INSTANCE);
                 scanFormatter.setRepository(repository);
-                scanFormatter.setDetectRenames(true);
+                scanFormatter.setDetectRenames(detectRenames);
                 if (collectPatch || collectHunks) {
                     formatFormatter = new RecordingDiffFormatter(buffer != null ? buffer : NullOutputStream.INSTANCE, collectHunks);
                     formatFormatter.setRepository(repository);
@@ -253,7 +284,9 @@ public class DiffsTable
                     }
                     commit = commits.next();
                     commitId = utf8Slice(commit.getName());
-                    Optional<RevCommit> parent = Optional.ofNullable(commit.getParentCount() > 0 ? commit.getParent(0) : null);
+                    Optional<RevCommit> parent = explicitOldCommitId.isPresent()
+                            ? Optional.of(revWalk.parseCommit(ObjectId.fromString(explicitOldCommitId.orElseThrow())))
+                            : Optional.ofNullable(commit.getParentCount() > 0 ? commit.getParent(0) : null);
                     oldCommitId = parent.map(p -> utf8Slice(p.getName()));
                     List<DiffEntry> scanned = scanner.scan(getTree(parent), getTree(Optional.of(commit)));
                     for (DiffEntry candidate : scanned) {

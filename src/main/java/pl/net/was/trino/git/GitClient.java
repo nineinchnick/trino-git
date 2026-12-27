@@ -96,6 +96,9 @@ public class GitClient
     }
 
     private final Set<String> schemaNames;
+    private final TypeManager typeManager;
+    private final long maxBlobBytes;
+    private final long maxPatchBytes;
     private final Map<Table, GitTableReader<?>> readers;
     private final Map<String, GitTable> tables;
 
@@ -103,7 +106,9 @@ public class GitClient
     public GitClient(GitConfig config, TypeManager typeManager)
     {
         requireNonNull(config, "config is null");
-        requireNonNull(typeManager, "typeManager is null");
+        this.typeManager = requireNonNull(typeManager, "typeManager is null");
+        this.maxBlobBytes = config.getMaxBlobSize().toBytes();
+        this.maxPatchBytes = config.getMaxPatchBytes().toBytes();
         this.schemaNames = ImmutableSet.copyOf(config.getAllRepositories().keySet());
 
         EnumMap<Table, GitTableReader<?>> readerMap = new EnumMap<>(Table.class);
@@ -149,6 +154,21 @@ public class GitClient
     public GitTableReader<?> getReader(Table table)
     {
         return requireNonNull(readers.get(requireNonNull(table, "table is null")), "Unknown table: " + table);
+    }
+
+    TypeManager getTypeManager()
+    {
+        return typeManager;
+    }
+
+    long getMaxBlobBytes()
+    {
+        return maxBlobBytes;
+    }
+
+    long getMaxPatchBytes()
+    {
+        return maxPatchBytes;
     }
 
     private static GitTableReader<?> createReader(Table table, GitConfig config, TypeManager typeManager)
