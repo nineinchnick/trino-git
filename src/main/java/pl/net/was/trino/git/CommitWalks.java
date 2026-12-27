@@ -33,6 +33,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 
+import static org.eclipse.jgit.lib.Constants.OBJ_COMMIT;
 import static pl.net.was.trino.git.GitErrorCode.GIT_READ_ERROR;
 
 final class CommitWalks
@@ -150,9 +151,9 @@ final class CommitWalks
                 if (ref.getObjectId() == null) {
                     continue;
                 }
-                RevObject object = revWalk.peel(revWalk.parseAny(ref.getObjectId()));
-                if (object instanceof RevCommit commit) {
-                    tips.add(commit);
+                RevObject object = TagsTable.peelTagChain(revWalk, revWalk.parseAny(ref.getObjectId()));
+                if (object.getType() == OBJ_COMMIT) {
+                    tips.add(revWalk.parseCommit(object));
                 }
             }
         }
@@ -170,9 +171,9 @@ final class CommitWalks
             return;
         }
         // refs can point to annotated tags, and these, like any ref, to trees or blobs
-        RevObject object = revWalk.peel(revWalk.parseAny(ref.getObjectId()));
-        if (object instanceof RevCommit commit) {
-            revWalk.markStart(commit);
+        RevObject object = TagsTable.peelTagChain(revWalk, revWalk.parseAny(ref.getObjectId()));
+        if (object.getType() == OBJ_COMMIT) {
+            revWalk.markStart(revWalk.parseCommit(object));
         }
     }
 }

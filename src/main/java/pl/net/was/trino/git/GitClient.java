@@ -101,7 +101,7 @@ public class GitClient
 
         EnumMap<Table, GitTableReader<?>> readerMap = new EnumMap<>(Table.class);
         for (Table table : Table.values()) {
-            readerMap.put(table, createReader(table, typeManager));
+            readerMap.put(table, createReader(table, config, typeManager));
         }
         this.readers = ImmutableMap.copyOf(readerMap);
 
@@ -144,7 +144,7 @@ public class GitClient
         return requireNonNull(readers.get(requireNonNull(table, "table is null")), "Unknown table: " + table);
     }
 
-    private static GitTableReader<?> createReader(Table table, TypeManager typeManager)
+    private static GitTableReader<?> createReader(Table table, GitConfig config, TypeManager typeManager)
     {
         return switch (table) {
             case BRANCHES -> new BranchesTable();
@@ -154,7 +154,7 @@ public class GitClient
             case IDENTS -> new IdentsTable();
             case TAGS -> new TagsTable();
             case TREES -> new TreesTable(typeManager);
-            case OBJECTS -> new ObjectsTable();
+            case OBJECTS -> new ObjectsTable(config.getMaxBlobSize().toBytes());
         };
     }
 }

@@ -18,6 +18,7 @@ import io.airlift.slice.Slices;
 import io.trino.spi.block.ArrayBlockBuilder;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.MapBlockBuilder;
+import io.trino.spi.block.RowBlockBuilder;
 import org.eclipse.jgit.lib.PersonIdent;
 
 import java.util.List;
@@ -77,6 +78,11 @@ final class ColumnValues
             return;
         }
         VARBINARY.writeSlice(out, Slices.wrappedBuffer(value.orElseThrow()));
+    }
+
+    static void writeBoolean(BlockBuilder out, boolean value)
+    {
+        BOOLEAN.writeBoolean(out, value);
     }
 
     static void writeOptionalBoolean(BlockBuilder out, Optional<Boolean> value)
@@ -159,5 +165,18 @@ final class ColumnValues
             VARCHAR.writeString(keyBuilder, key);
             VARCHAR.writeString(valueBuilder, value);
         }));
+    }
+
+    static void writeKeyValueRows(BlockBuilder out, List<Map.Entry<String, String>> entries)
+    {
+        ((ArrayBlockBuilder) out).buildEntry(elementBuilder -> {
+            RowBlockBuilder rowBuilder = (RowBlockBuilder) elementBuilder;
+            for (Map.Entry<String, String> entry : entries) {
+                rowBuilder.buildEntry(fieldBuilders -> {
+                    writeString(fieldBuilders.get(0), entry.getKey());
+                    writeString(fieldBuilders.get(1), entry.getValue());
+                });
+            }
+        });
     }
 }

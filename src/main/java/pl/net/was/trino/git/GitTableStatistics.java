@@ -35,6 +35,7 @@ import java.util.concurrent.ConcurrentMap;
 
 import static java.util.Objects.requireNonNull;
 import static org.eclipse.jgit.lib.Constants.HEAD;
+import static org.eclipse.jgit.lib.Constants.OBJ_COMMIT;
 import static org.eclipse.jgit.lib.Constants.R_HEADS;
 import static org.eclipse.jgit.lib.Constants.R_TAGS;
 
@@ -133,13 +134,17 @@ public class GitTableStatistics
     private static boolean isNonNullColumn(GitClient.Table table, String columnName)
     {
         return switch (table) {
-            case COMMITS -> true;
+            case COMMITS -> !columnName.equals("signature_type") && !columnName.equals("signature");
             case COMMIT_STATS -> !columnName.equals("similarity_score");
             case TREES -> true;
-            case BRANCHES -> !columnName.equals("is_merged");
-            case TAGS -> columnName.equals("object_id") || columnName.equals("name");
+            case BRANCHES -> !columnName.equals("is_merged") && !columnName.equals("ahead_of_head") && !columnName.equals("behind_head");
+            case TAGS -> columnName.equals("object_id")
+                    || columnName.equals("name")
+                    || columnName.equals("is_annotated")
+                    || columnName.equals("target_type")
+                    || columnName.equals("is_signed");
             case DIFF_STATS -> columnName.equals("commit_id") || columnName.equals("change_type") || columnName.equals("similarity_score");
-            case OBJECTS -> columnName.equals("object_id");
+            case OBJECTS -> columnName.equals("object_id") || columnName.equals("size") || columnName.equals("is_binary");
             case IDENTS -> true;
         };
     }
@@ -162,7 +167,7 @@ public class GitTableStatistics
             case "path_name", "old_path_name", "file_name" -> Math.min(rowCount, Math.max(1.0, (double) stats.headTreeEntries()));
             case "author_name", "author_email", "committer_name", "committer_email", "email" -> Math.min(rowCount, Math.max(1.0, Math.ceil(commitsEstimate / 10.0)));
             case "change_type", "file_mode", "mode" -> Math.min(rowCount, 5.0);
-            case "is_merged" -> Math.min(rowCount, 2.0);
+            case "is_merged", "is_head", "is_merge", "is_signed", "is_annotated", "is_binary" -> Math.min(rowCount, 2.0);
             case "depth" -> Math.min(rowCount, 10.0);
             default -> rowCount;
         };
@@ -173,9 +178,11 @@ public class GitTableStatistics
         return switch (columnName) {
             case "object_id", "commit_id", "tree_id" -> 40.0;
             case "message" -> 64.0;
+            case "subject" -> 48.0;
             case "path_name", "old_path_name" -> 32.0;
-            case "contents" -> 1024.0;
-            case "file_name", "name", "author_name", "committer_name", "author_email", "committer_email", "email" -> 24.0;
+            case "contents", "text" -> 1024.0;
+            case "signature" -> 512.0;
+            case "file_name", "name", "short_name", "author_name", "committer_name", "author_email", "committer_email", "email", "tagger_name", "tagger_email" -> 24.0;
             default -> 16.0;
         };
     }
@@ -270,17 +277,18 @@ public class GitTableStatistics
                 if (ref.getObjectId() == null) {
                     continue;
                 }
-                RevObject peeled = revWalk.peel(revWalk.parseAny(ref.getObjectId()));
-                if (peeled instanceof RevCommit commit) {
-                    revWalk.markStart(commit);
+                RevObject peeled = TagsTable.peelTagChain(revWalk, revWalk.parseAny(ref.getObjectId()));
+                if (peeled.getType() == OBJ_COMMIT) {
+                    revWalk.markStart(revWalk.parseCommit(peeled));
                 }
             }
             while (commitCount < MAX_COUNTED_COMMITS && revWalk.next() != null) {
                 commitCount++;
             }
             if (headRef != null && headRef.getObjectId() != null) {
-                RevObject headObj = revWalk.peel(revWalk.parseAny(headRef.getObjectId()));
-                if (headObj instanceof RevCommit headCommit) {
+                RevObject headObj = TagsTable.peelTagChain(revWalk, revWalk.parseAny(headRef.getObjectId()));
+                if (headObj.getType() == OBJ_COMMIT) {
+                    RevCommit headCommit = revWalk.parseCommit(headObj);
                     try (TreeWalk treeWalk = new TreeWalk(repository)) {
                         treeWalk.reset(headCommit.getTree());
                         treeWalk.setRecursive(false);

@@ -20,6 +20,7 @@ import org.eclipse.jgit.lib.CommitBuilder;
 import org.eclipse.jgit.lib.FileMode;
 import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.ObjectInserter;
+import org.eclipse.jgit.lib.ObjectReader;
 import org.eclipse.jgit.lib.PersonIdent;
 import org.eclipse.jgit.lib.RefUpdate;
 import org.eclipse.jgit.lib.TreeFormatter;
@@ -38,6 +39,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
+import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
@@ -156,6 +160,87 @@ public class TestGitObjects
                     MemoryContext.NO_LIMIT);
             assertThat(readRows(selected, columns)).containsExactly(
                     Arrays.asList(largeBlobId.getName(), null));
+
+            // size and is_binary inspect headers/8KB prefix without inflating the 51 MiB blob
+            List<GitColumnHandle> metadataColumns = List.of(
+                    new GitColumnHandle("object_id", VARCHAR, 0),
+                    new GitColumnHandle("size", BIGINT, 2),
+                    new GitColumnHandle("is_binary", BOOLEAN, 3),
+                    new GitColumnHandle("line_count", INTEGER, 4),
+                    new GitColumnHandle("text", VARCHAR, 5));
+            ConnectorPageSource largeMetadata = new ObjectsTable().createPageSource(
+                    metadataColumns,
+                    git,
+                    git.getRepository().getRefDatabase().getRefs(),
+                    ScanFilter.builder().setIds(Optional.of(List.of(largeBlobId.getName()))).build(),
+                    emptyDynamicFilter(),
+                    MemoryContext.NO_LIMIT);
+            assertThat(readRows(largeMetadata, metadataColumns)).containsExactly(
+                    Arrays.asList(largeBlobId.getName(), largeSize, true, null, null));
+        }
+    }
+
+    @Test
+    public void testStreamingMetadataForLooseWholePackedAndDeltaBlobs(@TempDir Path tempDir)
+            throws Exception
+    {
+        // verify ordinary blobs well below JGit's 50 MiB threshold still open lazily via BlobInspector.newStreamingReader
+        String baseText = "alpha-line-".repeat(10_000) + "\n";
+        String deltaText = baseText + "delta-suffix\n";
+        String looseText = "loose-line\n".repeat(5_000);
+        ObjectId baseBlobId;
+        ObjectId deltaBlobId;
+        ObjectId looseBlobId;
+        try (Git git = Git.init().setDirectory(tempDir.toFile()).setInitialBranch("main").call()) {
+            Files.writeString(tempDir.resolve("doc.txt"), baseText);
+            git.add().addFilepattern("doc.txt").call();
+            git.commit().setMessage("base").setSign(false).call();
+            baseBlobId = git.getRepository().resolve("HEAD:doc.txt");
+
+            Files.writeString(tempDir.resolve("doc.txt"), deltaText);
+            git.add().addFilepattern("doc.txt").call();
+            git.commit().setMessage("delta").setSign(false).call();
+            deltaBlobId = git.getRepository().resolve("HEAD:doc.txt");
+
+            // pack base and delta so one is stored as a packed delta against the other
+            git.gc().call();
+
+            Files.writeString(tempDir.resolve("loose.txt"), looseText);
+            git.add().addFilepattern("loose.txt").call();
+            git.commit().setMessage("loose").setSign(false).call();
+            looseBlobId = git.getRepository().resolve("HEAD:loose.txt");
+
+            try (ObjectReader streamingReader = BlobInspector.newStreamingReader(git.getRepository())) {
+                // loose and whole packed blobs open lazily without inflating into memory; JGit always
+                // materializes packed deltas on open(), while getKnownBlobSize() reads the delta header directly
+                assertThat(BlobInspector.openBlob(streamingReader, looseBlobId).isLarge()).isTrue();
+                boolean baseIsLarge = BlobInspector.openBlob(streamingReader, baseBlobId).isLarge();
+                boolean deltaIsLarge = BlobInspector.openBlob(streamingReader, deltaBlobId).isLarge();
+                // exactly one of the two packed blobs is stored whole (large) and the other as a packed delta
+                assertThat(baseIsLarge ^ deltaIsLarge).isTrue();
+                assertThat(BlobInspector.getKnownBlobSize(streamingReader, baseBlobId)).isEqualTo(baseText.getBytes(UTF_8).length);
+                assertThat(BlobInspector.getKnownBlobSize(streamingReader, deltaBlobId)).isEqualTo(deltaText.getBytes(UTF_8).length);
+                assertThat(BlobInspector.getKnownBlobSize(streamingReader, looseBlobId)).isEqualTo(looseText.getBytes(UTF_8).length);
+            }
+
+            List<GitColumnHandle> metadataColumns = List.of(
+                    new GitColumnHandle("object_id", VARCHAR, 0),
+                    new GitColumnHandle("size", BIGINT, 2),
+                    new GitColumnHandle("is_binary", BOOLEAN, 3),
+                    new GitColumnHandle("line_count", INTEGER, 4),
+                    new GitColumnHandle("text", VARCHAR, 5));
+            // configure maxBlobBytes = 1024 so text returns NULL while size, is_binary, and line_count still work
+            ConnectorPageSource pageSource = new ObjectsTable(1024L).createPageSource(
+                    metadataColumns,
+                    git,
+                    git.getRepository().getRefDatabase().getRefs(),
+                    ScanFilter.builder().setIds(Optional.of(List.of(baseBlobId.getName(), deltaBlobId.getName(), looseBlobId.getName()))).build(),
+                    emptyDynamicFilter(),
+                    MemoryContext.NO_LIMIT);
+            assertThat(readRows(pageSource, metadataColumns)).containsExactlyInAnyOrder(
+                    Arrays.asList(baseBlobId.getName(), (long) baseText.getBytes(UTF_8).length, false, 1L, null),
+                    Arrays.asList(deltaBlobId.getName(), (long) deltaText.getBytes(UTF_8).length, false, 2L, null),
+                    Arrays.asList(looseBlobId.getName(), (long) looseText.getBytes(UTF_8).length, false, 5_000L, null));
         }
     }
 

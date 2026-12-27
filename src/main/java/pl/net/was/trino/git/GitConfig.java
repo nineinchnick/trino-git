@@ -105,6 +105,7 @@ public class GitConfig
     private DataSize packCacheSize = DataSize.of(64, MEGABYTE);
     private DataSize deltaBaseCacheSize = DataSize.of(10, MEGABYTE);
     private DataSize packWindowSize = DataSize.of(64, KILOBYTE);
+    private DataSize maxBlobSize = DataSize.of(10, MEGABYTE);
 
     // cached immutable snapshot so validation and every Guice consumer observe the same parsed file contents
     private volatile SnapshotResult cachedSpecs;
@@ -812,6 +813,22 @@ public class GitConfig
     public GitConfig setPackWindowSize(DataSize packWindowSize)
     {
         this.packWindowSize = packWindowSize;
+        return this;
+    }
+
+    @NotNull
+    @MinDataSize("1B")
+    @MaxDataSize("1GB")
+    public DataSize getMaxBlobSize()
+    {
+        return maxBlobSize;
+    }
+
+    @Config("git.max-blob-size")
+    @ConfigDescription("Maximum blob size decoded into text columns (objects.text)")
+    public GitConfig setMaxBlobSize(DataSize maxBlobSize)
+    {
+        this.maxBlobSize = maxBlobSize;
         return this;
     }
 
