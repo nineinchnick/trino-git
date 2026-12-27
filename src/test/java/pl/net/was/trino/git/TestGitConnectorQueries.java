@@ -23,6 +23,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -123,6 +124,37 @@ final class TestGitConnectorQueries
                 "git.cache-directory", tempDir.resolve("cache").toString()));
         assertThat(query("SELECT author_time, commit_time FROM git_tz.default.commits"))
                 .matches("VALUES (TIMESTAMP '2024-01-01 10:00:00 UTC', TIMESTAMP '2024-01-01 11:00:00 UTC')");
+    }
+
+    @Test
+    void testPost2038CommitTimeAndAdversarialPathRanges(@TempDir Path tempDir)
+            throws Exception
+    {
+        Path repoDir = tempDir.resolve("y2038-repo");
+        try (Git git = Git.init().setDirectory(repoDir.toFile()).setInitialBranch("main").call()) {
+            Files.createDirectories(repoDir.resolve("dir"));
+            Files.writeString(repoDir.resolve("dir/a.txt"), "a\n");
+            Files.writeString(repoDir.resolve("dir0"), "b\n");
+            Files.writeString(repoDir.resolve("dir0a"), "c\n");
+            git.add().addFilepattern(".").call();
+            // 2040-01-01T00:00:00Z exceeds signed 32-bit epoch seconds (2147483647)
+            PersonIdent future = new PersonIdent("Alice", "alice@example.com", Instant.parse("2040-01-01T00:00:00Z"), ZoneOffset.UTC);
+            git.commit().setMessage("future").setAuthor(future).setCommitter(future).setSign(false).call();
+        }
+        getQueryRunner().createCatalog("git_y2038", "git", ImmutableMap.of(
+                "git.url", repoDir.toUri().toString(),
+                "git.allowed-schemes", "file",
+                "git.cache-directory", tempDir.resolve("cache").toString()));
+        assertThat(query("SELECT count(*) FROM git_y2038.default.commits WHERE commit_time >= TIMESTAMP '2039-01-01 00:00:00 UTC'"))
+                .matches("VALUES BIGINT '1'");
+        assertThat(query("SELECT count(*) FROM git_y2038.default.commit_stats WHERE commit_time >= TIMESTAMP '2039-01-01 00:00:00 UTC'"))
+                .matches("VALUES BIGINT '1'");
+        assertThat(query("SELECT path_name FROM git_y2038.default.trees WHERE path_name >= 'dir/' AND path_name <= 'dir0'"))
+                .skippingTypesCheck()
+                .matches("VALUES 'dir/a.txt', 'dir0'");
+        assertThat(query("SELECT path_name FROM git_y2038.default.trees WHERE path_name >= 'dir/' AND path_name < 'dir0z'"))
+                .skippingTypesCheck()
+                .matches("VALUES 'dir/a.txt', 'dir0', 'dir0a'");
     }
 
     @Test

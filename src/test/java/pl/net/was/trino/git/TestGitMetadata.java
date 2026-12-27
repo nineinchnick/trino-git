@@ -24,7 +24,9 @@ import io.trino.spi.connector.ConstraintApplicationResult;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.TableNotFoundException;
 import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.ArrayType;
 import org.eclipse.jgit.api.errors.GitAPIException;
 import org.junit.jupiter.api.BeforeEach;
@@ -144,7 +146,7 @@ public class TestGitMetadata
     @Test
     public void testListTables()
     {
-        // all schemas (includes views so Trino SHOW TABLES and information_schema.tables show them)
+        // all schemas
         assertThat(Set.copyOf(metadata.listTables(SESSION, Optional.empty()))).isEqualTo(Set.of(
                 new SchemaTableName("default", "commits"),
                 new SchemaTableName("default", "branches"),
@@ -262,6 +264,31 @@ public class TestGitMetadata
         Constraint nullableDiscrete = new Constraint(TupleDomain.withColumnDomains(Map.of(pathName, nullOrValue)));
         assertThat(metadata.applyFilter(SESSION, diffStats, nullableDiscrete)).isEmpty();
         assertThat(GitMetadata.getPaths(nullableDiscrete.getSummary().transformKeys(GitColumnHandle.class::cast), "path_name")).isEmpty();
+    }
+
+    @Test
+    public void testDirectoryPrefixExtractionSoundness()
+    {
+        GitColumnHandle pathName = new GitColumnHandle("path_name", VARCHAR, 5);
+        // LIKE 'dir/%' -> ['dir/', 'dir0') extracts "dir"
+        TupleDomain<GitColumnHandle> likeDir = TupleDomain.withColumnDomains(Map.of(
+                pathName, Domain.create(ValueSet.ofRanges(Range.range(VARCHAR, utf8Slice("dir/"), true, utf8Slice("dir0"), false)), false)));
+        assertThat(GitMetadata.getPathPrefix(likeDir, "path_name")).contains("dir");
+
+        // inclusive ['dir/', 'dir0'] allows 'dir0' so must not narrow to "dir"
+        TupleDomain<GitColumnHandle> inclusiveUpper = TupleDomain.withColumnDomains(Map.of(
+                pathName, Domain.create(ValueSet.ofRanges(Range.range(VARCHAR, utf8Slice("dir/"), true, utf8Slice("dir0"), true)), false)));
+        assertThat(GitMetadata.getPathPrefix(inclusiveUpper, "path_name")).isEmpty();
+
+        // extended ['dir/', 'dir0z') allows 'dir0a' so must not narrow to "dir"
+        TupleDomain<GitColumnHandle> extendedUpper = TupleDomain.withColumnDomains(Map.of(
+                pathName, Domain.create(ValueSet.ofRanges(Range.range(VARCHAR, utf8Slice("dir/"), true, utf8Slice("dir0z"), false)), false)));
+        assertThat(GitMetadata.getPathPrefix(extendedUpper, "path_name")).isEmpty();
+
+        // shared directory prefix ['a/b/foo', 'a/b/fop') extracts "a/b"
+        TupleDomain<GitColumnHandle> nestedPrefix = TupleDomain.withColumnDomains(Map.of(
+                pathName, Domain.create(ValueSet.ofRanges(Range.range(VARCHAR, utf8Slice("a/b/foo"), true, utf8Slice("a/b/fop"), false)), false)));
+        assertThat(GitMetadata.getPathPrefix(nestedPrefix, "path_name")).contains("a/b");
     }
 
     private static Constraint commitIdsConstraint(GitColumnHandle column, String... commitIds)

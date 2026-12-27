@@ -147,7 +147,8 @@ public class CommitStatsTable
             }
             while (commits.hasNext()) {
                 RevCommit commit = commits.next();
-                if (!filter.matchesCommitTime(commit.getCommitTime())) {
+                Supplier<PersonIdent> committer = Suppliers.memoize(commit::getCommitterIdent);
+                if (filter.hasCommitTimeBounds() && !filter.matchesCommitTime(committer.get().getWhenAsInstant().getEpochSecond())) {
                     commit.disposeBody();
                     continue;
                 }
@@ -157,7 +158,7 @@ public class CommitStatsTable
                 return new CommitStatsRow(
                         commit,
                         Suppliers.memoize(commit::getAuthorIdent),
-                        Suppliers.memoize(commit::getCommitterIdent),
+                        committer,
                         diffSummary,
                         lineSummary);
             }

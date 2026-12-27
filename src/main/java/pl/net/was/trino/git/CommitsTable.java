@@ -95,12 +95,13 @@ public class CommitsTable
             }
             while (commits.hasNext()) {
                 RevCommit commit = commits.next();
-                if (!filter.matchesCommitTime(commit.getCommitTime())) {
+                Supplier<PersonIdent> committer = Suppliers.memoize(commit::getCommitterIdent);
+                if (filter.hasCommitTimeBounds() && !filter.matchesCommitTime(committer.get().getWhenAsInstant().getEpochSecond())) {
                     commit.disposeBody();
                     continue;
                 }
                 previous = commit;
-                return new CommitRow(commit, Suppliers.memoize(commit::getAuthorIdent), Suppliers.memoize(commit::getCommitterIdent));
+                return new CommitRow(commit, Suppliers.memoize(commit::getAuthorIdent), committer);
             }
             previous = null;
             return endOfData();

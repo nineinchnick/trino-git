@@ -13,6 +13,7 @@
  */
 package pl.net.was.trino.git;
 
+import com.google.common.collect.AbstractIterator;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterators;
 import com.google.inject.Inject;
@@ -111,10 +112,18 @@ public class GitSplitManager
             return new FixedSplitSource(List.of(newSplit(table, Optional.empty(), Optional.empty(), snapshot)));
         }
 
-        TupleDomain<GitColumnHandle> constraint = table.constraint()
-                .intersect(dynamicFilterSnapshot.currentPredicate().transformKeys(GitColumnHandle.class::cast));
+        TupleDomain<GitColumnHandle> dynamicPredicate = dynamicFilterSnapshot.currentPredicate().transformKeys(GitColumnHandle.class::cast);
+        TupleDomain<GitColumnHandle> constraint = table.constraint().intersect(dynamicPredicate);
+        if (constraint.isNone()) {
+            return new FixedSplitSource(List.of());
+        }
         Optional<List<String>> ids = gitTable.getIdColumn().flatMap(idColumn -> getIds(constraint, idColumn));
-        Optional<List<String>> paths = gitTable.getPathColumn().flatMap(pathColumn -> getPaths(constraint, pathColumn));
+        // only serialize dynamic path filters in splits when the dynamic predicate narrows the path selection
+        Optional<List<String>> staticPaths = gitTable.getPathColumn().flatMap(pathColumn -> getPaths(table.constraint(), pathColumn));
+        Optional<List<String>> dynamicPaths = gitTable.getPathColumn()
+                .filter(pathColumn -> hasDomainForColumn(dynamicPredicate, pathColumn))
+                .flatMap(pathColumn -> getPaths(constraint, pathColumn))
+                .filter(combined -> !Optional.of(combined).equals(staticPaths));
         if (gitTable == GitClient.Table.OBJECTS && ids.isPresent()) {
             List<String> requestedIds = ids.orElseThrow();
             if (requestedIds.isEmpty()) {
@@ -129,7 +138,7 @@ public class GitSplitManager
             return new LazySplitSource(splits(table, objectSplitSnapshot, Optional.empty(), existingIds.iterator()), () -> {});
         }
         if (!gitTable.isSplitByCommits()) {
-            return new FixedSplitSource(List.of(newSplit(table, ids, paths, snapshot)));
+            return new FixedSplitSource(List.of(newSplit(table, ids, dynamicPaths, snapshot)));
         }
         // commit-chunked splits carry explicit commit ids, so omit the full refs map to avoid duplicating it across every split
         Snapshot commitSplitSnapshot = Snapshot.latest(snapshot.refreshGeneration());
@@ -142,7 +151,7 @@ public class GitSplitManager
             try (RevWalk revWalk = new RevWalk(repository)) {
                 revWalk.setRetainBody(false);
                 List<String> reachableIds = filterReachableCommits(revWalk, snapshot.getRefs(repository), requestedIds);
-                return new LazySplitSource(splits(table, commitSplitSnapshot, paths, reachableIds.iterator()), () -> {});
+                return new LazySplitSource(splits(table, commitSplitSnapshot, dynamicPaths, reachableIds.iterator()), () -> {});
             }
             catch (IOException e) {
                 throw new TrinoException(GIT_READ_ERROR, "Failed to read refs", e);
@@ -154,18 +163,13 @@ public class GitSplitManager
         revWalk.setRetainBody(false);
         try {
             Iterator<RevCommit> commitIterator = walkCommits(revWalk, snapshot.getRefs(repository), Optional.empty());
-            GitMetadata.CommitTimeBounds timeBounds = GitMetadata.getCommitTimeBounds(table.constraint());
-            if ((gitTable == GitClient.Table.COMMITS || gitTable == GitClient.Table.COMMIT_STATS) && timeBounds.isBounded()) {
-                commitIterator = Iterators.filter(commitIterator, commit ->
-                        (timeBounds.minEpochSeconds().isEmpty() || commit.getCommitTime() >= timeBounds.minEpochSeconds().orElseThrow())
-                                && (timeBounds.maxEpochSeconds().isEmpty() || commit.getCommitTime() <= timeBounds.maxEpochSeconds().orElseThrow()));
-            }
             Iterator<String> allCommitIds = Iterators.transform(commitIterator, RevCommit::getName);
-            if (table.limit().isPresent() && (gitTable == GitClient.Table.COMMITS || gitTable == GitClient.Table.COMMIT_STATS)) {
-                int maxCommits = (int) Math.min(table.limit().orElseThrow(), Integer.MAX_VALUE);
-                allCommitIds = Iterators.limit(allCommitIds, maxCommits);
+            if (table.limit().isPresent()
+                    && (gitTable == GitClient.Table.COMMITS || gitTable == GitClient.Table.COMMIT_STATS)
+                    && !GitMetadata.getCommitTimeBounds(table.constraint()).isBounded()) {
+                allCommitIds = limitIterator(allCommitIds, table.limit().orElseThrow());
             }
-            return new LazySplitSource(splits(table, commitSplitSnapshot, paths, allCommitIds), revWalk::close);
+            return new LazySplitSource(splits(table, commitSplitSnapshot, dynamicPaths, allCommitIds), revWalk::close);
         }
         catch (IOException e) {
             revWalk.close();
@@ -193,6 +197,31 @@ public class GitSplitManager
                 .build();
     }
 
+    private static <T> Iterator<T> limitIterator(Iterator<T> delegate, long limit)
+    {
+        return new AbstractIterator<>()
+        {
+            private long returned;
+
+            @Override
+            protected T computeNext()
+            {
+                if (returned >= limit || !delegate.hasNext()) {
+                    return endOfData();
+                }
+                returned++;
+                return delegate.next();
+            }
+        };
+    }
+
+    private static boolean hasDomainForColumn(TupleDomain<GitColumnHandle> predicate, String columnName)
+    {
+        return predicate.getDomains()
+                .map(domains -> domains.keySet().stream().anyMatch(column -> column.columnName().equals(columnName)))
+                .orElse(false);
+    }
+
     private static List<String> filterExistingObjects(Repository repository, List<String> requestedIds)
     {
         ImmutableList.Builder<String> existing = ImmutableList.builder();
@@ -217,6 +246,7 @@ public class GitSplitManager
     {
         private final Iterator<GitSplit> splits;
         private final Runnable onClose;
+        private boolean closed;
 
         private LazySplitSource(Iterator<GitSplit> splits, Runnable onClose)
         {
@@ -225,8 +255,15 @@ public class GitSplitManager
         }
 
         @Override
-        public CompletableFuture<List<ConnectorSplit>> getNextBatch(int maxSize, DynamicFilterSnapshot dynamicFilterSnapshot)
+        public synchronized CompletableFuture<List<ConnectorSplit>> getNextBatch(int maxSize, DynamicFilterSnapshot dynamicFilterSnapshot)
         {
+            if (closed) {
+                return completedFuture(List.of());
+            }
+            if (dynamicFilterSnapshot.currentPredicate().isNone()) {
+                close();
+                return completedFuture(List.of());
+            }
             int limit = Math.min(maxSize, MAX_SPLITS_PER_BATCH);
             ImmutableList.Builder<ConnectorSplit> batch = ImmutableList.builder();
             for (int i = 0; i < limit && splits.hasNext(); i++) {
@@ -236,15 +273,19 @@ public class GitSplitManager
         }
 
         @Override
-        public void close()
+        public synchronized void close()
         {
+            if (closed) {
+                return;
+            }
+            closed = true;
             onClose.run();
         }
 
         @Override
-        public boolean isFinished()
+        public synchronized boolean isFinished()
         {
-            return !splits.hasNext();
+            return closed || !splits.hasNext();
         }
     }
 
@@ -255,6 +296,7 @@ public class GitSplitManager
 
         private final Function<DynamicFilterSnapshot, ConnectorSplitSource> splitSourceFactory;
         private ConnectorSplitSource delegateSplitSource;
+        private boolean closed;
 
         private GitDynamicFilteringSplitSource(Function<DynamicFilterSnapshot, ConnectorSplitSource> splitSourceFactory)
         {
@@ -270,6 +312,9 @@ public class GitSplitManager
         @Override
         public synchronized CompletableFuture<List<ConnectorSplit>> getNextBatch(int maxSize, DynamicFilterSnapshot dynamicFilterSnapshot)
         {
+            if (closed) {
+                return completedFuture(List.of());
+            }
             if (delegateSplitSource == null) {
                 delegateSplitSource = splitSourceFactory.apply(dynamicFilterSnapshot);
             }
@@ -279,6 +324,10 @@ public class GitSplitManager
         @Override
         public synchronized void close()
         {
+            if (closed) {
+                return;
+            }
+            closed = true;
             if (delegateSplitSource != null) {
                 delegateSplitSource.close();
             }
@@ -287,7 +336,7 @@ public class GitSplitManager
         @Override
         public synchronized boolean isFinished()
         {
-            return delegateSplitSource != null && delegateSplitSource.isFinished();
+            return closed || (delegateSplitSource != null && delegateSplitSource.isFinished());
         }
     }
 }
