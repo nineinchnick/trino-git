@@ -46,10 +46,14 @@ import static pl.net.was.trino.git.CommitWalks.filterReachableCommits;
 import static pl.net.was.trino.git.CommitWalks.walkCommits;
 import static pl.net.was.trino.git.GitErrorCode.GIT_READ_ERROR;
 import static pl.net.was.trino.git.GitMetadata.getIds;
+import static pl.net.was.trino.git.GitMetadata.getPaths;
 
 public class GitSplitManager
         implements ConnectorSplitManager
 {
+    // limit work per batch so the first splits return promptly on large repositories instead of walking up to 1M commits
+    private static final int MAX_SPLITS_PER_BATCH = 16;
+
     private final PinnedSnapshots pinnedSnapshots;
     private final GitRepositoryManager repositoryManager;
     private final int commitsPerSplit;
@@ -72,7 +76,26 @@ public class GitSplitManager
     {
         GitTableHandle table = (GitTableHandle) connectorTableHandle;
         Snapshot snapshot = pinnedSnapshots.get((GitTransactionHandle) transaction, table.schemaName());
+        GitClient.Table gitTable = GitClient.Table.fromName(table.tableName());
+        if (!usesDynamicFilter(gitTable, dynamicFilterColumns)) {
+            return getSplitSource(table, snapshot, DynamicFilterSnapshot.EMPTY);
+        }
         return new GitDynamicFilteringSplitSource(dynamicFilterSnapshot -> getSplitSource(table, snapshot, dynamicFilterSnapshot));
+    }
+
+    private static boolean usesDynamicFilter(GitClient.Table gitTable, Set<ColumnHandle> dynamicFilterColumns)
+    {
+        if (dynamicFilterColumns.isEmpty()) {
+            return false;
+        }
+        for (ColumnHandle column : dynamicFilterColumns) {
+            String columnName = ((GitColumnHandle) column).columnName();
+            if (gitTable.getIdColumn().map(columnName::equals).orElse(false)
+                    || gitTable.getPathColumn().map(columnName::equals).orElse(false)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private ConnectorSplitSource getSplitSource(
@@ -81,16 +104,19 @@ public class GitSplitManager
             DynamicFilterSnapshot dynamicFilterSnapshot)
     {
         GitClient.Table gitTable = GitClient.Table.fromName(table.tableName());
-        if (gitTable.getIdColumn().isEmpty()) {
-            return new FixedSplitSource(List.of(new GitSplit(table.toSchemaTableName(), Optional.empty(), snapshot)));
+        if (gitTable.getIdColumn().isEmpty() && gitTable.getPathColumn().isEmpty()) {
+            return new FixedSplitSource(List.of(new GitSplit(table.toSchemaTableName(), Optional.empty(), Optional.empty(), snapshot)));
         }
 
         TupleDomain<GitColumnHandle> constraint = table.constraint()
-                .intersect(dynamicFilterSnapshot.currentPredicate().simplify(100).transformKeys(GitColumnHandle.class::cast));
-        Optional<List<String>> ids = getIds(constraint, gitTable.getIdColumn().orElseThrow());
+                .intersect(dynamicFilterSnapshot.currentPredicate().transformKeys(GitColumnHandle.class::cast));
+        Optional<List<String>> ids = gitTable.getIdColumn().flatMap(idColumn -> getIds(constraint, idColumn));
+        Optional<List<String>> paths = gitTable.getPathColumn().flatMap(pathColumn -> getPaths(constraint, pathColumn));
         if (!gitTable.isSplitByCommits()) {
-            return new FixedSplitSource(List.of(new GitSplit(table.toSchemaTableName(), ids, snapshot)));
+            return new FixedSplitSource(List.of(new GitSplit(table.toSchemaTableName(), ids, paths, snapshot)));
         }
+        // commit-chunked splits carry explicit commit ids, so omit the full refs map to avoid duplicating it across every split
+        Snapshot commitSplitSnapshot = Snapshot.latest(snapshot.refreshGeneration());
         if (ids.isPresent()) {
             List<String> requestedIds = ids.orElseThrow();
             if (requestedIds.isEmpty()) {
@@ -100,7 +126,7 @@ public class GitSplitManager
             try (RevWalk revWalk = new RevWalk(repository)) {
                 revWalk.setRetainBody(false);
                 List<String> reachableIds = filterReachableCommits(revWalk, snapshot.getRefs(repository), requestedIds);
-                return new LazySplitSource(splits(table, snapshot, reachableIds.iterator()), () -> {});
+                return new LazySplitSource(splits(table, commitSplitSnapshot, paths, reachableIds.iterator()), () -> {});
             }
             catch (IOException e) {
                 throw new TrinoException(GIT_READ_ERROR, "Failed to read refs", e);
@@ -109,9 +135,10 @@ public class GitSplitManager
         // the coordinator has a clone with the pinned commits, since it read the refs from it
         Repository repository = repositoryManager.getRepository(table.schemaName(), snapshot).getRepository();
         RevWalk revWalk = new RevWalk(repository);
+        revWalk.setRetainBody(false);
         try {
             Iterator<String> allCommitIds = Iterators.transform(walkCommits(revWalk, snapshot.getRefs(repository), Optional.empty()), RevCommit::getName);
-            return new LazySplitSource(splits(table, snapshot, allCommitIds), revWalk::close);
+            return new LazySplitSource(splits(table, commitSplitSnapshot, paths, allCommitIds), revWalk::close);
         }
         catch (IOException e) {
             revWalk.close();
@@ -123,11 +150,11 @@ public class GitSplitManager
         }
     }
 
-    private Iterator<GitSplit> splits(GitTableHandle table, Snapshot snapshot, Iterator<String> commitIds)
+    private Iterator<GitSplit> splits(GitTableHandle table, Snapshot snapshot, Optional<List<String>> paths, Iterator<String> commitIds)
     {
         return Iterators.transform(
                 Iterators.partition(commitIds, commitsPerSplit),
-                chunk -> new GitSplit(table.toSchemaTableName(), Optional.of(chunk), snapshot));
+                chunk -> new GitSplit(table.toSchemaTableName(), Optional.of(chunk), paths, snapshot));
     }
 
     /**
@@ -148,8 +175,9 @@ public class GitSplitManager
         @Override
         public CompletableFuture<List<ConnectorSplit>> getNextBatch(int maxSize, DynamicFilterSnapshot dynamicFilterSnapshot)
         {
+            int limit = Math.min(maxSize, MAX_SPLITS_PER_BATCH);
             ImmutableList.Builder<ConnectorSplit> batch = ImmutableList.builder();
-            for (int i = 0; i < maxSize && splits.hasNext(); i++) {
+            for (int i = 0; i < limit && splits.hasNext(); i++) {
                 batch.add(splits.next());
             }
             return completedFuture(batch.build());

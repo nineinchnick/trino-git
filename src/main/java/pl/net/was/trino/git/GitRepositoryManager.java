@@ -144,11 +144,16 @@ public class GitRepositoryManager
      */
     public Git getRepository(String schemaName, Snapshot snapshot)
     {
+        return getRepository(schemaName, snapshot, Optional.empty());
+    }
+
+    public Git getRepository(String schemaName, Snapshot snapshot, Optional<List<String>> requiredObjectIds)
+    {
         URI url = repositories.get(schemaName);
         checkArgument(url != null, "Unknown repository: %s", schemaName);
         Path localPath = cacheDirectory.resolve(Hashing.sha256().hashString(url.toString(), UTF_8).toString());
         OpenRepository cached = openRepositories.get(localPath);
-        if (cached != null && cached.isFresh(fetchIntervalNanos, snapshot)) {
+        if (cached != null && cached.isFresh(fetchIntervalNanos, snapshot, requiredObjectIds)) {
             return Git.wrap(cached.repository());
         }
         try {
@@ -171,7 +176,7 @@ public class GitRepositoryManager
             OpenRepository openRepository = openRepositories.get(localPath);
             if (openRepository != null) {
                 // another thread could have fetched it while this one was waiting for the lock
-                if (!openRepository.isFresh(fetchIntervalNanos, snapshot)) {
+                if (!openRepository.isFresh(fetchIntervalNanos, snapshot, requiredObjectIds)) {
                     fetchExisting(Git.wrap(openRepository.repository()), url);
                     long fetchedNanos = System.nanoTime();
                     long generation = Math.max(openRepository.refreshGeneration(), snapshot.refreshGeneration());
@@ -557,8 +562,12 @@ public class GitRepositoryManager
 
     private record OpenRepository(Repository repository, long fetchedNanos, long refreshGeneration)
     {
-        boolean isFresh(long fetchIntervalNanos, Snapshot snapshot)
+        boolean isFresh(long fetchIntervalNanos, Snapshot snapshot, Optional<List<String>> requiredObjectIds)
         {
+            if (requiredObjectIds.isPresent()) {
+                // commit-chunked splits only need their own commit ids to exist locally, avoiding O(refs) checks
+                return hasObjects(requiredObjectIds.orElseThrow());
+            }
             if (snapshot.refs().isPresent()) {
                 // a pinned snapshot already specifies exact object ids; avoid redundant network fetches when they are local
                 return hasPinnedCommits(snapshot);
@@ -573,14 +582,19 @@ public class GitRepositoryManager
             if (snapshot.refs().isEmpty()) {
                 return true;
             }
+            return hasObjects(snapshot.refs().orElseThrow().values());
+        }
+
+        private boolean hasObjects(Iterable<String> objectIds)
+        {
             try {
-                for (String id : snapshot.refs().orElseThrow().values()) {
+                for (String id : objectIds) {
                     if (!repository.getObjectDatabase().has(ObjectId.fromString(id))) {
                         return false;
                     }
                 }
             }
-            catch (IOException _) {
+            catch (IOException | IllegalArgumentException _) {
                 // fetch again, and fail when reading the repository if it's broken
                 return false;
             }

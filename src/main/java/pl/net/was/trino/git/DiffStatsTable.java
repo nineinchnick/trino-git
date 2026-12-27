@@ -120,6 +120,7 @@ public class DiffStatsTable
         {
             this.paths = paths.map(ImmutableSet::copyOf);
             revWalk = new RevWalk(repository);
+            revWalk.setRetainBody(false);
             reader = repository.newObjectReader();
             formatter = new DiffFormatter(NullOutputStream.INSTANCE);
             try {

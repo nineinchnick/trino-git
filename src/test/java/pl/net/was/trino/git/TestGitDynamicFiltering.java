@@ -70,4 +70,18 @@ public class TestGitDynamicFiltering
                 queryStats -> assertThat(queryStats.getPhysicalInputPositions()).isEqualTo(expectedPositions),
                 result -> assertThat(result.getRowCount()).isEqualTo(1));
     }
+
+    @Test
+    public void testDynamicFilterOnPathName()
+    {
+        assertQueryStats(
+                getSession(),
+                """
+                SELECT t.commit_id
+                FROM git.default.trees t
+                JOIN (VALUES ('missing.txt')) AS f(path) ON t.path_name = f.path
+                """,
+                queryStats -> assertThat(queryStats.getPhysicalInputPositions()).isEqualTo(0),
+                result -> assertThat(result.getRowCount()).isEqualTo(0));
+    }
 }

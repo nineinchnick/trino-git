@@ -71,7 +71,8 @@ public class TestGitSplitManager
         assertThat(splits).hasSize(3);
         assertThat(splits).extracting(split -> split.commitIds().orElseThrow().size()).containsExactly(3, 3, 2);
         assertThat(splits.stream().flatMap(split -> split.commitIds().orElseThrow().stream()).distinct()).hasSize(8);
-        // all splits read the same snapshot
+        // commit-chunked splits omit the full refs map so it is not duplicated across every split
+        assertThat(splits).allSatisfy(split -> assertThat(split.snapshot().refs()).isEmpty());
         assertThat(splits.stream().map(GitSplit::snapshot).distinct()).hasSize(1);
     }
 

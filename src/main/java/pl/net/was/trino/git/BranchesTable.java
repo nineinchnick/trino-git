@@ -55,6 +55,7 @@ public class BranchesTable
     public RowIterator<Branch> read(Git repo, List<Ref> refs, Optional<List<String>> ids, Optional<List<String>> paths)
     {
         RevWalk walk = new RevWalk(repo.getRepository());
+        walk.setRetainBody(false);
         Optional<RevCommit> head;
         try {
             head = getCommit(walk, refs.stream().filter(ref -> ref.getName().equals(HEAD)).findFirst());

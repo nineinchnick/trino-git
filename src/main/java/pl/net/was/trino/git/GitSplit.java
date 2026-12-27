@@ -27,7 +27,7 @@ import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
 import static java.util.Objects.requireNonNull;
 
-public record GitSplit(SchemaTableName table, Optional<List<String>> commitIds, Snapshot snapshot)
+public record GitSplit(SchemaTableName table, Optional<List<String>> commitIds, Optional<List<String>> paths, Snapshot snapshot)
         implements ConnectorSplit
 {
     private static final int INSTANCE_SIZE = instanceSize(GitSplit.class);
@@ -36,7 +36,13 @@ public record GitSplit(SchemaTableName table, Optional<List<String>> commitIds, 
     {
         requireNonNull(table, "table is null");
         commitIds = requireNonNull(commitIds, "commitIds is null").map(ImmutableList::copyOf);
+        paths = requireNonNull(paths, "paths is null").map(ImmutableList::copyOf);
         requireNonNull(snapshot, "snapshot is null");
+    }
+
+    public GitSplit(SchemaTableName table, Optional<List<String>> commitIds, Snapshot snapshot)
+    {
+        this(table, commitIds, Optional.empty(), snapshot);
     }
 
     // only used by the scheduler on the coordinator
@@ -54,6 +60,7 @@ public record GitSplit(SchemaTableName table, Optional<List<String>> commitIds, 
         return INSTANCE_SIZE
                 + table.getRetainedSizeInBytes()
                 + sizeOf(commitIds, ids -> estimatedSizeOf(ids, SizeOf::estimatedSizeOf))
+                + sizeOf(paths, values -> estimatedSizeOf(values, SizeOf::estimatedSizeOf))
                 + snapshot.getRetainedSizeInBytes();
     }
 }

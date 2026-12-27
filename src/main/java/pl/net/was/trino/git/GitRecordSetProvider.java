@@ -24,6 +24,7 @@ import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.connector.RecordSet;
 
 import java.util.List;
+import java.util.Optional;
 
 import static java.util.Objects.requireNonNull;
 
@@ -53,6 +54,12 @@ public class GitRecordSetProvider
             handles.add((GitColumnHandle) handle);
         }
 
-        return new GitRecordSet(gitSplit, (GitTableHandle) table, handles.build(), repositoryManager.getRepository(gitSplit.table().getSchemaName(), gitSplit.snapshot()));
+        GitClient.Table gitTable = GitClient.Table.fromName(gitSplit.table().getTableName());
+        Optional<List<String>> requiredObjectIds = gitTable.isSplitByCommits() ? gitSplit.commitIds() : Optional.empty();
+        return new GitRecordSet(
+                gitSplit,
+                (GitTableHandle) table,
+                handles.build(),
+                repositoryManager.getRepository(gitSplit.table().getSchemaName(), gitSplit.snapshot(), requiredObjectIds));
     }
 }

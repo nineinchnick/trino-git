@@ -72,6 +72,7 @@ public class ObjectsTable
         private ObjectsIterator(Repository repository, List<Ref> refs, Optional<List<String>> objectIds)
         {
             walk = new ObjectWalk(repository);
+            walk.setRetainBody(false);
             this.objectIds = objectIds.map(List::iterator);
             if (objectIds.isPresent()) {
                 return;
