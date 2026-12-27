@@ -35,17 +35,16 @@ public interface GitTableReader<T>
     List<TableColumn<T>> getColumns();
 
     /**
-     * Reads the rows reachable from the refs, or only for the selected commits or objects, if any.
+     * Reads the rows matching the pushed-down filter.
      * Expensive values are read only when their column is read, and only until moving to the next row.
      */
-    RowIterator<T> read(Git repo, List<Ref> refs, Optional<List<String>> ids, Optional<List<String>> paths);
+    RowIterator<T> read(Git repo, List<Ref> refs, ScanFilter filter);
 
     default ConnectorPageSource createPageSource(
             List<GitColumnHandle> columnHandles,
             Git repo,
             List<Ref> refs,
-            Optional<List<String>> ids,
-            Optional<List<String>> paths,
+            ScanFilter filter,
             DynamicFilter dynamicFilter,
             MemoryContext memoryContext)
     {
@@ -58,9 +57,28 @@ public interface GitTableReader<T>
                 })
                 .collect(toImmutableList());
         return new GitPageSource<>(
-                read(repo, refs, ids, paths),
+                read(repo, refs, filter),
                 selected.stream().map(column -> column.column().type()).collect(toImmutableList()),
                 selected.stream().map(TableColumn::writer).collect(toImmutableList()),
+                dynamicFilter,
+                memoryContext,
+                filter.limit());
+    }
+
+    default ConnectorPageSource createPageSource(
+            List<GitColumnHandle> columnHandles,
+            Git repo,
+            List<Ref> refs,
+            Optional<List<String>> ids,
+            Optional<List<String>> paths,
+            DynamicFilter dynamicFilter,
+            MemoryContext memoryContext)
+    {
+        return createPageSource(
+                columnHandles,
+                repo,
+                refs,
+                ScanFilter.builder().setIds(ids).setPaths(paths).build(),
                 dynamicFilter,
                 memoryContext);
     }

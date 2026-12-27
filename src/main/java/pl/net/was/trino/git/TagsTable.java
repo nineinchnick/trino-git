@@ -59,11 +59,12 @@ public class TagsTable
     }
 
     @Override
-    public RowIterator<Tag> read(Git repo, List<Ref> refs, Optional<List<String>> ids, Optional<List<String>> paths)
+    public RowIterator<Tag> read(Git repo, List<Ref> refs, ScanFilter filter)
     {
         RevWalk walk = new RevWalk(repo.getRepository());
         Iterator<Ref> tags = refs.stream()
                 .filter(ref -> ref.getName().startsWith(R_TAGS))
+                .filter(ref -> filter.refNames().map(names -> names.contains(ref.getName())).orElse(true))
                 .sorted(Comparator.comparing(Ref::getName))
                 .iterator();
         return RowIterator.of(tags, tag -> new Tag(tag, Suppliers.memoize(() -> readTarget(walk, tag))), walk::close);

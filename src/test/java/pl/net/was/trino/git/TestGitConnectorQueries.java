@@ -69,7 +69,7 @@ final class TestGitConnectorQueries
                         """
                         VALUES
                             ('branches', 'BASE TABLE'),
-                            ('commit_stats', 'VIEW'),
+                            ('commit_stats', 'BASE TABLE'),
                             ('commits', 'BASE TABLE'),
                             ('diff_stats', 'BASE TABLE'),
                             ('idents', 'BASE TABLE'),
@@ -93,7 +93,7 @@ final class TestGitConnectorQueries
         assertThat(query("SELECT comment FROM information_schema.columns WHERE table_name = 'commits' AND column_name = 'message'"))
                 .skippingTypesCheck()
                 .matches("VALUES 'Full commit message'");
-        assertThat(query("SELECT count(*) FROM information_schema.columns WHERE table_schema = 'default' AND table_name != 'commit_stats' AND comment IS NULL"))
+        assertThat(query("SELECT count(*) FROM information_schema.columns WHERE table_schema = 'default' AND comment IS NULL"))
                 .matches("VALUES BIGINT '0'");
     }
 
@@ -150,6 +150,62 @@ final class TestGitConnectorQueries
                 .matches("VALUES '%s'".formatted(DELETED));
         assertThat(query("SELECT count(*) FROM diff_stats WHERE path_name IS NULL OR path_name = '%s'".formatted(README)))
                 .matches("SELECT count(*) FROM diff_stats WHERE coalesce(path_name, '') IN ('', '%s')".formatted(README));
+    }
+
+    @Test
+    void testExtendedPushdownsAndLimit()
+    {
+        long totalTreeRows = (long) computeScalar("SELECT count(*) FROM trees");
+        // depth pushdown skips subdirectories
+        assertQueryStats(
+                getSession(),
+                "SELECT count(*) FROM trees WHERE depth = 0",
+                queryStats -> assertThat(queryStats.getPhysicalInputPositions()).isLessThan(totalTreeRows),
+                _ -> {});
+        assertThat(query("SELECT count(*) FROM trees WHERE depth = 0"))
+                .matches("SELECT count(*) FROM trees WHERE depth + 0 = 0");
+
+        // path prefix LIKE pushdown prunes unrelated directories
+        assertQueryStats(
+                getSession(),
+                "SELECT count(*) FROM trees WHERE path_name LIKE 'docs/%'",
+                queryStats -> assertThat(queryStats.getPhysicalInputPositions()).isLessThan(totalTreeRows),
+                _ -> {});
+        assertThat(query("SELECT path_name FROM trees WHERE path_name LIKE 'docs/%'"))
+                .matches("SELECT path_name FROM trees WHERE path_name || '' LIKE 'docs/%'");
+
+        // branch and tag name pushdown
+        assertQueryStats(
+                getSession(),
+                "SELECT name FROM branches WHERE name = 'refs/heads/main'",
+                queryStats -> assertThat(queryStats.getPhysicalInputPositions()).isEqualTo(1),
+                _ -> {});
+        assertQueryStats(
+                getSession(),
+                "SELECT name FROM tags WHERE name = 'refs/tags/v1.0'",
+                queryStats -> assertThat(queryStats.getPhysicalInputPositions()).isEqualTo(1),
+                _ -> {});
+
+        // diff_stats change_type pushdown
+        assertQueryStats(
+                getSession(),
+                "SELECT path_name FROM diff_stats WHERE change_type = 'renamed'",
+                queryStats -> assertThat(queryStats.getPhysicalInputPositions()).isEqualTo(1),
+                _ -> {});
+
+        // limit pushdown on commits stops commit walk early
+        assertQueryStats(
+                getSession(),
+                "SELECT object_id FROM commits LIMIT 2",
+                queryStats -> assertThat(queryStats.getPhysicalInputPositions()).isEqualTo(2),
+                result -> assertThat(result.getRowCount()).isEqualTo(2));
+
+        // commit_stats is a native table supporting object_id pushdown
+        assertQueryStats(
+                getSession(),
+                "SELECT changed_files FROM commit_stats WHERE object_id = '%s'".formatted(id(repository.getEmptyCommit())),
+                queryStats -> assertThat(queryStats.getPhysicalInputPositions()).isEqualTo(1),
+                _ -> {});
     }
 
     @Test

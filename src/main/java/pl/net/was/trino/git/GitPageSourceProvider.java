@@ -73,8 +73,21 @@ public class GitPageSourceProvider
 
         Optional<List<String>> paths = gitSplit.paths().or(() -> gitTable.getPathColumn()
                 .flatMap(pathColumn -> GitMetadata.getPaths(gitTableHandle.constraint(), pathColumn)));
+        GitMetadata.CommitTimeBounds commitTimeBounds = GitMetadata.getCommitTimeBounds(gitTableHandle.constraint());
+        ScanFilter filter = ScanFilter.builder()
+                .setIds(commitIds)
+                .setPaths(paths)
+                .setPathPrefix(gitTable.getPathColumn().flatMap(pathColumn -> GitMetadata.getPathPrefix(gitTableHandle.constraint(), pathColumn)))
+                .setMaxDepth(GitMetadata.getMaxDepth(gitTableHandle.constraint()))
+                .setChangeTypes(GitMetadata.getChangeTypes(gitTableHandle.constraint()))
+                .setOldPaths(GitMetadata.getPaths(gitTableHandle.constraint(), "old_path_name"))
+                .setRefNames(GitMetadata.getRefNames(gitTableHandle.constraint()))
+                .setMinCommitEpochSeconds(commitTimeBounds.minEpochSeconds())
+                .setMaxCommitEpochSeconds(commitTimeBounds.maxEpochSeconds())
+                .setLimit(gitTableHandle.limit())
+                .build();
         List<Ref> refs = readRefs(gitSplit, repo, commitIds);
-        return gitTable.getReader().createPageSource(handles.build(), repo, refs, commitIds, paths, dynamicFilter, memoryContext);
+        return gitTable.getReader().createPageSource(handles.build(), repo, refs, filter, dynamicFilter, memoryContext);
     }
 
     private static List<Ref> readRefs(GitSplit split, Git repo, Optional<List<String>> commitIds)

@@ -53,7 +53,7 @@ public class BranchesTable
     }
 
     @Override
-    public RowIterator<Branch> read(Git repo, List<Ref> refs, Optional<List<String>> ids, Optional<List<String>> paths)
+    public RowIterator<Branch> read(Git repo, List<Ref> refs, ScanFilter filter)
     {
         RevWalk walk = new RevWalk(repo.getRepository());
         walk.setRetainBody(false);
@@ -67,6 +67,7 @@ public class BranchesTable
         }
         Iterator<Ref> branches = refs.stream()
                 .filter(ref -> ref.getName().startsWith(R_HEADS))
+                .filter(ref -> filter.refNames().map(names -> names.contains(ref.getName())).orElse(true))
                 .sorted(Comparator.comparing(Ref::getName))
                 .iterator();
         return RowIterator.of(branches, branch -> new Branch(branch, Suppliers.memoize(() -> isMerged(walk, branch, head))), walk::close);

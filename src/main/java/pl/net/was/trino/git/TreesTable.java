@@ -38,7 +38,7 @@ import java.io.IOException;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.function.Supplier;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -111,9 +111,9 @@ public class TreesTable
     }
 
     @Override
-    public RowIterator<TreeEntry> read(Git repo, List<Ref> refs, Optional<List<String>> ids, Optional<List<String>> paths)
+    public RowIterator<TreeEntry> read(Git repo, List<Ref> refs, ScanFilter filter)
     {
-        return new TreesIterator(repo.getRepository(), refs, ids, paths);
+        return new TreesIterator(repo.getRepository(), refs, filter);
     }
 
     private static final class TreesIterator
@@ -122,27 +122,37 @@ public class TreesTable
     {
         private final RevWalk revWalk;
         private final TreeWalk treeWalk;
+        private final OptionalInt maxDepth;
         private Iterator<RevCommit> commits;
         private RevCommit commit;
         private Slice commitId;
 
-        private TreesIterator(Repository repository, List<Ref> refs, Optional<List<String>> commitIds, Optional<List<String>> paths)
+        private TreesIterator(Repository repository, List<Ref> refs, ScanFilter filter)
         {
+            this.maxDepth = filter.maxDepth();
             revWalk = new RevWalk(repository);
             revWalk.setRetainBody(false);
             // subtrees are entered explicitly, to return directories before their contents
             treeWalk = new TreeWalk(repository);
             try {
-                commits = walkCommits(revWalk, refs, commitIds);
+                if (maxDepth.isPresent() && maxDepth.orElseThrow() < 0) {
+                    commits = Iterators.forArray();
+                    return;
+                }
+                commits = walkCommits(revWalk, refs, filter.ids());
                 treeWalk.setAttributesNodeProvider(NO_HOST_ATTRIBUTES);
                 // directories containing these paths are returned too, so the filter is not enforced
-                paths.map(TreesIterator::getValidPaths).ifPresent(validPaths -> {
+                if (filter.paths().isPresent()) {
+                    List<String> validPaths = getValidPaths(filter.paths().orElseThrow());
                     if (validPaths.isEmpty()) {
                         commits = Iterators.forArray();
                         return;
                     }
                     treeWalk.setFilter(PathFilterGroup.createFromStrings(validPaths));
-                });
+                }
+                else if (filter.pathPrefix().isPresent()) {
+                    treeWalk.setFilter(PathFilterGroup.createFromStrings(List.of(filter.pathPrefix().orElseThrow())));
+                }
             }
             catch (Throwable t) {
                 treeWalk.close();
@@ -155,7 +165,7 @@ public class TreesTable
         protected TreeEntry computeNext()
         {
             try {
-                if (commit != null && treeWalk.isSubtree()) {
+                if (commit != null && treeWalk.isSubtree() && (maxDepth.isEmpty() || treeWalk.getDepth() < maxDepth.orElseThrow())) {
                     treeWalk.enterSubtree();
                 }
                 // commits can have empty trees, like an orphan branch with an empty first commit

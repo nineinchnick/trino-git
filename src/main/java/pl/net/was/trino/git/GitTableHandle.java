@@ -17,9 +17,11 @@ import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.predicate.TupleDomain;
 
+import java.util.OptionalLong;
+
 import static java.util.Objects.requireNonNull;
 
-public record GitTableHandle(String schemaName, String tableName, TupleDomain<GitColumnHandle> constraint)
+public record GitTableHandle(String schemaName, String tableName, TupleDomain<GitColumnHandle> constraint, OptionalLong limit)
         implements ConnectorTableHandle
 {
     public GitTableHandle
@@ -27,6 +29,12 @@ public record GitTableHandle(String schemaName, String tableName, TupleDomain<Gi
         requireNonNull(schemaName, "schemaName is null");
         requireNonNull(tableName, "tableName is null");
         requireNonNull(constraint, "constraint is null");
+        requireNonNull(limit, "limit is null");
+    }
+
+    public GitTableHandle(String schemaName, String tableName, TupleDomain<GitColumnHandle> constraint)
+    {
+        this(schemaName, tableName, constraint, OptionalLong.empty());
     }
 
     public SchemaTableName toSchemaTableName()
@@ -37,6 +45,14 @@ public record GitTableHandle(String schemaName, String tableName, TupleDomain<Gi
     @Override
     public String toString()
     {
-        return schemaName + ":" + tableName;
+        StringBuilder builder = new StringBuilder();
+        builder.append(schemaName).append(':').append(tableName);
+        if (!constraint.isAll()) {
+            builder.append(" constraint=").append(constraint);
+        }
+        if (limit.isPresent()) {
+            builder.append(" limit=").append(limit.orElseThrow());
+        }
+        return builder.toString();
     }
 }

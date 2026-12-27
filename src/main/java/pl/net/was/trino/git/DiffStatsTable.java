@@ -89,9 +89,9 @@ public class DiffStatsTable
     }
 
     @Override
-    public RowIterator<Change> read(Git repo, List<Ref> refs, Optional<List<String>> ids, Optional<List<String>> paths)
+    public RowIterator<Change> read(Git repo, List<Ref> refs, ScanFilter filter)
     {
-        return new DiffsIterator(repo.getRepository(), refs, ids, paths);
+        return new DiffsIterator(repo.getRepository(), refs, filter);
     }
 
     private static Optional<String> getId(AbbreviatedObjectId id)
@@ -110,6 +110,9 @@ public class DiffStatsTable
             implements RowIterator<Change>
     {
         private final Optional<Set<String>> paths;
+        private final Optional<String> pathPrefix;
+        private final Optional<Set<String>> oldPaths;
+        private final Optional<Set<DiffEntry.ChangeType>> changeTypes;
         private final RevWalk revWalk;
         private final ObjectReader reader;
         private final DiffFormatter formatter;
@@ -119,15 +122,22 @@ public class DiffStatsTable
         private Slice commitId;
         private Optional<Slice> oldCommitId;
 
-        private DiffsIterator(Repository repository, List<Ref> refs, Optional<List<String>> commitIds, Optional<List<String>> paths)
+        private DiffsIterator(Repository repository, List<Ref> refs, ScanFilter filter)
         {
-            this.paths = paths.map(ImmutableSet::copyOf);
+            this.paths = filter.paths().map(ImmutableSet::copyOf);
+            this.pathPrefix = filter.pathPrefix().map(prefix -> prefix + "/");
+            this.oldPaths = filter.oldPaths().map(ImmutableSet::copyOf);
+            this.changeTypes = filter.changeTypes().map(DiffsIterator::parseChangeTypes);
             revWalk = new RevWalk(repository);
             revWalk.setRetainBody(false);
             reader = repository.newObjectReader();
             formatter = new DiffFormatter(NullOutputStream.INSTANCE);
             try {
-                commits = walkCommits(revWalk, refs, commitIds);
+                if (changeTypes.isPresent() && changeTypes.orElseThrow().isEmpty()) {
+                    commits = Iterators.forArray();
+                    return;
+                }
+                commits = walkCommits(revWalk, refs, filter.ids());
                 formatter.setRepository(repository);
                 formatter.setDetectRenames(true);
             }
@@ -137,6 +147,17 @@ public class DiffStatsTable
                 revWalk.close();
                 throw t;
             }
+        }
+
+        private static Set<DiffEntry.ChangeType> parseChangeTypes(Set<String> names)
+        {
+            ImmutableSet.Builder<DiffEntry.ChangeType> builder = ImmutableSet.builder();
+            for (Map.Entry<DiffEntry.ChangeType, Slice> entry : CHANGE_TYPES.entrySet()) {
+                if (names.contains(entry.getValue().toStringUtf8())) {
+                    builder.add(entry.getKey());
+                }
+            }
+            return builder.build();
         }
 
         @Override
@@ -187,7 +208,25 @@ public class DiffStatsTable
 
         private boolean isSelected(DiffEntry entry)
         {
-            return paths.map(selected -> selected.contains(entry.getNewPath()) || selected.contains(entry.getOldPath())).orElse(true);
+            if (changeTypes.isPresent() && !changeTypes.orElseThrow().contains(entry.getChangeType())) {
+                return false;
+            }
+            if (paths.isPresent()) {
+                Set<String> selected = paths.orElseThrow();
+                if (!selected.contains(entry.getNewPath()) && !selected.contains(entry.getOldPath())) {
+                    return false;
+                }
+            }
+            if (pathPrefix.isPresent()) {
+                String prefix = pathPrefix.orElseThrow();
+                if (!entry.getNewPath().startsWith(prefix) && !entry.getOldPath().startsWith(prefix)) {
+                    return false;
+                }
+            }
+            if (oldPaths.isPresent() && !oldPaths.orElseThrow().contains(entry.getOldPath())) {
+                return false;
+            }
+            return true;
         }
 
         private AbstractTreeIterator getTree(Optional<RevCommit> commit)

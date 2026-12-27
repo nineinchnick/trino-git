@@ -56,9 +56,9 @@ public class ObjectsTable
     }
 
     @Override
-    public RowIterator<Blob> read(Git repo, List<Ref> refs, Optional<List<String>> ids, Optional<List<String>> paths)
+    public RowIterator<Blob> read(Git repo, List<Ref> refs, ScanFilter filter)
     {
-        return new ObjectsIterator(repo.getRepository(), refs, ids);
+        return new ObjectsIterator(repo.getRepository(), refs, filter.ids());
     }
 
     private static final class ObjectsIterator

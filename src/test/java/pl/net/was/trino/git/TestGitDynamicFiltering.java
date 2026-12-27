@@ -48,9 +48,9 @@ public class TestGitDynamicFiltering
     }
 
     @Test
-    public void testNoDynamicFilterWhenTreesIsTheBuildSide()
+    public void testJoinReorderingWithTableStatistics()
     {
-        // without table statistics, joins are not reordered, so the right side is the build side
+        // with table statistics, Trino reorders commits JOIN trees so commits is the build side
         assertInputPositions(
                 """
                 SELECT t.path_name
@@ -58,8 +58,8 @@ public class TestGitDynamicFiltering
                 JOIN git.default.trees t ON t.commit_id = c.object_id
                 WHERE c.message = 'Commit changes to all files'
                 """,
-                // 2 commits and 2 trees
-                4);
+                // 2 commits and 1 of 2 trees
+                3);
     }
 
     private void assertInputPositions(String sql, long expectedPositions)
