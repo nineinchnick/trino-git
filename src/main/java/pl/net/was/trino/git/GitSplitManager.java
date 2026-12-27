@@ -440,6 +440,13 @@ public class GitSplitManager
             return new LazySplitSource(splits(table, compactSplitSnapshot, Optional.empty(), existingIds.iterator()), () -> {});
         }
         if (gitTable == GitClient.Table.FILES) {
+            if (table.pinnedCommitId().isPresent()) {
+                String pinnedId = table.pinnedCommitId().orElseThrow();
+                if (pinnedId.equals(ObjectId.zeroId().getName())) {
+                    return new FixedSplitSource(List.of());
+                }
+                return new FixedSplitSource(List.of(newSplit(table, Optional.of(List.of(pinnedId)), dynamicPaths, compactSplitSnapshot)));
+            }
             Repository repository = repositoryManager.getRepository(table.schemaName(), snapshot).getRepository();
             Optional<String> commitId = resolveFilesCommit(table.schemaName(), repository, snapshot, table.version());
             if (commitId.isEmpty()) {

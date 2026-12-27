@@ -35,6 +35,7 @@ public final class GitTableHandle
     private final OptionalLong limit;
     private final Optional<TableVersion> version;
     private final Optional<GitTableFunctionSpec> tableFunction;
+    private final Optional<String> pinnedCommitId;
 
     @JsonCreator
     GitTableHandle(
@@ -43,7 +44,8 @@ public final class GitTableHandle
             @JsonProperty("constraint") TupleDomain<GitColumnHandle> constraint,
             @JsonProperty("limit") OptionalLong limit,
             @JsonProperty("version") Optional<TableVersion> version,
-            @JsonProperty("tableFunction") Optional<GitTableFunctionSpec> tableFunction)
+            @JsonProperty("tableFunction") Optional<GitTableFunctionSpec> tableFunction,
+            @JsonProperty("pinnedCommitId") Optional<String> pinnedCommitId)
     {
         this.schemaName = requireNonNull(schemaName, "schemaName is null");
         this.tableName = requireNonNull(tableName, "tableName is null");
@@ -51,36 +53,42 @@ public final class GitTableHandle
         this.limit = requireNonNull(limit, "limit is null");
         this.version = version == null ? Optional.empty() : version;
         this.tableFunction = tableFunction == null ? Optional.empty() : tableFunction;
+        this.pinnedCommitId = pinnedCommitId == null ? Optional.empty() : pinnedCommitId;
     }
 
     public GitTableHandle(String schemaName, String tableName, TupleDomain<GitColumnHandle> constraint)
     {
-        this(schemaName, tableName, constraint, OptionalLong.empty(), Optional.empty(), Optional.empty());
+        this(schemaName, tableName, constraint, OptionalLong.empty(), Optional.empty(), Optional.empty(), Optional.empty());
     }
 
     GitTableHandle(String schemaName, String tableName, TupleDomain<GitColumnHandle> constraint, OptionalLong limit)
     {
-        this(schemaName, tableName, constraint, limit, Optional.empty(), Optional.empty());
+        this(schemaName, tableName, constraint, limit, Optional.empty(), Optional.empty(), Optional.empty());
     }
 
     public GitTableHandle withConstraint(TupleDomain<GitColumnHandle> newConstraint)
     {
-        return new GitTableHandle(schemaName, tableName, newConstraint, limit, version, tableFunction);
+        return new GitTableHandle(schemaName, tableName, newConstraint, limit, version, tableFunction, pinnedCommitId);
     }
 
     public GitTableHandle withLimit(OptionalLong newLimit)
     {
-        return new GitTableHandle(schemaName, tableName, constraint, newLimit, version, tableFunction);
+        return new GitTableHandle(schemaName, tableName, constraint, newLimit, version, tableFunction, pinnedCommitId);
     }
 
     public GitTableHandle withVersion(Optional<TableVersion> newVersion)
     {
-        return new GitTableHandle(schemaName, tableName, constraint, limit, newVersion, tableFunction);
+        return new GitTableHandle(schemaName, tableName, constraint, limit, newVersion, tableFunction, pinnedCommitId);
     }
 
     public GitTableHandle withTableFunction(Optional<GitTableFunctionSpec> newTableFunction)
     {
-        return new GitTableHandle(schemaName, tableName, constraint, limit, version, newTableFunction);
+        return new GitTableHandle(schemaName, tableName, constraint, limit, version, newTableFunction, pinnedCommitId);
+    }
+
+    public GitTableHandle withPinnedCommitId(Optional<String> newPinnedCommitId)
+    {
+        return new GitTableHandle(schemaName, tableName, constraint, limit, version, tableFunction, newPinnedCommitId);
     }
 
     @JsonProperty
@@ -119,6 +127,12 @@ public final class GitTableHandle
         return tableFunction;
     }
 
+    @JsonProperty
+    public Optional<String> pinnedCommitId()
+    {
+        return pinnedCommitId;
+    }
+
     public SchemaTableName toSchemaTableName()
     {
         return new SchemaTableName(schemaName, tableName);
@@ -138,13 +152,14 @@ public final class GitTableHandle
                 && constraint.equals(other.constraint)
                 && limit.equals(other.limit)
                 && version.equals(other.version)
-                && tableFunction.equals(other.tableFunction);
+                && tableFunction.equals(other.tableFunction)
+                && pinnedCommitId.equals(other.pinnedCommitId);
     }
 
     @Override
     public int hashCode()
     {
-        return Objects.hash(schemaName, tableName, constraint, limit, version, tableFunction);
+        return Objects.hash(schemaName, tableName, constraint, limit, version, tableFunction, pinnedCommitId);
     }
 
     @Override
@@ -157,6 +172,9 @@ public final class GitTableHandle
         }
         if (version.isPresent()) {
             builder.append('@').append(version.orElseThrow());
+        }
+        if (pinnedCommitId.isPresent()) {
+            builder.append('#').append(pinnedCommitId.orElseThrow());
         }
         if (!constraint.isAll()) {
             builder.append(" constraint=").append(constraint);

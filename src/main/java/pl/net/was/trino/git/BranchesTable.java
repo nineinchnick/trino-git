@@ -15,6 +15,7 @@ package pl.net.was.trino.git;
 
 import com.google.common.base.Suppliers;
 import io.trino.spi.TrinoException;
+import io.trino.spi.type.RowType;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.Ref;
@@ -40,12 +41,23 @@ import static pl.net.was.trino.git.ColumnValues.writeBoolean;
 import static pl.net.was.trino.git.ColumnValues.writeOptionalBoolean;
 import static pl.net.was.trino.git.ColumnValues.writeOptionalInt;
 import static pl.net.was.trino.git.ColumnValues.writeString;
+import static pl.net.was.trino.git.ColumnValues.writeVarcharRow;
 import static pl.net.was.trino.git.GitErrorCode.GIT_READ_ERROR;
 import static pl.net.was.trino.git.TableColumn.column;
 
 public class BranchesTable
         implements GitTableReader<BranchesTable.Branch>
 {
+    static final RowType MERGE_ROW_ID_TYPE = RowType.from(List.of(
+            RowType.field("name", VARCHAR),
+            RowType.field("object_id", VARCHAR)));
+
+    private static final TableColumn<Branch> MERGE_ROW_ID_COLUMN = column(
+            MERGE_ROW_ID_COLUMN_NAME,
+            MERGE_ROW_ID_TYPE,
+            "Merge row identity",
+            (branch, out) -> writeVarcharRow(out, branch.ref().getName(), branch.ref().getObjectId().getName()));
+
     private static final List<TableColumn<Branch>> COLUMNS = List.of(
             column("object_id", VARCHAR, "Id of the commit the branch points to", (branch, out) -> writeString(out, branch.ref().getObjectId().getName())),
             column("name", VARCHAR, "Full ref name, like refs/heads/main", (branch, out) -> writeString(out, branch.ref().getName())),
@@ -67,6 +79,12 @@ public class BranchesTable
     public List<TableColumn<Branch>> getColumns()
     {
         return COLUMNS;
+    }
+
+    @Override
+    public Optional<TableColumn<Branch>> getMergeRowIdColumn()
+    {
+        return Optional.of(MERGE_ROW_ID_COLUMN);
     }
 
     @Override

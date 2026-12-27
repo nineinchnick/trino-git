@@ -19,6 +19,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterators;
 import io.airlift.slice.Slice;
+import io.airlift.slice.Slices;
 import io.trino.spi.TrinoException;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.TypeManager;
@@ -137,7 +138,7 @@ public class TreesTable
                 column("depth", INTEGER, "Number of parent directories of the file", (entry, out) -> writeInt(out, entry.depth())));
     }
 
-    public record TreeEntry(Slice commitId, FileMode fileMode, int mode, Slice objectId, Slice fileName, String pathName, int depth, Supplier<Map<String, String>> attributes) {}
+    public record TreeEntry(Slice commitId, FileMode fileMode, int mode, Slice objectId, Slice fileName, String pathName, Slice rawPath, int depth, Supplier<Map<String, String>> attributes) {}
 
     static boolean matchesPathTargets(String path, byte[] fullPathBytes, boolean isSubtree, List<String> targets)
     {
@@ -369,6 +370,7 @@ public class TreesTable
                             entry.objectIdSlice(),
                             entry.nameSlice(),
                             path,
+                            Slices.wrappedBuffer(fullPathBytes),
                             frame.depth(),
                             attributes);
                 }

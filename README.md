@@ -489,7 +489,7 @@ Cache repository refs, bounded reachability and ancestry indexes, and scalar res
 
 # Session Properties
 
-Write behavior can be configured per Trino session via `SET SESSION git.<property> = <value>` (used by upcoming SQL DML in `#331` and write procedures in `#332`):
+Write behavior can be configured per Trino session via `SET SESSION git.<property> = <value>`:
 
 | Property                   | Type      | Description                                                                                                                                      | Default                                             |
 |----------------------------|-----------|--------------------------------------------------------------------------------------------------------------------------------------------------|-----------------------------------------------------|
@@ -501,6 +501,39 @@ Write behavior can be configured per Trino session via `SET SESSION git.<propert
 | `allow_empty_commit`       | `boolean` | Allow creating a commit with no tree changes.                                                                                                    | `false`                                             |
 | `create_branch_if_missing` | `boolean` | Create the target branch if it does not exist yet.                                                                                               | `false`                                             |
 | `allow_force_update`       | `boolean` | Allow non-fast-forward ref updates and force-with-lease pushes when `git.allow-force-push=true`.                                                 | `false`                                             |
+
+# SQL DML (Write Operations)
+
+When both `git.allow-writes=true` and repository `writable=true` are enabled, the connector supports standard Trino SQL DML on the following tables:
+
+* **`branches`** (`INSERT`, `UPDATE`, `DELETE`, `MERGE`):
+  * `INSERT INTO git.default.branches (name, object_id)` creates new branches (short names or `refs/heads/...`) and fails if a branch already exists.
+  * `UPDATE git.default.branches SET object_id = ... WHERE ...` advances branches fast-forward only unless both `git.allow-force-push=true` and `SET SESSION git.allow_force_update = true` are set.
+  * `DELETE FROM git.default.branches WHERE ...` deletes matching branches atomically while enforcing `git.protected-branches`.
+* **`tags`** (`INSERT`, `UPDATE`, `DELETE`, `MERGE`):
+  * `INSERT INTO git.default.tags (name, object_id[, message, tagger_name, tagger_email, tag_time])` creates lightweight tags (`message IS NULL`) or annotated tags (`message IS NOT NULL`).
+  * `UPDATE` is rejected unless both `git.allow-force-push=true` and `SET SESSION git.allow_force_update = true` are set.
+  * `DELETE FROM git.default.tags WHERE ...` deletes matching tags atomically.
+* **`notes`** (`INSERT`, `UPDATE`, `DELETE`, `MERGE`):
+  * Mutates `NoteMap` entries (`note_ref` defaults to `refs/notes/commits`) and creates a commit on each modified `refs/notes/*` ref (respecting `git.commit_message` and `git.allow-auto-commit-message`). Only commit-backed (or new) notes refs are supported.
+  * For `remote_clone` repositories, include `+refs/notes/*:refs/notes/*` in `git.fetch-refspecs`.
+* **`files`** (`INSERT`, `UPDATE`, `DELETE`, `MERGE`):
+  * Each non-empty DML statement produces **one atomic Git commit** on `git.branch` (or symbolic `HEAD`) with `git.commit_message` and compare-and-swap ref updates:
+    ```sql
+    SET SESSION git.branch = 'refs/heads/bot/bump-versions';
+    SET SESSION git.commit_message = 'Bump dependency versions';
+
+    UPDATE git.default.files
+    SET text = replace(text, '<version>1.0</version>', '<version>2.0</version>')
+    WHERE path LIKE '%/pom.xml';
+    ```
+  * Supports `path`, `mode` (`100644`/`100755`/`120000`), `file_mode` (`file`/`executable`/`symlink`), binary `contents`, and UTF-8 `text`. Renames, path swaps, and mode-only updates preserve existing blob objects.
+  * Zero-row statements are no-ops and do not create a commit. Statements that leave the tree unchanged require `SET SESSION git.allow_empty_commit = true`. Creating a missing branch (`create_branch_if_missing = true`) starts from an empty tree (orphan commit). Historical `FOR VERSION AS OF` / `FOR TIMESTAMP AS OF` snapshots, non-UTF-8 raw filenames, submodules (`160000`), and `UPDATE`/`DELETE`/`MERGE` on a `remote_clone` branch with unpushed pending writes are rejected.
+* **`objects` and `commits`** (`INSERT` only, plumbing workflows):
+  * `INSERT INTO git.default.objects (contents)` (or `(text)`) writes blobs directly to the object database.
+  * `INSERT INTO git.default.commits (tree_id, parents, message, ...)` creates orphan (`ARRAY[]`), single-parent, or merge commits directly.
+  * Standard SQL `INSERT` returns only row counts (not generated object IDs). Blob IDs are deterministic SHA-1 hashes matching `git hash-object`; commit IDs are deterministic when `author_*`/`committer_*` fields and timestamps are specified explicitly and `git.include-query-id-trailer=false`.
+  * Because Git cannot push unreferenced objects without a ref, `remote_clone` repositories require `SET SESSION git.push = false` (staging objects locally until a subsequent branch or tag write references and pushes them); `local_direct` repositories write directly into the local object database.
 
 # Procedures
 

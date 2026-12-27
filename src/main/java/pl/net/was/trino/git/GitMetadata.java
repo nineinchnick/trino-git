@@ -21,7 +21,10 @@ import io.airlift.slice.Slice;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ColumnMetadata;
+import io.trino.spi.connector.ConnectorInsertTableHandle;
+import io.trino.spi.connector.ConnectorMergeTableHandle;
 import io.trino.spi.connector.ConnectorMetadata;
+import io.trino.spi.connector.ConnectorOutputMetadata;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.ConnectorTableMetadata;
@@ -32,9 +35,12 @@ import io.trino.spi.connector.ConstraintApplicationResult;
 import io.trino.spi.connector.LimitApplicationResult;
 import io.trino.spi.connector.PointerType;
 import io.trino.spi.connector.RelationColumnsMetadata;
+import io.trino.spi.connector.RetryMode;
+import io.trino.spi.connector.RowChangeParadigm;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.TableFunctionApplicationResult;
 import io.trino.spi.connector.TableNotFoundException;
+import io.trino.spi.connector.WriterScalingOptions;
 import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.FunctionDependencyDeclaration;
 import io.trino.spi.function.FunctionId;
@@ -44,6 +50,7 @@ import io.trino.spi.function.table.ConnectorTableFunctionHandle;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.statistics.ComputedStatistics;
 import io.trino.spi.statistics.TableStatistics;
 import io.trino.spi.type.LongTimestamp;
 import io.trino.spi.type.LongTimestampWithTimeZone;
@@ -51,14 +58,40 @@ import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.VarcharType;
+import org.eclipse.jgit.lib.FileMode;
+import org.eclipse.jgit.lib.ObjectId;
+import pl.net.was.trino.git.GitWriteFragmentCodec.BranchAction;
+import pl.net.was.trino.git.GitWriteFragmentCodec.BranchFragmentMutation;
+import pl.net.was.trino.git.GitWriteFragmentCodec.CommitFragmentRecord;
+import pl.net.was.trino.git.GitWriteFragmentCodec.FileAction;
+import pl.net.was.trino.git.GitWriteFragmentCodec.FileFragmentMutation;
+import pl.net.was.trino.git.GitWriteFragmentCodec.NoteFragmentMutation;
+import pl.net.was.trino.git.GitWriteFragmentCodec.TagFragmentMutation;
+import pl.net.was.trino.git.GitWriter.AnnotatedTagSpec;
+import pl.net.was.trino.git.GitWriter.BranchHead;
+import pl.net.was.trino.git.GitWriter.CommitInsertRequest;
+import pl.net.was.trino.git.GitWriter.CommitRequest;
+import pl.net.was.trino.git.GitWriter.FileChange;
+import pl.net.was.trino.git.GitWriter.NoteBatchRequest;
+import pl.net.was.trino.git.GitWriter.NoteMutation;
+import pl.net.was.trino.git.GitWriter.ObjectInsertRequest;
+import pl.net.was.trino.git.GitWriter.PlumbingCommitSpec;
+import pl.net.was.trino.git.GitWriter.RefBatchEntry;
+import pl.net.was.trino.git.GitWriter.RefBatchRequest;
+import pl.net.was.trino.git.GitWriter.TagBatchRequest;
+import pl.net.was.trino.git.GitWriter.TagMutation;
 
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -70,29 +103,47 @@ import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.MoreCollectors.onlyElement;
 import static io.trino.spi.StandardErrorCode.INVALID_ARGUMENTS;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
+import static io.trino.spi.connector.RowChangeParadigm.CHANGE_ONLY_UPDATED_COLUMNS;
 import static io.trino.spi.type.DateTimeEncoding.unpackMillisUtc;
 import static io.trino.spi.type.DateType.DATE;
 import static java.lang.Math.floorDiv;
 import static java.util.Objects.requireNonNull;
+import static pl.net.was.trino.git.GitErrorCode.GIT_CONFLICT;
 
 public class GitMetadata
         implements ConnectorMetadata
 {
     private static final Predicate<String> OBJECT_ID = Pattern.compile("[0-9a-f]{40}").asMatchPredicate();
+    private static final Set<String> BRANCH_UPDATABLE_COLUMNS = Set.of("object_id");
+    private static final Set<String> TAG_UPDATABLE_COLUMNS = Set.of("object_id", "message", "tagger_name", "tagger_email", "tag_time");
+    private static final Set<String> NOTE_UPDATABLE_COLUMNS = Set.of("contents");
+    private static final Set<String> FILE_UPDATABLE_COLUMNS = Set.of("path", "mode", "file_mode", "contents", "text");
 
     private final GitClient gitClient;
     private final List<String> schemaNames;
     private final Optional<GitTableStatistics> tableStatistics;
+    private final Optional<GitRepositoryManager> repositoryManager;
+    private final Optional<GitWriteGuard> writeGuard;
+    private final Optional<GitWriter> gitWriter;
 
     @Inject
-    public GitMetadata(GitClient gitClient, GitTableStatistics tableStatistics)
+    public GitMetadata(
+            GitClient gitClient,
+            GitTableStatistics tableStatistics,
+            GitRepositoryManager repositoryManager,
+            GitWriteGuard writeGuard,
+            GitWriter gitWriter)
     {
         this.gitClient = requireNonNull(gitClient, "client is null");
         this.schemaNames = List.copyOf(gitClient.getSchemaNames());
         this.tableStatistics = Optional.of(requireNonNull(tableStatistics, "tableStatistics is null"));
+        this.repositoryManager = Optional.of(requireNonNull(repositoryManager, "repositoryManager is null"));
+        this.writeGuard = Optional.of(requireNonNull(writeGuard, "writeGuard is null"));
+        this.gitWriter = Optional.of(requireNonNull(gitWriter, "gitWriter is null"));
     }
 
     GitMetadata(GitClient gitClient)
@@ -100,6 +151,9 @@ public class GitMetadata
         this.gitClient = requireNonNull(gitClient, "client is null");
         this.schemaNames = List.copyOf(gitClient.getSchemaNames());
         this.tableStatistics = Optional.empty();
+        this.repositoryManager = Optional.empty();
+        this.writeGuard = Optional.empty();
+        this.gitWriter = Optional.empty();
     }
 
     @Override
@@ -310,9 +364,555 @@ public class GitMetadata
             throw new TableNotFoundException(table.toSchemaTableName());
         }
         String columnName = ((GitColumnHandle) columnHandle).columnName();
+        if (GitTableReader.MERGE_ROW_ID_COLUMN_NAME.equals(columnName) && table.tableFunction().isEmpty()) {
+            GitClient.Table tableKind = GitClient.Table.fromName(table.tableName());
+            Optional<TableColumn<?>> rowIdColumn = gitClient.getReader(tableKind).getMergeRowIdColumn().map(col -> col);
+            if (rowIdColumn.isPresent()) {
+                return ColumnMetadata.builder()
+                        .setName(rowIdColumn.orElseThrow().column().name())
+                        .setType(rowIdColumn.orElseThrow().column().type())
+                        .setHidden(true)
+                        .build();
+            }
+        }
         return gitTable.columnsMetadata().stream()
                 .filter(column -> column.getName().equals(columnName))
                 .collect(onlyElement());
+    }
+
+    @Override
+    public boolean supportsMissingColumnsOnInsert()
+    {
+        return true;
+    }
+
+    @Override
+    public WriterScalingOptions getInsertWriterScalingOptions(ConnectorSession session, ConnectorTableHandle tableHandle)
+    {
+        return WriterScalingOptions.DISABLED;
+    }
+
+    @Override
+    public ConnectorInsertTableHandle beginInsert(ConnectorSession session, ConnectorTableHandle tableHandle, List<ColumnHandle> columns, RetryMode retryMode)
+    {
+        GitTableHandle handle = (GitTableHandle) tableHandle;
+        GitWriter writer = requireWriter();
+        GitWriteGuard guard = requireWriteGuard();
+        GitRepositoryManager manager = requireRepositoryManager();
+
+        guard.validateRetryMode(retryMode);
+        if (handle.tableFunction().isPresent()) {
+            throw new TrinoException(NOT_SUPPORTED, "Cannot INSERT into table function output");
+        }
+        if (handle.version().isPresent()) {
+            throw new TrinoException(NOT_SUPPORTED, "Cannot INSERT into a time-travel snapshot of table '%s'".formatted(handle.tableName()));
+        }
+        GitClient.Table gitTable = GitClient.Table.fromName(handle.tableName());
+        if (!isInsertableTable(gitTable)) {
+            throw new TrinoException(NOT_SUPPORTED, "Table '%s' does not support INSERT".formatted(gitTable.getName()));
+        }
+
+        RepositorySpec spec = manager.getRepositorySpec(handle.schemaName());
+        guard.requireWritable(spec);
+        boolean push = guard.resolvePush(session, spec);
+
+        List<GitColumnHandle> inputColumns = columns.stream()
+                .map(GitColumnHandle.class::cast)
+                .collect(toImmutableList());
+        validateRequiredInsertColumns(gitTable, inputColumns);
+
+        GitInsertTableHandle.Builder builder = GitInsertTableHandle.builder(handle.schemaName(), handle.tableName())
+                .setInputColumns(inputColumns)
+                .setMaxWritePayloadBytes(guard.getMaxWritePayloadBytes());
+
+        if (gitTable == GitClient.Table.FILES) {
+            guard.formatCommitMessage(Optional.empty(), session, "Trino write");
+            BranchHead head = writer.captureBranchHead(
+                    handle.schemaName(),
+                    session,
+                    Optional.empty(),
+                    GitSessionProperties.isCreateBranchIfMissing(session));
+            builder.setTargetBranchRef(Optional.of(head.fullRefName()))
+                    .setExpectedOldOid(Optional.of(head.objectId().getName()));
+        }
+        else if (gitTable == GitClient.Table.NOTES) {
+            guard.formatCommitMessage(Optional.empty(), session, "Notes updated by Trino");
+        }
+        else if ((gitTable == GitClient.Table.OBJECTS || gitTable == GitClient.Table.COMMITS)
+                && spec.mode() == RepositoryMode.REMOTE_CLONE
+                && push) {
+            throw new TrinoException(
+                    INVALID_ARGUMENTS,
+                    "Cannot push unreferenced %s without a ref in remote_clone repository '%s' (set session property push=false to stage locally or use local_direct)".formatted(
+                            gitTable.getName(),
+                            handle.schemaName()));
+        }
+
+        return builder.build();
+    }
+
+    @Override
+    public Optional<ConnectorOutputMetadata> finishInsert(
+            ConnectorSession session,
+            ConnectorInsertTableHandle insertHandle,
+            List<ConnectorTableHandle> sourceTableHandles,
+            Collection<Slice> fragments,
+            Collection<ComputedStatistics> computedStatistics)
+    {
+        GitInsertTableHandle handle = (GitInsertTableHandle) insertHandle;
+        if (fragments.isEmpty()) {
+            return Optional.empty();
+        }
+        GitWriter writer = requireWriter();
+        GitClient.Table gitTable = GitClient.Table.fromName(handle.tableName());
+        long maxPayload = handle.maxWritePayloadBytes();
+
+        switch (gitTable) {
+            case BRANCHES -> {
+                List<BranchFragmentMutation> mutations = GitWriteFragmentCodec.decodeBranches(fragments, maxPayload, GitWriter.MAX_CHANGES_PER_COMMIT);
+                applyBranchMutations(writer, handle.schemaName(), session, mutations);
+            }
+            case TAGS -> {
+                List<TagFragmentMutation> mutations = GitWriteFragmentCodec.decodeTags(fragments, maxPayload, GitWriter.MAX_CHANGES_PER_COMMIT);
+                applyTagMutations(writer, handle.schemaName(), session, mutations);
+            }
+            case NOTES -> {
+                List<NoteFragmentMutation> mutations = GitWriteFragmentCodec.decodeNotes(fragments, maxPayload, GitWriter.MAX_CHANGES_PER_COMMIT);
+                applyNoteMutations(writer, handle.schemaName(), session, mutations);
+            }
+            case FILES -> {
+                List<FileFragmentMutation> mutations = GitWriteFragmentCodec.decodeFiles(fragments, maxPayload, GitWriter.MAX_CHANGES_PER_COMMIT);
+                applyFileMutations(writer, handle.schemaName(), session, handle.targetBranchRef(), handle.expectedOldOid(), mutations);
+            }
+            case OBJECTS -> {
+                List<byte[]> blobs = GitWriteFragmentCodec.decodeObjects(fragments, maxPayload, GitWriter.MAX_CHANGES_PER_COMMIT);
+                writer.insertObjects(ObjectInsertRequest.builder(handle.schemaName(), session)
+                        .setBlobs(blobs)
+                        .build());
+            }
+            case COMMITS -> {
+                List<CommitFragmentRecord> records = GitWriteFragmentCodec.decodeCommits(fragments, maxPayload, GitWriter.MAX_CHANGES_PER_COMMIT);
+                applyCommitInserts(writer, handle.schemaName(), session, records);
+            }
+            default -> throw new TrinoException(NOT_SUPPORTED, "Table '%s' does not support INSERT".formatted(gitTable.getName()));
+        }
+        return Optional.empty();
+    }
+
+    @Override
+    public RowChangeParadigm getRowChangeParadigm(ConnectorSession session, ConnectorTableHandle tableHandle)
+    {
+        requireMergeableTable((GitTableHandle) tableHandle);
+        return CHANGE_ONLY_UPDATED_COLUMNS;
+    }
+
+    @Override
+    public ColumnHandle getMergeRowIdColumnHandle(ConnectorSession session, ConnectorTableHandle tableHandle)
+    {
+        GitClient.Table gitTable = requireMergeableTable((GitTableHandle) tableHandle);
+        TableColumn<?> rowIdColumn = gitClient.getReader(gitTable).getMergeRowIdColumn()
+                .orElseThrow(() -> new TrinoException(NOT_SUPPORTED, "Table '%s' does not support UPDATE, DELETE, or MERGE".formatted(gitTable.getName())));
+        return new GitColumnHandle(rowIdColumn.column().name(), rowIdColumn.column().type(), -1);
+    }
+
+    @Override
+    public ConnectorMergeTableHandle beginMerge(
+            ConnectorSession session,
+            ConnectorTableHandle tableHandle,
+            Map<Integer, Collection<ColumnHandle>> updateCaseColumns,
+            RetryMode retryMode)
+    {
+        GitTableHandle handle = (GitTableHandle) tableHandle;
+        GitWriter writer = requireWriter();
+        GitWriteGuard guard = requireWriteGuard();
+        GitRepositoryManager manager = requireRepositoryManager();
+
+        guard.validateRetryMode(retryMode);
+        GitClient.Table gitTable = requireMergeableTable(handle);
+
+        RepositorySpec spec = manager.getRepositorySpec(handle.schemaName());
+        guard.requireWritable(spec);
+        guard.resolvePush(session, spec);
+
+        Map<Integer, List<String>> updateCaseColumnNames = validateUpdateCaseColumns(gitTable, updateCaseColumns);
+        if (gitTable == GitClient.Table.TAGS && !updateCaseColumnNames.isEmpty()) {
+            guard.checkForceUpdateAllowed(true, GitSessionProperties.isAllowForceUpdate(session));
+        }
+
+        GitTableHandle effectiveTableHandle = handle;
+        Optional<String> targetBranchRef = Optional.empty();
+        Optional<String> expectedOldOid = Optional.empty();
+        if (gitTable == GitClient.Table.FILES) {
+            guard.formatCommitMessage(Optional.empty(), session, "Trino write");
+            BranchHead head = writer.captureBranchHeadForMerge(
+                    handle.schemaName(),
+                    session,
+                    GitSessionProperties.isCreateBranchIfMissing(session));
+            effectiveTableHandle = handle.withPinnedCommitId(Optional.of(head.objectId().getName()));
+            targetBranchRef = Optional.of(head.fullRefName());
+            expectedOldOid = Optional.of(head.objectId().getName());
+        }
+        else {
+            if (gitTable == GitClient.Table.NOTES) {
+                guard.formatCommitMessage(Optional.empty(), session, "Notes updated by Trino");
+            }
+            writer.prepareRefMerge(handle.schemaName());
+        }
+
+        List<GitColumnHandle> dataColumns = getColumnHandles(session, effectiveTableHandle).values().stream()
+                .map(GitColumnHandle.class::cast)
+                .collect(toImmutableList());
+        GitColumnHandle rowIdColumn = (GitColumnHandle) getMergeRowIdColumnHandle(session, effectiveTableHandle);
+
+        return GitMergeTableHandle.builder(effectiveTableHandle, rowIdColumn)
+                .setDataColumns(dataColumns)
+                .setUpdateCaseColumnNames(updateCaseColumnNames)
+                .setTargetBranchRef(targetBranchRef)
+                .setExpectedOldOid(expectedOldOid)
+                .setMaxWritePayloadBytes(guard.getMaxWritePayloadBytes())
+                .build();
+    }
+
+    @Override
+    public Optional<ConnectorOutputMetadata> finishMerge(
+            ConnectorSession session,
+            ConnectorMergeTableHandle mergeTableHandle,
+            List<ConnectorTableHandle> sourceTableHandles,
+            Collection<Slice> fragments,
+            Collection<ComputedStatistics> computedStatistics)
+    {
+        GitMergeTableHandle handle = (GitMergeTableHandle) mergeTableHandle;
+        if (fragments.isEmpty()) {
+            return Optional.empty();
+        }
+        GitWriter writer = requireWriter();
+        GitTableHandle tableHandle = handle.getTableHandle();
+        GitClient.Table gitTable = GitClient.Table.fromName(tableHandle.tableName());
+        long maxPayload = handle.maxWritePayloadBytes();
+
+        switch (gitTable) {
+            case BRANCHES -> {
+                List<BranchFragmentMutation> mutations = GitWriteFragmentCodec.decodeBranches(fragments, maxPayload, GitWriter.MAX_CHANGES_PER_COMMIT);
+                applyBranchMutations(writer, tableHandle.schemaName(), session, mutations);
+            }
+            case TAGS -> {
+                List<TagFragmentMutation> mutations = GitWriteFragmentCodec.decodeTags(fragments, maxPayload, GitWriter.MAX_CHANGES_PER_COMMIT);
+                applyTagMutations(writer, tableHandle.schemaName(), session, mutations);
+            }
+            case NOTES -> {
+                List<NoteFragmentMutation> mutations = GitWriteFragmentCodec.decodeNotes(fragments, maxPayload, GitWriter.MAX_CHANGES_PER_COMMIT);
+                applyNoteMutations(writer, tableHandle.schemaName(), session, mutations);
+            }
+            case FILES -> {
+                List<FileFragmentMutation> mutations = GitWriteFragmentCodec.decodeFiles(fragments, maxPayload, GitWriter.MAX_CHANGES_PER_COMMIT);
+                applyFileMutations(writer, tableHandle.schemaName(), session, handle.targetBranchRef(), handle.expectedOldOid(), mutations);
+            }
+            default -> throw new TrinoException(NOT_SUPPORTED, "Table '%s' does not support UPDATE, DELETE, or MERGE".formatted(gitTable.getName()));
+        }
+        return Optional.empty();
+    }
+
+    private GitWriter requireWriter()
+    {
+        return gitWriter.orElseThrow(() -> new TrinoException(NOT_SUPPORTED, "Write operations are not configured"));
+    }
+
+    private GitWriteGuard requireWriteGuard()
+    {
+        return writeGuard.orElseThrow(() -> new TrinoException(NOT_SUPPORTED, "Write operations are not configured"));
+    }
+
+    private GitRepositoryManager requireRepositoryManager()
+    {
+        return repositoryManager.orElseThrow(() -> new TrinoException(NOT_SUPPORTED, "Write operations are not configured"));
+    }
+
+    private static boolean isInsertableTable(GitClient.Table table)
+    {
+        return switch (table) {
+            case BRANCHES, TAGS, NOTES, FILES, OBJECTS, COMMITS -> true;
+            default -> false;
+        };
+    }
+
+    private static GitClient.Table requireMergeableTable(GitTableHandle handle)
+    {
+        if (handle.tableFunction().isPresent()) {
+            throw new TrinoException(NOT_SUPPORTED, "Cannot modify table function output");
+        }
+        if (handle.version().isPresent()) {
+            throw new TrinoException(NOT_SUPPORTED, "Cannot modify a time-travel snapshot of table '%s'".formatted(handle.tableName()));
+        }
+        GitClient.Table gitTable = GitClient.Table.fromName(handle.tableName());
+        return switch (gitTable) {
+            case BRANCHES, TAGS, NOTES, FILES -> gitTable;
+            case OBJECTS, COMMITS -> throw new TrinoException(NOT_SUPPORTED, "Table '%s' only supports INSERT".formatted(gitTable.getName()));
+            default -> throw new TrinoException(NOT_SUPPORTED, "Table '%s' does not support UPDATE, DELETE, or MERGE".formatted(gitTable.getName()));
+        };
+    }
+
+    private static void validateRequiredInsertColumns(GitClient.Table table, List<GitColumnHandle> inputColumns)
+    {
+        Set<String> names = inputColumns.stream()
+                .map(GitColumnHandle::columnName)
+                .collect(toImmutableSet());
+        switch (table) {
+            case BRANCHES -> {
+                if (!names.contains("object_id") || (!names.contains("name") && !names.contains("short_name"))) {
+                    throw new TrinoException(INVALID_ARGUMENTS, "INSERT into 'branches' requires 'object_id' and 'name' (or 'short_name')");
+                }
+            }
+            case TAGS -> {
+                if (!names.contains("name") || !names.contains("object_id")) {
+                    throw new TrinoException(INVALID_ARGUMENTS, "INSERT into 'tags' requires 'name' and 'object_id'");
+                }
+            }
+            case NOTES -> {
+                if (!names.contains("target_object_id") || !names.contains("contents")) {
+                    throw new TrinoException(INVALID_ARGUMENTS, "INSERT into 'notes' requires 'target_object_id' and 'contents'");
+                }
+            }
+            case FILES -> {
+                if (!names.contains("path") || (!names.contains("contents") && !names.contains("text"))) {
+                    throw new TrinoException(INVALID_ARGUMENTS, "INSERT into 'files' requires 'path' and either 'contents' or 'text'");
+                }
+            }
+            case OBJECTS -> {
+                if (!names.contains("contents") && !names.contains("text")) {
+                    throw new TrinoException(INVALID_ARGUMENTS, "INSERT into 'objects' requires either 'contents' or 'text'");
+                }
+            }
+            case COMMITS -> {
+                if (!names.contains("tree_id") || !names.contains("message")) {
+                    throw new TrinoException(INVALID_ARGUMENTS, "INSERT into 'commits' requires 'tree_id' and 'message'");
+                }
+            }
+            default -> throw new TrinoException(NOT_SUPPORTED, "Table '%s' does not support INSERT".formatted(table.getName()));
+        }
+    }
+
+    private static Map<Integer, List<String>> validateUpdateCaseColumns(
+            GitClient.Table table,
+            Map<Integer, Collection<ColumnHandle>> updateCaseColumns)
+    {
+        Set<String> allowed = switch (table) {
+            case BRANCHES -> BRANCH_UPDATABLE_COLUMNS;
+            case TAGS -> TAG_UPDATABLE_COLUMNS;
+            case NOTES -> NOTE_UPDATABLE_COLUMNS;
+            case FILES -> FILE_UPDATABLE_COLUMNS;
+            default -> Set.of();
+        };
+        Map<Integer, List<String>> result = new LinkedHashMap<>();
+        for (Map.Entry<Integer, Collection<ColumnHandle>> entry : updateCaseColumns.entrySet()) {
+            ImmutableList.Builder<String> colNames = ImmutableList.builder();
+            for (ColumnHandle columnHandle : entry.getValue()) {
+                String colName = ((GitColumnHandle) columnHandle).columnName();
+                if (!allowed.contains(colName)) {
+                    throw new TrinoException(
+                            NOT_SUPPORTED,
+                            "Column '%s' cannot be updated in table '%s'".formatted(colName, table.getName()));
+                }
+                colNames.add(colName);
+            }
+            result.put(entry.getKey(), colNames.build());
+        }
+        return result;
+    }
+
+    private static void applyBranchMutations(
+            GitWriter writer,
+            String schemaName,
+            ConnectorSession session,
+            List<BranchFragmentMutation> mutations)
+    {
+        if (mutations.isEmpty()) {
+            return;
+        }
+        List<RefBatchEntry> entries = new ArrayList<>(mutations.size());
+        for (BranchFragmentMutation mutation : mutations) {
+            RefBatchEntry.RefAction action = switch (mutation.action()) {
+                case INSERT -> RefBatchEntry.RefAction.CREATE;
+                case UPDATE -> RefBatchEntry.RefAction.UPDATE;
+                case DELETE -> RefBatchEntry.RefAction.DELETE;
+            };
+            RefBatchEntry.Builder entry = RefBatchEntry.builder(mutation.fullRefName(), action);
+            mutation.expectedOldOid().ifPresent(oid -> entry.setExpectedOldOid(ObjectId.fromString(oid)));
+            if (mutation.action() != BranchAction.DELETE) {
+                entry.setNewOid(ObjectId.fromString(mutation.newOid().orElseThrow()));
+            }
+            if (mutation.action() == BranchAction.UPDATE) {
+                entry.setAllowForce(true);
+            }
+            entries.add(entry.build());
+        }
+        writer.applyRefBatch(RefBatchRequest.builder(schemaName, session)
+                .setEntries(entries)
+                .build());
+    }
+
+    private static void applyTagMutations(
+            GitWriter writer,
+            String schemaName,
+            ConnectorSession session,
+            List<TagFragmentMutation> mutations)
+    {
+        if (mutations.isEmpty()) {
+            return;
+        }
+        List<TagMutation> tagMutations = new ArrayList<>(mutations.size());
+        for (TagFragmentMutation mutation : mutations) {
+            TagMutation.TagAction action = switch (mutation.action()) {
+                case CREATE -> TagMutation.TagAction.CREATE;
+                case UPDATE -> TagMutation.TagAction.UPDATE;
+                case DELETE -> TagMutation.TagAction.DELETE;
+            };
+            TagMutation.Builder builder = TagMutation.builder(mutation.fullRefName(), action);
+            mutation.expectedOldOid().ifPresent(oid -> builder.setExpectedOldOid(ObjectId.fromString(oid)));
+            mutation.explicitTargetOid().ifPresent(oid -> builder.setExplicitTargetOid(ObjectId.fromString(oid)));
+            if (mutation.annotated()) {
+                AnnotatedTagSpec.Builder tagSpec = AnnotatedTagSpec.builder(mutation.message().orElseThrow());
+                mutation.taggerName().ifPresent(tagSpec::setTaggerName);
+                mutation.taggerEmail().ifPresent(tagSpec::setTaggerEmail);
+                mutation.tagTimeMillis().ifPresent(millis -> tagSpec.setTagTime(Instant.ofEpochMilli(millis)));
+                mutation.tagZoneId().ifPresent(zone -> tagSpec.setTagZone(ZoneId.of(zone)));
+                builder.setAnnotatedTag(tagSpec.build());
+            }
+            tagMutations.add(builder.build());
+        }
+        writer.applyTagBatch(TagBatchRequest.builder(schemaName, session)
+                .setMutations(tagMutations)
+                .build());
+    }
+
+    private static void applyNoteMutations(
+            GitWriter writer,
+            String schemaName,
+            ConnectorSession session,
+            List<NoteFragmentMutation> mutations)
+    {
+        if (mutations.isEmpty()) {
+            return;
+        }
+        List<NoteMutation> noteMutations = new ArrayList<>(mutations.size());
+        for (NoteFragmentMutation mutation : mutations) {
+            NoteMutation.NoteAction action = switch (mutation.action()) {
+                case INSERT -> NoteMutation.NoteAction.INSERT;
+                case UPDATE -> NoteMutation.NoteAction.UPDATE;
+                case DELETE -> NoteMutation.NoteAction.DELETE;
+            };
+            NoteMutation.Builder builder = NoteMutation.builder(
+                    mutation.noteRef(),
+                    ObjectId.fromString(mutation.targetObjectId()),
+                    action);
+            mutation.expectedNoteObjectId().ifPresent(oid -> builder.setExpectedNoteObjectId(ObjectId.fromString(oid)));
+            mutation.contents().ifPresent(builder::setContents);
+            noteMutations.add(builder.build());
+        }
+        writer.applyNoteBatch(NoteBatchRequest.builder(schemaName, session)
+                .setMutations(noteMutations)
+                .build());
+    }
+
+    private static void applyFileMutations(
+            GitWriter writer,
+            String schemaName,
+            ConnectorSession session,
+            Optional<String> targetBranchRef,
+            Optional<String> expectedOldOid,
+            List<FileFragmentMutation> mutations)
+    {
+        if (mutations.isEmpty()) {
+            return;
+        }
+        Set<String> mutatedSourcePaths = new LinkedHashSet<>();
+        Set<String> deletedPaths = new LinkedHashSet<>();
+        Map<String, FileFragmentMutation> writesByPath = new LinkedHashMap<>();
+        for (FileFragmentMutation mutation : mutations) {
+            if (mutation.sourcePath().isPresent() && !mutatedSourcePaths.add(mutation.sourcePath().orElseThrow())) {
+                throw new TrinoException(
+                        GIT_CONFLICT,
+                        "Conflicting mutations targeting the same existing file: " + mutation.sourcePath().orElseThrow());
+            }
+            if (mutation.action() == FileAction.DELETE) {
+                if (!deletedPaths.add(mutation.path())) {
+                    throw new TrinoException(GIT_CONFLICT, "Duplicate delete for path in the same commit: " + mutation.path());
+                }
+                continue;
+            }
+            boolean isRename = mutation.sourcePath().isPresent() && !mutation.sourcePath().orElseThrow().equals(mutation.path());
+            if (isRename) {
+                deletedPaths.add(mutation.sourcePath().orElseThrow());
+            }
+            if (writesByPath.putIfAbsent(mutation.path(), mutation) != null) {
+                throw new TrinoException(GIT_CONFLICT, "Duplicate path mutation in the same commit: " + mutation.path());
+            }
+        }
+
+        List<FileChange> changes = new ArrayList<>(deletedPaths.size() + writesByPath.size());
+        for (String deletedPath : deletedPaths) {
+            if (!writesByPath.containsKey(deletedPath)) {
+                changes.add(FileChange.delete(deletedPath));
+            }
+        }
+        for (FileFragmentMutation write : writesByPath.values()) {
+            FileMode mode = FileMode.fromBits(write.fileModeBits());
+            boolean isRenameTarget = write.sourcePath().isPresent() && !write.sourcePath().orElseThrow().equals(write.path());
+            boolean requireNotExists = (write.action() == FileAction.CREATE || isRenameTarget)
+                    && !deletedPaths.contains(write.path());
+            if (write.action() == FileAction.COPY_BLOB) {
+                changes.add(FileChange.copyBlob(
+                        write.path(),
+                        mode,
+                        ObjectId.fromString(write.existingBlobId().orElseThrow()),
+                        requireNotExists));
+            }
+            else if (requireNotExists) {
+                changes.add(FileChange.create(write.path(), mode, write.bytes().orElseThrow().getBytes()));
+            }
+            else {
+                changes.add(FileChange.upsert(write.path(), mode, write.bytes().orElseThrow().getBytes()));
+            }
+        }
+
+        CommitRequest.Builder request = CommitRequest.builder(schemaName, session)
+                .setChanges(changes);
+        if (targetBranchRef.isPresent() && expectedOldOid.isPresent()) {
+            request.setBranchHead(new BranchHead(targetBranchRef.orElseThrow(), ObjectId.fromString(expectedOldOid.orElseThrow())));
+        }
+        else {
+            targetBranchRef.ifPresent(request::setBranch);
+        }
+        writer.commitFiles(request.build());
+    }
+
+    private static void applyCommitInserts(
+            GitWriter writer,
+            String schemaName,
+            ConnectorSession session,
+            List<CommitFragmentRecord> records)
+    {
+        if (records.isEmpty()) {
+            return;
+        }
+        List<PlumbingCommitSpec> specs = new ArrayList<>(records.size());
+        for (CommitFragmentRecord record : records) {
+            PlumbingCommitSpec.Builder spec = PlumbingCommitSpec.builder(
+                    ObjectId.fromString(record.treeId()),
+                    record.message());
+            spec.setParents(record.parents().stream().map(ObjectId::fromString).collect(toImmutableList()));
+            record.authorName().ifPresent(spec::setAuthorName);
+            record.authorEmail().ifPresent(spec::setAuthorEmail);
+            record.authorTimeMillis().ifPresent(millis -> spec.setAuthorTime(Instant.ofEpochMilli(millis)));
+            record.authorZoneId().ifPresent(zone -> spec.setAuthorZone(ZoneId.of(zone)));
+            record.committerName().ifPresent(spec::setCommitterName);
+            record.committerEmail().ifPresent(spec::setCommitterEmail);
+            record.commitTimeMillis().ifPresent(millis -> spec.setCommitTime(Instant.ofEpochMilli(millis)));
+            record.commitZoneId().ifPresent(zone -> spec.setCommitZone(ZoneId.of(zone)));
+            specs.add(spec.build());
+        }
+        writer.insertCommits(CommitInsertRequest.builder(schemaName, session)
+                .setCommits(specs)
+                .build());
     }
 
     @Override
