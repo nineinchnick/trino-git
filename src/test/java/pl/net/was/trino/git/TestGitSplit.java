@@ -18,6 +18,7 @@ import io.trino.spi.connector.SchemaTableName;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static io.airlift.json.JsonCodec.jsonCodec;
@@ -41,8 +42,18 @@ public class TestGitSplit
         GitSplit copy = codec.fromJson(json);
         assertThat(copy).isEqualTo(split);
         assertThat(json).doesNotContain("uri");
+        assertThat(json).doesNotContain("retainedSizeInBytes");
 
         assertThat(copy.isRemotelyAccessible()).isTrue();
+
+        GitSplit populated = new GitSplit(
+                new SchemaTableName("default", "trees"),
+                Optional.of(List.of("0123456789012345678901234567890123456789")),
+                Optional.of(List.of("README.md")),
+                new Snapshot(3, Optional.of(Map.of("refs/heads/main", "0123456789012345678901234567890123456789")), Optional.of("refs/heads/main")));
+        String populatedJson = codec.toJson(populated);
+        assertThat(populatedJson).doesNotContain("retainedSizeInBytes");
+        assertThat(codec.fromJson(populatedJson)).isEqualTo(populated);
     }
 
     @Test

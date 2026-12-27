@@ -26,6 +26,7 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.function.Function;
 
 import static java.util.Objects.requireNonNull;
+import static org.eclipse.jgit.lib.Constants.HEAD;
 import static pl.net.was.trino.git.GitErrorCode.GIT_READ_ERROR;
 
 /**
@@ -100,8 +101,12 @@ public class PinnedSnapshots
         long refreshGeneration = refreshGenerations.get(schemaName);
         Repository repository = repositoryManager.getRepository(schemaName, Snapshot.latest(refreshGeneration)).getRepository();
         ImmutableMap.Builder<String, String> refs = ImmutableMap.builder();
+        Optional<String> headTarget = Optional.empty();
         try {
             for (Ref ref : repository.getRefDatabase().getRefs()) {
+                if (ref.getName().equals(HEAD) && ref.isSymbolic()) {
+                    headTarget = Optional.of(ref.getTarget().getName());
+                }
                 // symbolic refs to unborn branches, like HEAD in an empty repository, don't point to any object
                 if (ref.getObjectId() != null) {
                     refs.put(ref.getName(), ref.getObjectId().getName());
@@ -111,6 +116,6 @@ public class PinnedSnapshots
         catch (IOException e) {
             throw new TrinoException(GIT_READ_ERROR, "Failed to read refs", e);
         }
-        return new Snapshot(refreshGeneration, Optional.of(refs.buildOrThrow()));
+        return new Snapshot(refreshGeneration, Optional.of(refs.buildOrThrow()), headTarget);
     }
 }

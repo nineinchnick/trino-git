@@ -111,6 +111,7 @@ public class TreesTable
         private TreesIterator(Repository repository, List<Ref> refs, Optional<List<String>> commitIds, Optional<List<String>> paths)
         {
             revWalk = new RevWalk(repository);
+            revWalk.setRetainBody(false);
             // subtrees are entered explicitly, to return directories before their contents
             treeWalk = new TreeWalk(repository);
             try {

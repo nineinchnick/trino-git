@@ -51,14 +51,19 @@ public class GitRecordSet
         this.columnTypes = types.build();
         this.tableName = split.table().getTableName();
         this.commitIds = split.commitIds();
-        this.paths = GitClient.Table.fromName(tableName).getPathColumn()
-                .flatMap(pathColumn -> GitMetadata.getPaths(table.constraint(), pathColumn));
+        this.paths = split.paths().or(() -> GitClient.Table.fromName(tableName).getPathColumn()
+                .flatMap(pathColumn -> GitMetadata.getPaths(table.constraint(), pathColumn)));
         this.repo = requireNonNull(repo, "repo is null");
-        try {
-            this.refs = split.snapshot().getRefs(repo.getRepository());
+        if (commitIds.isPresent()) {
+            this.refs = List.of();
         }
-        catch (IOException e) {
-            throw new TrinoException(GIT_READ_ERROR, "Failed to read refs", e);
+        else {
+            try {
+                this.refs = split.snapshot().getRefs(repo.getRepository());
+            }
+            catch (IOException e) {
+                throw new TrinoException(GIT_READ_ERROR, "Failed to read refs", e);
+            }
         }
     }
 
