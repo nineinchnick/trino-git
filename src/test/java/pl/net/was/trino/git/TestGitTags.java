@@ -13,7 +13,8 @@
  */
 package pl.net.was.trino.git;
 
-import io.trino.spi.connector.RecordCursor;
+import io.trino.spi.connector.ConnectorPageSource;
+import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.predicate.TupleDomain;
 import org.eclipse.jgit.api.Git;
@@ -26,18 +27,21 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_SECONDS;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.testing.TestingConnectorSession.SESSION;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.UUID.randomUUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.jgit.lib.Constants.OBJ_BLOB;
 import static org.eclipse.jgit.lib.Constants.OBJ_COMMIT;
 import static org.eclipse.jgit.lib.Constants.OBJ_TAG;
+import static pl.net.was.trino.git.TestingPageSources.emptyDynamicFilter;
+import static pl.net.was.trino.git.TestingPageSources.readRows;
 
 public class TestGitTags
 {
@@ -66,24 +70,26 @@ public class TestGitTags
         GitRepositoryManager repositoryManager = new GitRepositoryManager(new GitConfig()
                 .setUrl(source.toUri())
                 .setCacheDirectory(tempDir.resolve("cache").toFile()));
-        GitRecordSet recordSet = new GitRecordSet(
-                new GitSplit(new SchemaTableName("default", "tags"), Optional.empty(), Snapshot.latest(0)),
-                new GitTableHandle("default", "tags", TupleDomain.all()),
-                List.of(
-                        new GitColumnHandle("object_id", VARCHAR, 0),
-                        new GitColumnHandle("commit_id", VARCHAR, 1),
-                        new GitColumnHandle("name", VARCHAR, 2),
-                        new GitColumnHandle("tag_time", TIMESTAMP_TZ_SECONDS, 3)),
-                repositoryManager.getRepository("default", Snapshot.latest(0)));
-        List<List<Object>> rows = new ArrayList<>();
-        try (RecordCursor cursor = recordSet.cursor()) {
-            while (cursor.advanceNextPosition()) {
-                rows.add(Arrays.asList(
-                        cursor.getSlice(0).toStringUtf8(),
-                        cursor.isNull(1) ? null : cursor.getSlice(1).toStringUtf8(),
-                        cursor.getSlice(2).toStringUtf8(),
-                        cursor.isNull(3) ? null : cursor.getLong(3)));
-            }
+        List<List<Object>> rows;
+        try {
+            List<GitColumnHandle> columns = List.of(
+                    new GitColumnHandle("object_id", VARCHAR, 0),
+                    new GitColumnHandle("commit_id", VARCHAR, 1),
+                    new GitColumnHandle("name", VARCHAR, 2),
+                    new GitColumnHandle("tag_time", TIMESTAMP_TZ_SECONDS, 3));
+            ConnectorPageSource pageSource = new GitPageSourceProvider(repositoryManager).createPageSource(
+                    new GitTransactionHandle(randomUUID()),
+                    SESSION,
+                    new GitSplit(new SchemaTableName("default", "tags"), Optional.empty(), Snapshot.latest(0)),
+                    new GitTableHandle("default", "tags", TupleDomain.all()),
+                    Optional.empty(),
+                    List.copyOf(columns),
+                    emptyDynamicFilter(),
+                    MemoryContext.NO_LIMIT);
+            rows = readRows(pageSource, columns);
+        }
+        finally {
+            repositoryManager.close();
         }
         assertThat(rows).containsExactlyInAnyOrder(
                 Arrays.asList(blob.getName(), null, "refs/tags/blob", null),

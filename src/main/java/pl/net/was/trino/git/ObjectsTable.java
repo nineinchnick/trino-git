@@ -15,7 +15,6 @@ package pl.net.was.trino.git;
 
 import com.google.common.base.Suppliers;
 import com.google.common.collect.AbstractIterator;
-import io.airlift.slice.Slices;
 import io.trino.spi.TrinoException;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.errors.InvalidObjectIdException;
@@ -33,10 +32,11 @@ import java.util.List;
 import java.util.Optional;
 import java.util.function.Supplier;
 
-import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static org.eclipse.jgit.lib.Constants.OBJ_BLOB;
+import static pl.net.was.trino.git.ColumnValues.writeBytes;
+import static pl.net.was.trino.git.ColumnValues.writeString;
 import static pl.net.was.trino.git.GitErrorCode.GIT_READ_ERROR;
 import static pl.net.was.trino.git.TableColumn.column;
 
@@ -44,8 +44,8 @@ public class ObjectsTable
         implements GitTableReader<ObjectsTable.Blob>
 {
     private static final List<TableColumn<Blob>> COLUMNS = List.of(
-            column("object_id", VARCHAR, "Blob id", blob -> utf8Slice(blob.objectId())),
-            column("contents", VARBINARY, "File contents, NULL for blobs too large to load, over 50 MB by default", blob -> blob.contents().get().map(Slices::wrappedBuffer).orElse(null)));
+            column("object_id", VARCHAR, "Blob id", (blob, out) -> writeString(out, blob.objectId())),
+            column("contents", VARBINARY, "File contents, NULL for blobs too large to load, over 50 MB by default", (blob, out) -> writeBytes(out, blob.contents().get())));
 
     public record Blob(String objectId, Supplier<Optional<byte[]>> contents) {}
 

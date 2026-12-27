@@ -15,22 +15,24 @@ package pl.net.was.trino.git;
 
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
-import io.trino.spi.block.Block;
+import io.trino.spi.block.ArrayBlockBuilder;
 import io.trino.spi.block.BlockBuilder;
-import io.trino.spi.block.SqlMap;
-import io.trino.spi.type.MapType;
+import io.trino.spi.block.MapBlockBuilder;
 import org.eclipse.jgit.lib.PersonIdent;
 
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
-import static io.trino.spi.block.MapValueBuilder.buildMapValue;
+import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
+import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_SECONDS;
+import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 
 /**
- * Converts values read from repositories to native Trino values.
+ * Writes values read from repositories directly into Trino block builders.
  */
 final class ColumnValues
 {
@@ -38,9 +40,81 @@ final class ColumnValues
 
     private ColumnValues() {}
 
-    static Slice toSlice(Optional<String> value)
+    static void writeSlice(BlockBuilder out, Slice value)
     {
-        return value.map(Slices::utf8Slice).orElse(null);
+        if (value == null) {
+            out.appendNull();
+            return;
+        }
+        VARCHAR.writeSlice(out, value);
+    }
+
+    static void writeString(BlockBuilder out, String value)
+    {
+        if (value == null) {
+            out.appendNull();
+            return;
+        }
+        VARCHAR.writeString(out, value);
+    }
+
+    static void writeOptionalString(BlockBuilder out, Optional<String> value)
+    {
+        if (value.isEmpty()) {
+            out.appendNull();
+            return;
+        }
+        VARCHAR.writeString(out, value.orElseThrow());
+    }
+
+    static void writeBytes(BlockBuilder out, Optional<byte[]> value)
+    {
+        if (value.isEmpty()) {
+            out.appendNull();
+            return;
+        }
+        VARBINARY.writeSlice(out, Slices.wrappedBuffer(value.orElseThrow()));
+    }
+
+    static void writeOptionalBoolean(BlockBuilder out, Optional<Boolean> value)
+    {
+        if (value.isEmpty()) {
+            out.appendNull();
+            return;
+        }
+        BOOLEAN.writeBoolean(out, value.orElseThrow());
+    }
+
+    static void writeInt(BlockBuilder out, int value)
+    {
+        INTEGER.writeLong(out, value);
+    }
+
+    static void writeOptionalInt(BlockBuilder out, Optional<Integer> value)
+    {
+        if (value.isEmpty()) {
+            out.appendNull();
+            return;
+        }
+        INTEGER.writeLong(out, value.orElseThrow());
+    }
+
+    static void writeTimestamp(BlockBuilder out, PersonIdent ident)
+    {
+        if (ident == null) {
+            out.appendNull();
+            return;
+        }
+        TIMESTAMP_TZ_SECONDS.writeLong(out, toTimestamp(ident));
+    }
+
+    static void writeOptionalTimestamp(BlockBuilder out, Optional<PersonIdent> ident)
+    {
+        if (ident.isEmpty()) {
+            out.appendNull();
+            return;
+        }
+        TIMESTAMP_TZ_SECONDS.writeLong(out, toTimestamp(ident.orElseThrow()));
     }
 
     static long toTimestamp(PersonIdent ident)
@@ -53,16 +127,18 @@ final class ColumnValues
         return packDateTimeWithZone(ident.getWhenAsInstant().toEpochMilli(), offsetMinutes);
     }
 
-    static Block toVarcharArray(List<String> values)
+    static void writeVarcharArray(BlockBuilder out, List<String> values)
     {
-        BlockBuilder builder = VARCHAR.createBlockBuilder(null, values.size());
-        values.forEach(value -> VARCHAR.writeString(builder, value));
-        return builder.build();
+        ((ArrayBlockBuilder) out).buildEntry(elementBuilder -> {
+            for (String value : values) {
+                VARCHAR.writeString(elementBuilder, value);
+            }
+        });
     }
 
-    static SqlMap toVarcharMap(MapType type, Map<String, String> values)
+    static void writeVarcharMap(BlockBuilder out, Map<String, String> values)
     {
-        return buildMapValue(type, values.size(), (keyBuilder, valueBuilder) -> values.forEach((key, value) -> {
+        ((MapBlockBuilder) out).buildEntry((keyBuilder, valueBuilder) -> values.forEach((key, value) -> {
             VARCHAR.writeString(keyBuilder, key);
             VARCHAR.writeString(valueBuilder, value);
         }));

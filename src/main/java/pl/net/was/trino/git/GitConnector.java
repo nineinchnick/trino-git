@@ -18,7 +18,7 @@ import com.google.inject.Inject;
 import io.airlift.bootstrap.LifeCycleManager;
 import io.trino.spi.connector.Connector;
 import io.trino.spi.connector.ConnectorMetadata;
-import io.trino.spi.connector.ConnectorRecordSetProvider;
+import io.trino.spi.connector.ConnectorPageSourceProvider;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.ConnectorSplitManager;
 import io.trino.spi.connector.ConnectorTransactionHandle;
@@ -36,7 +36,7 @@ public class GitConnector
     private final LifeCycleManager lifeCycleManager;
     private final GitMetadata metadata;
     private final GitSplitManager splitManager;
-    private final GitRecordSetProvider recordSetProvider;
+    private final GitPageSourceProvider pageSourceProvider;
     private final Set<Procedure> procedures;
     private final PinnedSnapshots pinnedSnapshots;
 
@@ -45,14 +45,14 @@ public class GitConnector
             LifeCycleManager lifeCycleManager,
             GitMetadata metadata,
             GitSplitManager splitManager,
-            GitRecordSetProvider recordSetProvider,
+            GitPageSourceProvider pageSourceProvider,
             Set<Procedure> procedures,
             PinnedSnapshots pinnedSnapshots)
     {
         this.lifeCycleManager = requireNonNull(lifeCycleManager, "lifeCycleManager is null");
         this.metadata = requireNonNull(metadata, "metadata is null");
         this.splitManager = requireNonNull(splitManager, "splitManager is null");
-        this.recordSetProvider = requireNonNull(recordSetProvider, "recordSetProvider is null");
+        this.pageSourceProvider = requireNonNull(pageSourceProvider, "pageSourceProvider is null");
         this.procedures = ImmutableSet.copyOf(requireNonNull(procedures, "procedures is null"));
         this.pinnedSnapshots = requireNonNull(pinnedSnapshots, "pinnedSnapshots is null");
     }
@@ -88,9 +88,9 @@ public class GitConnector
     }
 
     @Override
-    public ConnectorRecordSetProvider getRecordSetProvider()
+    public ConnectorPageSourceProvider getPageSourceProvider()
     {
-        return recordSetProvider;
+        return pageSourceProvider;
     }
 
     @Override

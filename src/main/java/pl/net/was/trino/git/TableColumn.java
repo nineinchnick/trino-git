@@ -13,25 +13,26 @@
  */
 package pl.net.was.trino.git;
 
+import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.type.Type;
 
-import java.util.function.Function;
+import java.util.function.BiConsumer;
 
 import static java.util.Objects.requireNonNull;
 
 /**
- * A column of a table, with a function reading its value from a row, as the native Trino value of the column type.
+ * A column of a table, with a writer that appends its value from a row into a Trino block builder.
  */
-public record TableColumn<T>(GitColumn column, Function<T, Object> getter)
+public record TableColumn<T>(GitColumn column, BiConsumer<T, BlockBuilder> writer)
 {
     public TableColumn
     {
         requireNonNull(column, "column is null");
-        requireNonNull(getter, "getter is null");
+        requireNonNull(writer, "writer is null");
     }
 
-    public static <T> TableColumn<T> column(String name, Type type, String comment, Function<T, Object> getter)
+    public static <T> TableColumn<T> column(String name, Type type, String comment, BiConsumer<T, BlockBuilder> writer)
     {
-        return new TableColumn<>(new GitColumn(name, type, comment), getter);
+        return new TableColumn<>(new GitColumn(name, type, comment), writer);
     }
 }

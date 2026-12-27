@@ -13,7 +13,8 @@
  */
 package pl.net.was.trino.git;
 
-import io.trino.spi.connector.RecordCursor;
+import io.trino.spi.connector.ConnectorPageSource;
+import io.trino.spi.connector.MemoryContext;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.ObjectInserter;
@@ -34,6 +35,8 @@ import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.jgit.lib.Constants.OBJ_BLOB;
+import static pl.net.was.trino.git.TestingPageSources.emptyDynamicFilter;
+import static pl.net.was.trino.git.TestingPageSources.readRows;
 
 public class TestGitObjects
 {
@@ -71,17 +74,21 @@ public class TestGitObjects
     private static Map<String, String> readObjects(Git git)
             throws IOException
     {
-        Map<String, String> objects = new HashMap<>();
-        try (RecordCursor cursor = new ObjectsTable().createCursor(
-                List.of(new GitColumnHandle("object_id", VARCHAR, 0), new GitColumnHandle("contents", VARBINARY, 1)),
+        List<GitColumnHandle> columns = List.of(
+                new GitColumnHandle("object_id", VARCHAR, 0),
+                new GitColumnHandle("contents", VARBINARY, 1));
+        ConnectorPageSource pageSource = new ObjectsTable().createPageSource(
+                columns,
                 git,
                 git.getRepository().getRefDatabase().getRefs(),
                 Optional.empty(),
-                Optional.empty())) {
-            while (cursor.advanceNextPosition()) {
-                assertThat(cursor.isNull(1)).isFalse();
-                objects.put(cursor.getSlice(0).toStringUtf8(), cursor.getSlice(1).toStringUtf8());
-            }
+                Optional.empty(),
+                emptyDynamicFilter(),
+                MemoryContext.NO_LIMIT);
+        Map<String, String> objects = new HashMap<>();
+        for (List<Object> row : readRows(pageSource, columns)) {
+            assertThat(row.get(1)).isNotNull();
+            objects.put((String) row.get(0), (String) row.get(1));
         }
         return objects;
     }

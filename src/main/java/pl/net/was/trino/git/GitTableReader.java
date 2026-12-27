@@ -14,7 +14,9 @@
 package pl.net.was.trino.git;
 
 import com.google.common.collect.Maps;
-import io.trino.spi.connector.RecordCursor;
+import io.trino.spi.connector.ConnectorPageSource;
+import io.trino.spi.connector.DynamicFilter;
+import io.trino.spi.connector.MemoryContext;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.lib.Ref;
 
@@ -38,7 +40,14 @@ public interface GitTableReader<T>
      */
     RowIterator<T> read(Git repo, List<Ref> refs, Optional<List<String>> ids, Optional<List<String>> paths);
 
-    default RecordCursor createCursor(List<GitColumnHandle> columnHandles, Git repo, List<Ref> refs, Optional<List<String>> ids, Optional<List<String>> paths)
+    default ConnectorPageSource createPageSource(
+            List<GitColumnHandle> columnHandles,
+            Git repo,
+            List<Ref> refs,
+            Optional<List<String>> ids,
+            Optional<List<String>> paths,
+            DynamicFilter dynamicFilter,
+            MemoryContext memoryContext)
     {
         Map<String, TableColumn<T>> columnsByName = Maps.uniqueIndex(getColumns(), column -> column.column().name());
         List<TableColumn<T>> selected = columnHandles.stream()
@@ -48,9 +57,11 @@ public interface GitTableReader<T>
                     return column;
                 })
                 .collect(toImmutableList());
-        return new GitRecordCursor<>(
+        return new GitPageSource<>(
                 read(repo, refs, ids, paths),
                 selected.stream().map(column -> column.column().type()).collect(toImmutableList()),
-                selected.stream().map(TableColumn::getter).collect(toImmutableList()));
+                selected.stream().map(TableColumn::writer).collect(toImmutableList()),
+                dynamicFilter,
+                memoryContext);
     }
 }
