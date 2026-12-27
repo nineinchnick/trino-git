@@ -13,11 +13,15 @@
  */
 package pl.net.was.trino.git;
 
+import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.hash.Hashing;
 import com.google.common.io.InsecureRecursiveDeleteException;
 import com.google.common.util.concurrent.Striped;
 import com.google.inject.Inject;
+import io.airlift.json.JsonMapperProvider;
 import io.airlift.log.Logger;
 import io.trino.spi.TrinoException;
 import jakarta.annotation.PreDestroy;
@@ -25,11 +29,13 @@ import org.eclipse.jgit.api.FetchCommand;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.api.TransportConfigCallback;
 import org.eclipse.jgit.api.errors.GitAPIException;
+import org.eclipse.jgit.errors.ConfigInvalidException;
 import org.eclipse.jgit.errors.NoRemoteRepositoryException;
 import org.eclipse.jgit.errors.PackProtocolException;
 import org.eclipse.jgit.errors.TransportException;
 import org.eclipse.jgit.lib.Config;
 import org.eclipse.jgit.lib.ObjectId;
+import org.eclipse.jgit.lib.PersonIdent;
 import org.eclipse.jgit.lib.Ref;
 import org.eclipse.jgit.lib.RefUpdate;
 import org.eclipse.jgit.lib.Repository;
@@ -41,11 +47,13 @@ import org.eclipse.jgit.transport.CredentialItem;
 import org.eclipse.jgit.transport.CredentialsProvider;
 import org.eclipse.jgit.transport.FetchResult;
 import org.eclipse.jgit.transport.FilterSpec;
+import org.eclipse.jgit.transport.PackTransport;
 import org.eclipse.jgit.transport.RefSpec;
 import org.eclipse.jgit.transport.RemoteConfig;
 import org.eclipse.jgit.transport.SshTransport;
 import org.eclipse.jgit.transport.TagOpt;
 import org.eclipse.jgit.transport.TrackingRefUpdate;
+import org.eclipse.jgit.transport.Transport;
 import org.eclipse.jgit.transport.TransportHttp;
 import org.eclipse.jgit.transport.URIish;
 import org.eclipse.jgit.transport.UsernamePasswordCredentialsProvider;
@@ -65,7 +73,9 @@ import java.net.UnknownHostException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
@@ -93,10 +103,12 @@ import static com.google.common.base.Throwables.getCausalChain;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.io.MoreFiles.deleteRecursively;
 import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
+import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static java.lang.Math.toIntExact;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
+import static java.nio.file.StandardCopyOption.REPLACE_EXISTING;
 import static java.nio.file.StandardOpenOption.CREATE;
 import static java.nio.file.StandardOpenOption.WRITE;
 import static java.util.Locale.ENGLISH;
@@ -111,12 +123,16 @@ import static pl.net.was.trino.git.GitErrorCode.GIT_AUTHENTICATION_ERROR;
 import static pl.net.was.trino.git.GitErrorCode.GIT_CLONE_ERROR;
 import static pl.net.was.trino.git.GitErrorCode.GIT_FETCH_ERROR;
 import static pl.net.was.trino.git.GitErrorCode.GIT_OPEN_ERROR;
+import static pl.net.was.trino.git.GitErrorCode.GIT_PUSH_ERROR;
 import static pl.net.was.trino.git.GitErrorCode.GIT_READ_ERROR;
 import static pl.net.was.trino.git.GitErrorCode.GIT_REPOSITORY_NOT_FOUND;
 
 public class GitRepositoryManager
 {
     private static final Logger log = Logger.get(GitRepositoryManager.class);
+    private static final JsonMapper PENDING_JSON_MAPPER = new JsonMapperProvider().get();
+    private static final String PENDING_STATE_FILE = ".trino-pending.json";
+    private static final String STAGING_SUFFIX = ".staging";
     private static final Set<PosixFilePermission> OWNER_ONLY = PosixFilePermissions.fromString("rwx------");
     private static final Set<PosixFilePermission> LOCK_FILE_PERMISSIONS = PosixFilePermissions.fromString("rw-------");
     private static final Set<RefUpdate.Result> SUCCESSFUL_REF_UPDATES = EnumSet.of(
@@ -360,7 +376,13 @@ public class GitRepositoryManager
                 return captureSnapshot(openRepository.repository(), refreshGeneration);
             }
             Snapshot target = Snapshot.latest(refreshGeneration);
-            Path localPath = resolveLocalPath(spec);
+            Path localPath;
+            try {
+                localPath = resolveLocalPath(spec);
+            }
+            catch (TrinoException e) {
+                throw sanitizeWriteException(spec.url(), e);
+            }
             Lock lock = LOCKS.get(localPath);
             long lockStartNanos = System.nanoTime();
             lockInterruptibly(lock);
@@ -372,6 +394,86 @@ public class GitRepositoryManager
             }
             catch (IOException e) {
                 throw recordError(spec, new TrinoException(GIT_OPEN_ERROR, "Failed to lock the repository", e));
+            }
+            finally {
+                lock.unlock();
+            }
+        }
+        finally {
+            lifecycleLock.readLock().unlock();
+        }
+    }
+
+    <T> T executeWrite(String schemaName, boolean fetchBeforeWrite, WriteAction<T> action)
+    {
+        lifecycleLock.readLock().lock();
+        try {
+            checkNotClosed();
+            RepositorySpec spec = getSpec(schemaName);
+            String key = spec.repositoryKey();
+            if (spec.mode() == RepositoryMode.LOCAL_DIRECT) {
+                Lock lock = LOCKS.get(key);
+                long lockStartNanos = System.nanoTime();
+                lockInterruptibly(lock);
+                try {
+                    logLockWait(spec.url(), lockStartNanos);
+                    OpenRepository openRepository;
+                    try {
+                        openRepository = openLocalDirect(spec);
+                    }
+                    catch (TrinoException e) {
+                        throw sanitizeWriteException(spec.url(), e);
+                    }
+                    return action.execute(new WriteContext(this, openRepository.repository(), openRepository.repository(), spec));
+                }
+                catch (IOException e) {
+                    log.warn(e, "Write operation failed for local repository %s", sanitizeUrl(spec.url()));
+                    throw new TrinoException(GIT_OPEN_ERROR, "Write operation failed for repository '%s' (%s)".formatted(schemaName, e.getClass().getSimpleName()));
+                }
+                finally {
+                    lock.unlock();
+                }
+            }
+
+            Path localPath;
+            try {
+                localPath = resolveLocalPath(spec);
+            }
+            catch (TrinoException e) {
+                throw sanitizeWriteException(spec.url(), e);
+            }
+            Lock lock = LOCKS.get(localPath);
+            long lockStartNanos = System.nanoTime();
+            lockInterruptibly(lock);
+            try (FileChannel channel = openLockFile(localPath.resolveSibling(localPath.getFileName() + ".lock"));
+                    FileLock _ = channel.lock()) {
+                logLockWait(spec.url(), lockStartNanos);
+                OpenRepository openRepository = openRepositories.get(key);
+                try {
+                    if (openRepository == null) {
+                        openRepository = openOrClone(localPath, spec, Snapshot.latest(0L), Optional.empty());
+                        openRepositories.put(key, openRepository);
+                    }
+                    else if (fetchBeforeWrite || openRepository.fetchedNanos() == 0L) {
+                        fetchExisting(Git.wrap(openRepository.repository()), spec);
+                        openRepository = new OpenRepository(
+                                openRepository.repository(),
+                                System.nanoTime(),
+                                openRepository.refreshGeneration());
+                        openRepositories.put(key, openRepository);
+                        recordSuccess(spec, true);
+                    }
+                }
+                catch (TrinoException e) {
+                    throw sanitizeWriteException(spec.url(), e);
+                }
+                try (Repository stagingRepository = openOrInitStagingRepository(localPath, spec)) {
+                    return action.execute(new WriteContext(this, openRepository.repository(), stagingRepository, spec));
+                }
+            }
+            catch (IOException e) {
+                log.warn(e, "Write operation failed for repository %s", sanitizeUrl(spec.url()));
+                throw new TrinoException(GIT_OPEN_ERROR, "Failed to execute write operation on repository '%s' (%s)".formatted(schemaName, e.getClass().getSimpleName()));
             }
             finally {
                 lock.unlock();
@@ -588,6 +690,9 @@ public class GitRepositoryManager
         Map<String, String> symbolicTargets = new LinkedHashMap<>();
         try {
             for (Ref ref : repository.getRefDatabase().getRefs()) {
+                if (!GitWriteGuard.isPublishedRef(ref)) {
+                    continue;
+                }
                 if (ref.isSymbolic()) {
                     symbolicTargets.put(ref.getName(), ref.getTarget().getName());
                 }
@@ -694,8 +799,17 @@ public class GitRepositoryManager
                 recordSuccess(spec, true);
                 return new OpenRepository(repo.getRepository(), System.nanoTime(), snapshot.refreshGeneration());
             }
-            // a clone that was interrupted, or made from another URL
+            if (hasPendingStagingState(localPath)) {
+                throw recordError(spec, new TrinoException(
+                        GIT_OPEN_ERROR,
+                        "Cached repository for '%s' has pending unpushed writes and cannot be automatically replaced".formatted(spec.schemaName())));
+            }
+            // a clone that was interrupted, or made from another URL; delete staging first so alternates never dangle
             log.warn("Replacing invalid or mismatched cached repository at %s for %s", localPath, safeUrl);
+            Path stagingPath = stagingPath(localPath);
+            if (pathExistsFailClosed(stagingPath)) {
+                deleteDirectory(stagingPath);
+            }
             deleteDirectory(localPath);
         }
         long startNanos = System.nanoTime();
@@ -841,6 +955,12 @@ public class GitRepositoryManager
         }
         try {
             StoredConfig config = repository.getConfig();
+            boolean configChanged = false;
+            // clear url.* rewrite sections before reading RemoteConfig so url.*.insteadOf cannot alter effective URIs
+            for (String subsection : List.copyOf(config.getSubsections("url"))) {
+                config.unsetSection("url", subsection);
+                configChanged = true;
+            }
             RemoteConfig remoteConfig;
             try {
                 remoteConfig = new RemoteConfig(config, REMOTE);
@@ -860,7 +980,10 @@ public class GitRepositoryManager
                 repository.close();
                 return Optional.empty();
             }
-            boolean configChanged = false;
+            if (!remoteConfig.getPushURIs().isEmpty()) {
+                config.unset("remote", REMOTE, "pushurl");
+                configChanged = true;
+            }
             List<RefSpec> expectedRefSpecs = toRefSpecs(spec);
             if (!remoteConfig.getFetchRefSpecs().equals(expectedRefSpecs)) {
                 remoteConfig.setFetchRefSpecs(expectedRefSpecs);
@@ -880,8 +1003,8 @@ public class GitRepositoryManager
                 config.unsetSection("http", subsection);
                 configChanged = true;
             }
-            for (String key : List.of("sslVerify", "proxy", "extraHeader", "cookieFile", "saveCookies")) {
-                if (config.getString("http", null, key) != null) {
+            for (String key : List.copyOf(config.getNames("http"))) {
+                if (!"followRedirects".equalsIgnoreCase(key)) {
                     config.unset("http", null, key);
                     configChanged = true;
                 }
@@ -958,8 +1081,15 @@ public class GitRepositoryManager
 
     private TransportConfigCallback createTransportConfigCallback(RepositorySpec spec)
     {
+        return createTransportConfigCallback(spec, true);
+    }
+
+    private TransportConfigCallback createTransportConfigCallback(RepositorySpec spec, boolean includeFilter)
+    {
         GitHttpConnectionFactory httpFactory = httpConnectionFactories.get(spec.schemaName());
-        Optional<FilterSpec> filterSpec = spec.filter().map(GitRepositoryManager::parseFilterSpec);
+        Optional<FilterSpec> filterSpec = includeFilter
+                ? spec.filter().map(GitRepositoryManager::parseFilterSpec)
+                : Optional.empty();
         return transport -> {
             filterSpec.ifPresent(transport::setFilterSpec);
             if (transport instanceof TransportHttp http && httpFactory != null) {
@@ -969,6 +1099,375 @@ public class GitRepositoryManager
                 ssh.setSshSessionFactory(getSshSessionFactory(spec));
             }
         };
+    }
+
+    private Transport openPushTransport(Repository publishedRepository, Repository stagingRepository, RepositorySpec spec)
+            throws IOException
+    {
+        validatePushConfiguration(publishedRepository, spec);
+        if (stagingRepository != publishedRepository) {
+            validatePushConfiguration(stagingRepository, spec);
+        }
+        URIish targetUri;
+        try {
+            targetUri = new URIish(spec.url().toString());
+        }
+        catch (URISyntaxException _) {
+            throw new TrinoException(GIT_PUSH_ERROR, "Invalid remote push URI for %s".formatted(sanitizeUrl(spec.url())));
+        }
+        Transport transport = Transport.open(stagingRepository, targetUri);
+        try {
+            if (!(transport instanceof PackTransport)) {
+                throw new TrinoException(
+                        NOT_SUPPORTED,
+                        "Write push requires a Git pack-protocol transport for %s".formatted(sanitizeUrl(spec.url())));
+            }
+            verifyPushTransportDestination(transport, spec);
+            transport.setTimeout(timeoutSeconds);
+            transport.setPushAtomic(true);
+            UsernamePasswordCredentialsProvider credentialsProvider = credentialsProviders.get(spec.schemaName());
+            if (credentialsProvider != null) {
+                transport.setCredentialsProvider(new HostScopedCredentialsProvider(spec.url(), credentialsProvider));
+            }
+            createTransportConfigCallback(spec, false).configure(transport);
+            return transport;
+        }
+        catch (Throwable t) {
+            transport.close();
+            throw t;
+        }
+    }
+
+    private static void verifyPushTransportDestination(Transport transport, RepositorySpec spec)
+    {
+        if (!matchesRemoteUrl(spec.url(), transport.getURI().toPrivateString())) {
+            throw new TrinoException(
+                    GIT_PUSH_ERROR,
+                    "Resolved push destination does not match configured repository %s".formatted(sanitizeUrl(spec.url())));
+        }
+    }
+
+    private static void validatePushConfiguration(Repository repository, RepositorySpec spec)
+            throws IOException
+    {
+        Config config = repository.getConfig();
+        if (config instanceof FileBasedConfig fileConfig && fileConfig.isOutdated()) {
+            try {
+                fileConfig.load();
+            }
+            catch (ConfigInvalidException _) {
+                throw new TrinoException(GIT_PUSH_ERROR, "Invalid cached repository configuration for %s".formatted(sanitizeUrl(spec.url())));
+            }
+        }
+        if (!config.getSubsections("url").isEmpty()) {
+            throw new TrinoException(
+                    GIT_PUSH_ERROR,
+                    "Unexpected URL rewrite configuration present in cached repository %s".formatted(sanitizeUrl(spec.url())));
+        }
+        if (!"false".equals(config.getString("http", null, "followRedirects"))) {
+            throw new TrinoException(
+                    GIT_PUSH_ERROR,
+                    "Unexpected HTTP redirect setting present in cached repository %s".formatted(sanitizeUrl(spec.url())));
+        }
+        if (!config.getSubsections("http").isEmpty()) {
+            throw new TrinoException(
+                    GIT_PUSH_ERROR,
+                    "Unexpected HTTP section override present in cached repository %s".formatted(sanitizeUrl(spec.url())));
+        }
+        for (String key : config.getNames("http")) {
+            if (!"followRedirects".equalsIgnoreCase(key)) {
+                throw new TrinoException(
+                        GIT_PUSH_ERROR,
+                        "Unexpected HTTP configuration override '%s' present in cached repository %s".formatted(key, sanitizeUrl(spec.url())));
+            }
+        }
+        if (!config.getNames("credential").isEmpty() || !config.getSubsections("credential").isEmpty()) {
+            throw new TrinoException(
+                    GIT_PUSH_ERROR,
+                    "Unexpected credential configuration override present in cached repository %s".formatted(sanitizeUrl(spec.url())));
+        }
+        RemoteConfig remoteConfig;
+        try {
+            remoteConfig = new RemoteConfig(config, REMOTE);
+        }
+        catch (URISyntaxException _) {
+            throw new TrinoException(GIT_PUSH_ERROR, "Invalid remote configuration for %s".formatted(sanitizeUrl(spec.url())));
+        }
+        List<URIish> uris = remoteConfig.getURIs();
+        if (uris.size() != 1 || !matchesRemoteUrl(spec.url(), uris.getFirst().toPrivateString())) {
+            throw new TrinoException(GIT_PUSH_ERROR, "Remote URL mismatch for %s".formatted(sanitizeUrl(spec.url())));
+        }
+        if (!remoteConfig.getPushURIs().isEmpty()) {
+            throw new TrinoException(GIT_PUSH_ERROR, "Unexpected pushurl override configured for %s".formatted(sanitizeUrl(spec.url())));
+        }
+    }
+
+    private Repository openOrInitStagingRepository(Path publishedPath, RepositorySpec spec)
+            throws IOException
+    {
+        Path stagingDir = stagingPath(publishedPath);
+        if (Files.isSymbolicLink(stagingDir)) {
+            throw new TrinoException(GIT_OPEN_ERROR, "Staging repository directory must not be a symbolic link");
+        }
+        if (!Files.exists(stagingDir, NOFOLLOW_LINKS)) {
+            Path temporaryPath = stagingDir.resolveSibling(stagingDir.getFileName() + ".tmp-" + randomUUID());
+            try {
+                try (Git repo = Git.init().setBare(true).setDirectory(temporaryPath.toFile()).call()) {
+                    configureStagingRepo(repo.getRepository(), publishedPath, spec);
+                }
+                Files.move(temporaryPath, stagingDir, ATOMIC_MOVE);
+            }
+            catch (GitAPIException | URISyntaxException e) {
+                log.warn(e, "Failed to initialize staging repository for %s", sanitizeUrl(spec.url()));
+                throw new TrinoException(GIT_OPEN_ERROR, "Failed to initialize staging repository for '%s'".formatted(spec.schemaName()));
+            }
+            finally {
+                if (Files.exists(temporaryPath, NOFOLLOW_LINKS)) {
+                    deleteDirectory(temporaryPath);
+                }
+            }
+        }
+        Repository staging = new FileRepositoryBuilder()
+                .setGitDir(stagingDir.toFile())
+                .setMustExist(true)
+                .build();
+        try {
+            ensureStagingAlternates(staging, publishedPath);
+            return staging;
+        }
+        catch (Throwable t) {
+            staging.close();
+            throw t;
+        }
+    }
+
+    private static void configureStagingRepo(Repository staging, Path publishedPath, RepositorySpec spec)
+            throws IOException, URISyntaxException
+    {
+        StoredConfig config = staging.getConfig();
+        RemoteConfig remote = new RemoteConfig(config, REMOTE);
+        remote.addURI(new URIish(spec.url().toString()));
+        remote.setTagOpt(TagOpt.NO_TAGS);
+        remote.update(config);
+        config.setBoolean(CONFIG_FETCH_SECTION, null, CONFIG_KEY_AUTOGC, false);
+        config.setInt("gc", null, "auto", 0);
+        config.setString("http", null, "followRedirects", "false");
+        config.save();
+        ensureStagingAlternates(staging, publishedPath);
+    }
+
+    private static void ensureStagingAlternates(Repository staging, Path publishedPath)
+            throws IOException
+    {
+        Path alternates = staging.getDirectory().toPath().resolve("objects/info/alternates");
+        String expected = publishedPath.resolve("objects").toAbsolutePath().normalize() + "\n";
+        if (Files.isSymbolicLink(alternates)) {
+            throw new TrinoException(GIT_OPEN_ERROR, "Staging alternates file must not be a symbolic link");
+        }
+        if (Files.isRegularFile(alternates, NOFOLLOW_LINKS) && expected.equals(Files.readString(alternates, UTF_8))) {
+            return;
+        }
+        Files.createDirectories(alternates.getParent());
+        Files.writeString(alternates, expected, UTF_8);
+    }
+
+    private static Path stagingPath(Path publishedPath)
+    {
+        return publishedPath.resolveSibling(publishedPath.getFileName() + STAGING_SUFFIX);
+    }
+
+    private static boolean hasPendingStagingState(Path publishedPath)
+    {
+        Path stagingDir = stagingPath(publishedPath);
+        if (pathExistsFailClosed(stagingDir.resolve(PENDING_STATE_FILE))
+                || pathExistsFailClosed(publishedPath.resolve(PENDING_STATE_FILE))
+                || pathExistsFailClosed(publishedPath.resolve("refs/trino-pending"))) {
+            return true;
+        }
+        Path stagingPendingRefs = stagingDir.resolve("refs/trino-pending");
+        if (!pathExistsFailClosed(stagingPendingRefs)) {
+            return false;
+        }
+        try (Stream<Path> walk = Files.walk(stagingPendingRefs)) {
+            return walk.anyMatch(path -> {
+                try {
+                    BasicFileAttributes attrs = Files.readAttributes(path, BasicFileAttributes.class, NOFOLLOW_LINKS);
+                    return attrs.isRegularFile() || attrs.isSymbolicLink();
+                }
+                catch (IOException _) {
+                    return true;
+                }
+            });
+        }
+        catch (IOException | UncheckedIOException _) {
+            return true;
+        }
+    }
+
+    private static boolean pathExistsFailClosed(Path path)
+    {
+        try {
+            Files.readAttributes(path, BasicFileAttributes.class, NOFOLLOW_LINKS);
+            return true;
+        }
+        catch (NoSuchFileException _) {
+            return false;
+        }
+        catch (IOException _) {
+            return true;
+        }
+    }
+
+    private void syncPublishedRefsFromOrigin(
+            Repository publishedRepository,
+            RepositorySpec spec,
+            List<String> nonDeletedRefs,
+            List<String> deletedRefs,
+            PersonIdent committer)
+    {
+        try {
+            if (!nonDeletedRefs.isEmpty()) {
+                List<RefSpec> refSpecs = nonDeletedRefs.stream()
+                        .map(ref -> new RefSpec("+" + ref + ":" + ref))
+                        .collect(toImmutableList());
+                FetchCommand fetch = Git.wrap(publishedRepository).fetch()
+                        .setTimeout(timeoutSeconds)
+                        .setRemote(REMOTE)
+                        .setRefSpecs(refSpecs)
+                        .setTagOpt(TagOpt.NO_TAGS)
+                        .setRemoveDeletedRefs(false)
+                        .setCheckFetchedObjects(true);
+                UsernamePasswordCredentialsProvider credentialsProvider = credentialsProviders.get(spec.schemaName());
+                if (credentialsProvider != null) {
+                    fetch.setCredentialsProvider(new HostScopedCredentialsProvider(spec.url(), credentialsProvider));
+                }
+                fetch.setTransportConfigCallback(createTransportConfigCallback(spec, false));
+                FetchResult result = fetch.call();
+                for (TrackingRefUpdate update : result.getTrackingRefUpdates()) {
+                    if (!SUCCESSFUL_REF_UPDATES.contains(update.getResult())) {
+                        throw new TrinoException(
+                                GIT_OPEN_ERROR,
+                                "Failed to reconcile published ref '%s' after push: %s".formatted(update.getLocalName(), update.getResult()));
+                    }
+                }
+            }
+            for (String deletedRef : deletedRefs) {
+                Ref existing = publishedRepository.exactRef(deletedRef);
+                if (existing == null) {
+                    continue;
+                }
+                RefUpdate delete = publishedRepository.updateRef(deletedRef, true);
+                delete.setForceUpdate(true);
+                delete.setRefLogIdent(committer);
+                delete.setRefLogMessage("trino-git sync deleted ref", false);
+                RefUpdate.Result result = delete.delete();
+                if (result != RefUpdate.Result.FORCED
+                        && result != RefUpdate.Result.FAST_FORWARD
+                        && result != RefUpdate.Result.NO_CHANGE) {
+                    throw new TrinoException(
+                            GIT_OPEN_ERROR,
+                            "Failed to reconcile deleted ref '%s' after push: %s".formatted(deletedRef, result));
+                }
+            }
+        }
+        catch (TrinoException e) {
+            invalidateOpenRepositoryFreshness(spec.repositoryKey());
+            throw sanitizeWriteException(spec.url(), e);
+        }
+        catch (GitAPIException | IOException e) {
+            invalidateOpenRepositoryFreshness(spec.repositoryKey());
+            log.warn(e, "Failed to reconcile published refs after push for %s", sanitizeUrl(spec.url()));
+            throw new TrinoException(
+                    GIT_OPEN_ERROR,
+                    "Failed to reconcile published refs after push for '%s' (%s)".formatted(spec.schemaName(), e.getClass().getSimpleName()));
+        }
+    }
+
+    private void invalidateOpenRepositoryFreshness(String repositoryKey)
+    {
+        openRepositories.computeIfPresent(repositoryKey, (_, current) -> new OpenRepository(current.repository(), 0L, 0L));
+    }
+
+    private static TrinoException sanitizeWriteException(URI url, TrinoException e)
+    {
+        if (e.getCause() == null && e.getSuppressed().length == 0) {
+            return e;
+        }
+        log.warn(e, "Git write preparation failed for %s", sanitizeUrl(url));
+        return new TrinoException(e::getErrorCode, sanitizeErrorMessage(e.getMessage()));
+    }
+
+    private static TrinoException sanitizePushFailure(URI url, Exception e)
+    {
+        log.warn(e, "Git push failed for %s", sanitizeUrl(url));
+        TrinoException classified = repositoryError(url, GIT_PUSH_ERROR, "push", e);
+        // drop the raw cause chain so Trino failure serialization cannot leak credentials, tokens, or local paths
+        return new TrinoException(classified::getErrorCode, sanitizeErrorMessage(classified.getMessage()));
+    }
+
+    private static Map<String, PendingRefState> readPendingRefsFromDisk(Repository stagingRepository)
+            throws IOException
+    {
+        Path stateFile = pendingStateFile(stagingRepository);
+        if (Files.isSymbolicLink(stateFile)) {
+            throw new TrinoException(GIT_OPEN_ERROR, "Pending write state file must not be a symbolic link");
+        }
+        if (!Files.exists(stateFile, NOFOLLOW_LINKS)) {
+            return new LinkedHashMap<>();
+        }
+        String json = Files.readString(stateFile, UTF_8);
+        PendingStateDocument document = PENDING_JSON_MAPPER.readValue(json, PendingStateDocument.class);
+        Map<String, PendingRefState> result = new LinkedHashMap<>();
+        if (document != null && document.refs() != null) {
+            for (Map.Entry<String, PendingRefEntry> entry : document.refs().entrySet()) {
+                result.put(
+                        entry.getKey(),
+                        new PendingRefState(
+                                ObjectId.fromString(entry.getValue().expectedRemoteOid()),
+                                ObjectId.fromString(entry.getValue().pendingLocalOid()),
+                                entry.getValue().remoteAccepted()));
+            }
+        }
+        return result;
+    }
+
+    private static void writePendingRefsToDisk(Repository stagingRepository, Map<String, PendingRefState> pending)
+            throws IOException
+    {
+        Path stateFile = pendingStateFile(stagingRepository);
+        if (Files.isSymbolicLink(stateFile)) {
+            throw new TrinoException(GIT_OPEN_ERROR, "Pending write state file must not be a symbolic link");
+        }
+        if (pending.isEmpty()) {
+            Files.deleteIfExists(stateFile);
+            return;
+        }
+        Map<String, PendingRefEntry> entries = new LinkedHashMap<>();
+        for (Map.Entry<String, PendingRefState> entry : pending.entrySet()) {
+            entries.put(
+                    entry.getKey(),
+                    new PendingRefEntry(
+                            entry.getValue().expectedRemoteOid().getName(),
+                            entry.getValue().pendingLocalOid().getName(),
+                            entry.getValue().remoteAccepted()));
+        }
+        String json = PENDING_JSON_MAPPER.writeValueAsString(new PendingStateDocument(entries));
+        Path tempFile = stateFile.resolveSibling(PENDING_STATE_FILE + ".tmp-" + randomUUID());
+        try {
+            Files.writeString(tempFile, json, UTF_8);
+            if (tempFile.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+                Files.setPosixFilePermissions(tempFile, LOCK_FILE_PERMISSIONS);
+            }
+            Files.move(tempFile, stateFile, ATOMIC_MOVE, REPLACE_EXISTING);
+        }
+        finally {
+            Files.deleteIfExists(tempFile);
+        }
+    }
+
+    private static Path pendingStateFile(Repository stagingRepository)
+    {
+        return stagingRepository.getDirectory().toPath().resolve(PENDING_STATE_FILE);
     }
 
     private SshdSessionFactory getSshSessionFactory(RepositorySpec spec)
@@ -1095,10 +1594,15 @@ public class GitRepositoryManager
             List<Ref> refs = repository.getRefDatabase().getRefs();
             long branchCount = 0;
             long tagCount = 0;
+            long visibleRefCount = 0;
             Optional<String> headRef = Optional.empty();
             Optional<String> headCommitId = Optional.empty();
             for (Ref ref : refs) {
                 String name = ref.getName();
+                if (!GitWriteGuard.isPublishedRefName(name)) {
+                    continue;
+                }
+                visibleRefCount++;
                 if (HEAD.equals(name)) {
                     if (ref.isSymbolic()) {
                         headRef = Optional.of(ref.getTarget().getName());
@@ -1118,7 +1622,7 @@ public class GitRepositoryManager
                     .setHeadCommitId(headCommitId)
                     .setBranchCount(OptionalLong.of(branchCount))
                     .setTagCount(OptionalLong.of(tagCount))
-                    .setRefCount(OptionalLong.of(refs.size()));
+                    .setRefCount(OptionalLong.of(visibleRefCount));
             return Optional.empty();
         }
         catch (IOException e) {
@@ -1131,6 +1635,9 @@ public class GitRepositoryManager
         try {
             long hash = 17L;
             for (Ref ref : repository.getRefDatabase().getRefs()) {
+                if (!GitWriteGuard.isPublishedRef(ref)) {
+                    continue;
+                }
                 hash = 31L * hash + ref.getName().hashCode();
                 if (ref.getObjectId() != null) {
                     hash = 31L * hash + ref.getObjectId().hashCode();
@@ -1378,6 +1885,136 @@ public class GitRepositoryManager
             windowCacheConfig.setPackedGitWindowSize(settings.packWindowBytes());
             windowCacheConfig.install();
             installedWindowCache = settings;
+        }
+    }
+
+    @FunctionalInterface
+    interface WriteAction<T>
+    {
+        T execute(WriteContext context)
+                throws IOException;
+    }
+
+    record PendingRefState(ObjectId expectedRemoteOid, ObjectId pendingLocalOid, boolean remoteAccepted) {}
+
+    static final class PendingStateDocument
+    {
+        private final Map<String, PendingRefEntry> refs;
+
+        @JsonCreator
+        PendingStateDocument(@JsonProperty("refs") Map<String, PendingRefEntry> refs)
+        {
+            this.refs = refs == null ? Map.of() : refs;
+        }
+
+        @JsonProperty("refs")
+        public Map<String, PendingRefEntry> refs()
+        {
+            return refs;
+        }
+    }
+
+    static final class PendingRefEntry
+    {
+        private final String expectedRemoteOid;
+        private final String pendingLocalOid;
+        private final boolean remoteAccepted;
+
+        @JsonCreator
+        PendingRefEntry(
+                @JsonProperty("expectedRemoteOid") String expectedRemoteOid,
+                @JsonProperty("pendingLocalOid") String pendingLocalOid,
+                @JsonProperty("remoteAccepted") Boolean remoteAccepted)
+        {
+            this.expectedRemoteOid = expectedRemoteOid;
+            this.pendingLocalOid = pendingLocalOid;
+            this.remoteAccepted = Boolean.TRUE.equals(remoteAccepted);
+        }
+
+        @JsonProperty("expectedRemoteOid")
+        public String expectedRemoteOid()
+        {
+            return expectedRemoteOid;
+        }
+
+        @JsonProperty("pendingLocalOid")
+        public String pendingLocalOid()
+        {
+            return pendingLocalOid;
+        }
+
+        @JsonProperty("remoteAccepted")
+        public boolean remoteAccepted()
+        {
+            return remoteAccepted;
+        }
+    }
+
+    static final class WriteContext
+    {
+        private final GitRepositoryManager manager;
+        private final Repository publishedRepository;
+        private final Repository stagingRepository;
+        private final RepositorySpec spec;
+
+        private WriteContext(
+                GitRepositoryManager manager,
+                Repository publishedRepository,
+                Repository stagingRepository,
+                RepositorySpec spec)
+        {
+            this.manager = manager;
+            this.publishedRepository = publishedRepository;
+            this.stagingRepository = stagingRepository;
+            this.spec = spec;
+        }
+
+        Repository repository()
+        {
+            return publishedRepository;
+        }
+
+        Repository stagingRepository()
+        {
+            return stagingRepository;
+        }
+
+        RepositorySpec spec()
+        {
+            return spec;
+        }
+
+        Transport openPushTransport()
+                throws IOException
+        {
+            return manager.openPushTransport(publishedRepository, stagingRepository, spec);
+        }
+
+        void syncPublishedRefsFromOrigin(List<String> nonDeletedRefs, List<String> deletedRefs, PersonIdent committer)
+        {
+            manager.syncPublishedRefsFromOrigin(publishedRepository, spec, nonDeletedRefs, deletedRefs, committer);
+        }
+
+        void invalidateFreshness()
+        {
+            manager.invalidateOpenRepositoryFreshness(spec.repositoryKey());
+        }
+
+        TrinoException translatePushError(Exception e)
+        {
+            return sanitizePushFailure(spec.url(), e);
+        }
+
+        Map<String, PendingRefState> readPendingRefs()
+                throws IOException
+        {
+            return readPendingRefsFromDisk(stagingRepository);
+        }
+
+        void writePendingRefs(Map<String, PendingRefState> pending)
+                throws IOException
+        {
+            writePendingRefsToDisk(stagingRepository, pending);
         }
     }
 

@@ -273,7 +273,9 @@ public class GitTableStatistics
     private static RepoStats computeRepoStats(Repository repository)
             throws IOException
     {
-        List<Ref> refs = repository.getRefDatabase().getRefs();
+        List<Ref> refs = repository.getRefDatabase().getRefs().stream()
+                .filter(GitWriteGuard::isPublishedRef)
+                .toList();
         long branchCount = 0;
         long tagCount = 0;
         Ref headRef = null;

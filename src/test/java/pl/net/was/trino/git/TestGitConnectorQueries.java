@@ -14,6 +14,7 @@
 package pl.net.was.trino.git;
 
 import com.google.common.collect.ImmutableMap;
+import io.trino.Session;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.QueryRunner;
 import org.eclipse.jgit.api.Git;
@@ -901,6 +902,42 @@ final class TestGitConnectorQueries
                     .extracting(row -> row.getField(4))
                     .containsExactly(9.0);
         }
+    }
+
+    @Test
+    void testWriteSessionPropertiesRegistered()
+    {
+        assertThat(computeActual("SHOW SESSION LIKE 'git.%'").getMaterializedRows())
+                .extracting(row -> row.getField(0))
+                .containsExactlyInAnyOrder(
+                        "git.branch",
+                        "git.commit_message",
+                        "git.author_name",
+                        "git.author_email",
+                        "git.push",
+                        "git.allow_empty_commit",
+                        "git.create_branch_if_missing",
+                        "git.allow_force_update");
+
+        assertQuerySucceeds(
+                Session.builder(getSession())
+                        .setCatalogSessionProperty("git", "branch", "feature/test")
+                        .setCatalogSessionProperty("git", "commit_message", "Add test")
+                        .setCatalogSessionProperty("git", "author_name", "Jane Doe")
+                        .setCatalogSessionProperty("git", "author_email", "jane@example.com")
+                        .setCatalogSessionProperty("git", "push", "false")
+                        .setCatalogSessionProperty("git", "allow_empty_commit", "true")
+                        .setCatalogSessionProperty("git", "create_branch_if_missing", "true")
+                        .setCatalogSessionProperty("git", "allow_force_update", "true")
+                        .build(),
+                "SELECT count(*) FROM branches");
+
+        assertQueryFails(
+                Session.builder(getSession())
+                        .setCatalogSessionProperty("git", "branch", "invalid..branch")
+                        .build(),
+                "SELECT count(*) FROM branches",
+                ".*Invalid branch session property.*");
     }
 
     private static ObjectId insertCommit(ObjectInserter inserter, ObjectId treeId, List<ObjectId> parents, PersonIdent ident, String message)
